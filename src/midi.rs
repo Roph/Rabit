@@ -1,0 +1,677 @@
+use crate::editor::PlayWhileEditingMode;
+use crate::model::{
+    track_fx, Song, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE, OPEN_STRING_TO_MIDI_NOTE_LE6A,
+    STOPPED_STRING,
+};
+use crate::theme::AppOptions;
+use midir::{MidiOutput, MidiOutputConnection};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct MidiPortInfo {
+    pub index: usize,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlaybackShared {
+    pub is_playing: bool,
+    pub current_plain_space: usize,
+    pub current_bar: usize,
+    pub current_bpm: u16,
+}
+
+pub struct MidiEngine {
+    conn: Arc<Mutex<Option<MidiOutputConnection>>>,
+    selected_port_name: String,
+    shared: Arc<Mutex<PlaybackShared>>,
+    stop_flag: Arc<AtomicBool>,
+    play_thread: Option<JoinHandle<()>>,
+    preview_notes: Arc<Mutex<Vec<(u8, u8)>>>,
+}
+
+impl Default for MidiEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MidiEngine {
+    pub fn new() -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(None)),
+            selected_port_name: String::new(),
+            shared: Arc::new(Mutex::new(PlaybackShared::default())),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            play_thread: None,
+            preview_notes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn list_outputs() -> Vec<MidiPortInfo> {
+        let Ok(midi_out) = MidiOutput::new("Rabit-Enum") else {
+            return Vec::new();
+        };
+        midi_out
+            .ports()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, p)| {
+                midi_out
+                    .port_name(&p)
+                    .ok()
+                    .map(|name| MidiPortInfo { index, name })
+            })
+            .collect()
+    }
+
+    pub fn connected_port_name(&self) -> &str {
+        &self.selected_port_name
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.conn
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn open_port(&mut self, preferred_name: &str) -> Result<String, String> {
+        self.stop();
+
+        // Close any existing port first
+        if let Ok(mut guard) = self.conn.lock() {
+            if let Some(old) = guard.take() {
+                old.close();
+            }
+        }
+        self.selected_port_name.clear();
+
+        let midi_out = MidiOutput::new("Rabit")
+            .map_err(|e| format!("Could not initialize MIDI output: {e}"))?;
+        let ports = midi_out.ports();
+        if ports.is_empty() {
+            return Err("No MIDI output devices were found on this system.".to_string());
+        }
+
+        let chosen = if !preferred_name.is_empty() {
+            ports
+                .iter()
+                .find(|p| {
+                    midi_out
+                        .port_name(p)
+                        .is_ok_and(|name| name == preferred_name)
+                })
+                .or_else(|| {
+                    ports.iter().find(|p| {
+                        midi_out
+                            .port_name(p)
+                            .is_ok_and(|name| name.to_lowercase().contains(&preferred_name.to_lowercase()))
+                    })
+                })
+                .unwrap_or(&ports[0])
+        } else {
+            // Prefer Microsoft GS Wavetable Synth or software synth if present
+            ports
+                .iter()
+                .find(|p| {
+                    midi_out
+                        .port_name(p)
+                        .is_ok_and(|name| name.to_lowercase().contains("wavetable"))
+                })
+                .unwrap_or(&ports[0])
+        };
+
+        let chosen_name = midi_out
+            .port_name(chosen)
+            .unwrap_or_else(|_| "MIDI Output".to_string());
+        let connection = midi_out
+            .connect(chosen, "rabit-midi-out")
+            .map_err(|e| format!("Failed to open MIDI device '{chosen_name}': {e}"))?;
+
+        if let Ok(mut guard) = self.conn.lock() {
+            *guard = Some(connection);
+        }
+        self.selected_port_name = chosen_name.clone();
+        Ok(chosen_name)
+    }
+
+    pub fn ensure_connected(&mut self, preferred_name: &str) -> bool {
+        if self.is_connected()
+            && (preferred_name.is_empty() || self.selected_port_name == preferred_name)
+        {
+            return true;
+        }
+        self.open_port(preferred_name).is_ok()
+    }
+
+    pub fn snapshot(&self) -> PlaybackShared {
+        self.shared
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.snapshot().is_playing
+    }
+
+    fn send_raw(conn_arc: &Arc<Mutex<Option<MidiOutputConnection>>>, msg: &[u8]) {
+        if let Ok(mut guard) = conn_arc.lock() {
+            if let Some(conn) = guard.as_mut() {
+                let _ = conn.send(msg);
+            }
+        }
+    }
+
+    fn send_all_notes_off(conn_arc: &Arc<Mutex<Option<MidiOutputConnection>>>) {
+        if let Ok(mut guard) = conn_arc.lock() {
+            if let Some(conn) = guard.as_mut() {
+                for ch in 0..16u8 {
+                    let _ = conn.send(&[0xB0 | ch, 123, 0]);
+                    let _ = conn.send(&[0xB0 | ch, 120, 0]);
+                }
+            }
+        }
+    }
+
+    pub fn preview_space(
+        &mut self,
+        song: &Song,
+        cursor_track: usize,
+        cursor_space: usize,
+        mode: PlayWhileEditingMode,
+        opts: &AppOptions,
+    ) {
+        if matches!(mode, PlayWhileEditingMode::Off) || self.is_playing() {
+            return;
+        }
+        if !self.ensure_connected(&opts.preferred_midi_port) {
+            return;
+        }
+
+        // Turn off previous preview notes cleanly
+        if let Ok(mut prev) = self.preview_notes.lock() {
+            for (ch, note) in prev.drain(..) {
+                Self::send_raw(&self.conn, &[0x80 | ch, note, 0]);
+            }
+        }
+
+        let Some(anchor_tr) = song.tracks.get(cursor_track) else {
+            return;
+        };
+        let target_plain = anchor_tr.track_space_to_plain(cursor_space);
+        let channel_map = song.compute_midi_channel_map();
+        let any_solo = song.tracks.iter().any(|t| t.ui_solo);
+
+        let track_indices: Vec<usize> = match mode {
+            PlayWhileEditingMode::Off => Vec::new(),
+            PlayWhileEditingMode::CurrentTrack => vec![cursor_track],
+            PlayWhileEditingMode::AllTracks => (0..song.tracks.len()).collect(),
+        };
+
+        let mut triggered = Vec::new();
+        for ti in track_indices {
+            let Some(tr) = song.tracks.get(ti) else { continue };
+            if any_solo && !tr.ui_solo {
+                continue;
+            }
+            if tr.ui_muted {
+                continue;
+            }
+            let sp_idx = if ti == cursor_track {
+                cursor_space
+            } else {
+                tr.plain_to_track_space(target_plain)
+            };
+            let Some(space) = tr.spaces.get(sp_idx) else { continue };
+            let ch = channel_map[ti];
+
+            // Effective program and velocity up to sp_idx
+            let mut program = tr.clean_program & 0x7F;
+            let mut bank = tr.midi_bank & 0x7F;
+            let mut vel_base = tr.volume.min(127);
+            for (&eff_sp, list) in &tr.track_effects {
+                if eff_sp > sp_idx {
+                    break;
+                }
+                for e in list {
+                    match e.id {
+                        track_fx::VOLUME => vel_base = (e.value & 0x7F) as u8,
+                        track_fx::INSTRUMENT => {
+                            program = (e.value & 0x7F) as u8;
+                            if (e.value & 0x8000) != 0 {
+                                bank = ((e.value >> 8) & 0x7F) as u8;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if opts.enable_bank_selection && bank != 0 {
+                Self::send_raw(&self.conn, &[0xB0 | ch, 0x00, bank]);
+            }
+            Self::send_raw(&self.conn, &[0xC0 | ch, program]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x07, 127]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x0A, tr.pan & 0x7F]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x5B, tr.reverb & 0x7F]);
+
+            let str_limit = (tr.string_count as usize).min(8);
+            for s in 0..str_limit {
+                let mut note_val = space.notes[s];
+                if note_val == 0 || note_val == STOPPED_STRING {
+                    continue;
+                }
+                let is_muted = note_val == MUTED_STRING;
+                if is_muted {
+                    note_val = 0x80;
+                }
+                let base = if song.version_number >= 0x6b {
+                    OPEN_STRING_TO_MIDI_NOTE[s]
+                } else {
+                    OPEN_STRING_TO_MIDI_NOTE_LE6A.get(s).copied().unwrap_or(0)
+                };
+                let midi_note = (-0x80
+                    + (tr.tuning[s] as i16)
+                    + (tr.transpose_half_steps as i16)
+                    + base
+                    + (note_val as i16))
+                    .clamp(0, 127) as u8;
+
+                let is_soft = space.effects[s] == 0x28;
+                let vel = if is_muted {
+                    ((vel_base as f32 * 0.45).round() as u8).clamp(1, 127)
+                } else if is_soft {
+                    ((vel_base as f32 * 0.85).round() as u8).clamp(1, 127)
+                } else {
+                    vel_base.max(1)
+                };
+                Self::send_raw(&self.conn, &[0x90 | ch, midi_note, vel]);
+                triggered.push((ch, midi_note));
+            }
+        }
+
+        if let Ok(mut prev) = self.preview_notes.lock() {
+            *prev = triggered.clone();
+        }
+
+        if !triggered.is_empty() {
+            let conn_clone = Arc::clone(&self.conn);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(320));
+                for (ch, note) in triggered {
+                    Self::send_raw(&conn_clone, &[0x80 | ch, note, 0]);
+                }
+            });
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.play_thread.take() {
+            let _ = handle.join();
+        }
+        Self::send_all_notes_off(&self.conn);
+        if let Ok(mut s) = self.shared.lock() {
+            s.is_playing = false;
+        }
+    }
+
+    pub fn start_playback(
+        &mut self,
+        song: &Song,
+        start_plain: usize,
+        current_track_only: Option<usize>,
+        ignore_repeats: bool,
+        opts: &AppOptions,
+    ) -> Result<(), String> {
+        self.stop();
+        self.open_port(&opts.preferred_midi_port).map(|_| ())?;
+
+        let song_clone = song.clone();
+        let enable_bank = opts.enable_bank_selection;
+        let metro_vol = opts.metronome_volume;
+        let accent_first = opts.accent_first_beat;
+        let metro_drum = opts.metronome_drum;
+
+        let conn_arc = Arc::clone(&self.conn);
+        let shared_arc = Arc::clone(&self.shared);
+        let stop_arc = Arc::clone(&self.stop_flag);
+        stop_arc.store(false, Ordering::SeqCst);
+
+        if let Ok(mut s) = shared_arc.lock() {
+            s.is_playing = true;
+            s.current_plain_space = start_plain;
+            s.current_bar = song_clone.bar_number_for_plain(start_plain);
+            s.current_bpm = song_clone.initial_tempo.max(30);
+        }
+
+        let handle = thread::spawn(move || {
+            run_playback_loop(
+                song_clone,
+                start_plain,
+                current_track_only,
+                ignore_repeats,
+                enable_bank,
+                metro_vol,
+                accent_first,
+                metro_drum,
+                conn_arc,
+                shared_arc,
+                stop_arc,
+            );
+        });
+        self.play_thread = Some(handle);
+        Ok(())
+    }
+}
+
+impl Drop for MidiEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_playback_loop(
+    song: Song,
+    start_plain: usize,
+    current_track_only: Option<usize>,
+    ignore_repeats: bool,
+    enable_bank: bool,
+    metro_vol: u8,
+    accent_first: bool,
+    metro_drum: u8,
+    conn: Arc<Mutex<Option<MidiOutputConnection>>>,
+    shared: Arc<Mutex<PlaybackShared>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let channel_map = song.compute_midi_channel_map();
+    let seq = song.build_plain_playback_spaces(ignore_repeats);
+    let start_idx = seq
+        .iter()
+        .position(|&sp| sp >= start_plain)
+        .unwrap_or(0);
+
+    let any_solo = song.tracks.iter().any(|t| t.ui_solo);
+    let active_tracks: Vec<usize> = (0..song.tracks.len())
+        .filter(|&ti| {
+            if let Some(only) = current_track_only {
+                ti == only
+            } else if any_solo {
+                song.tracks[ti].ui_solo
+            } else {
+                !song.tracks[ti].ui_muted
+            }
+        })
+        .collect();
+
+    // Tempo map across all tracks
+    let mut tempo_map: BTreeMap<usize, u16> = BTreeMap::new();
+    for tr in &song.tracks {
+        let mut acc = 0.0f64;
+        for (sp, space) in tr.spaces.iter().enumerate() {
+            if let Some(effs) = tr.track_effects.get(&sp) {
+                for e in effs {
+                    if e.id == track_fx::TEMPO {
+                        tempo_map.insert((acc + 1e-6).floor() as usize, e.value);
+                    }
+                }
+            }
+            acc += space.atr.map_or(1.0, |a| a.factor());
+        }
+    }
+
+    // Track state per active track
+    struct TrackRuntime {
+        ti: usize,
+        ch: u8,
+        dont_let_ring: bool,
+        cur_vel: u8,
+        base_offsets: [i16; 8],
+        plain_to_track: BTreeMap<usize, Vec<usize>>,
+        currently_playing: [u8; 8],
+    }
+
+    let mut runtimes = Vec::new();
+    for &ti in &active_tracks {
+        let tr = &song.tracks[ti];
+        let ch = channel_map[ti];
+        if enable_bank && tr.midi_bank != 0 {
+            MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x00, tr.midi_bank & 0x7F]);
+        }
+        MidiEngine::send_raw(&conn, &[0xC0 | ch, tr.clean_program & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x07, 127]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, tr.pan & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, tr.reverb & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, tr.chorus & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x01, tr.modulation & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x65, 0]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x64, 0]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x06, 24]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x26, 0]);
+        let pb = (((tr.pitch_bend as i32 + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+        MidiEngine::send_raw(&conn, &[0xE0 | ch, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
+
+        let str_limit = (tr.string_count as usize).min(8);
+        let mut base_offsets = [0i16; 8];
+        for s in 0..str_limit {
+            let base = if song.version_number >= 0x6b {
+                OPEN_STRING_TO_MIDI_NOTE[s]
+            } else {
+                OPEN_STRING_TO_MIDI_NOTE_LE6A.get(s).copied().unwrap_or(0)
+            };
+            base_offsets[s] = -0x80 + (tr.tuning[s] as i16) + (tr.transpose_half_steps as i16) + base;
+        }
+
+        // Catch up track effects before start_plain
+        let mut cur_vel = tr.volume.min(127);
+        let mut dont_let_ring = tr.dont_let_ring;
+        let plain_to_track = tr.build_plain_to_track_index();
+        let target_sp = tr.plain_to_track_space(start_plain);
+        for (&sp, effs) in &tr.track_effects {
+            if sp >= target_sp {
+                break;
+            }
+            for e in effs {
+                match e.id {
+                    track_fx::VOLUME => cur_vel = (e.value & 0x7F) as u8,
+                    track_fx::INSTRUMENT => {
+                        dont_let_ring = (e.value & 0x80) != 0;
+                        if enable_bank && (e.value & 0x8000) != 0 {
+                            MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x00, ((e.value >> 8) & 0x7F) as u8]);
+                        }
+                        MidiEngine::send_raw(&conn, &[0xC0 | ch, (e.value & 0x7F) as u8]);
+                    }
+                    track_fx::PAN => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, (e.value & 0x7F) as u8]),
+                    track_fx::REVERB => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, (e.value & 0x7F) as u8]),
+                    track_fx::CHORUS => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, (e.value & 0x7F) as u8]),
+                    track_fx::MODULATION => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x01, (e.value & 0x7F) as u8]),
+                    track_fx::PITCH_BEND => {
+                        let signed = e.value as i16 as i32;
+                        let p = (((signed + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+                        MidiEngine::send_raw(&conn, &[0xE0 | ch, (p & 0x7F) as u8, ((p >> 7) & 0x7F) as u8]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        runtimes.push(TrackRuntime {
+            ti,
+            ch,
+            dont_let_ring,
+            cur_vel,
+            base_offsets,
+            plain_to_track,
+            currently_playing: [0u8; 8],
+        });
+    }
+
+    let mut cur_bpm = song.initial_tempo.clamp(30, 500);
+    for (&sp, &bpm) in &tempo_map {
+        if sp < start_plain {
+            cur_bpm = bpm.clamp(30, 500);
+        }
+    }
+
+    let sorted_bars = song.sorted_bar_starts();
+    let mut next_deadline = Instant::now();
+
+    for &plain_sp in &seq[start_idx..] {
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(&bpm) = tempo_map.get(&plain_sp) {
+            cur_bpm = bpm.clamp(30, 500);
+        }
+
+        let bar_idx = sorted_bars
+            .iter()
+            .rposition(|&b| b <= plain_sp)
+            .unwrap_or(0);
+        let bar_start = sorted_bars.get(bar_idx).copied().unwrap_or(0);
+        let pos_in_bar = plain_sp.saturating_sub(bar_start);
+
+        if let Ok(mut s) = shared.lock() {
+            s.is_playing = true;
+            s.current_plain_space = plain_sp;
+            s.current_bar = bar_idx + 1;
+            s.current_bpm = cur_bpm;
+        }
+
+        // Metronome click on quarter-note beats (every 4 spaces inside bar)
+        if metro_vol > 0 && pos_in_bar % 4 == 0 {
+            let is_beat_one = pos_in_bar == 0;
+            let note = if is_beat_one && accent_first {
+                metro_drum.saturating_add(1).min(81)
+            } else {
+                metro_drum
+            };
+            let vel = if is_beat_one && accent_first {
+                metro_vol.min(127)
+            } else {
+                ((metro_vol as f32 * 0.72) as u8).clamp(1, 127)
+            };
+            MidiEngine::send_raw(&conn, &[0x99, note, vel]);
+        }
+
+        // Trigger active tracks at this plain space
+        for rt in &mut runtimes {
+            let tr = &song.tracks[rt.ti];
+            let str_limit = (tr.string_count as usize).min(8);
+            let Some(spaces) = rt.plain_to_track.get(&plain_sp) else { continue };
+            let Some(&sp) = spaces.first() else { continue };
+            let space = &tr.spaces[sp];
+
+            if let Some(effs) = tr.track_effects.get(&sp) {
+                for e in effs {
+                    match e.id {
+                        track_fx::VOLUME => rt.cur_vel = (e.value & 0x7F) as u8,
+                        track_fx::INSTRUMENT => {
+                            rt.dont_let_ring = (e.value & 0x80) != 0;
+                            if enable_bank && (e.value & 0x8000) != 0 {
+                                MidiEngine::send_raw(&conn, &[0xB0 | rt.ch, 0x00, ((e.value >> 8) & 0x7F) as u8]);
+                            }
+                            MidiEngine::send_raw(&conn, &[0xC0 | rt.ch, (e.value & 0x7F) as u8]);
+                        }
+                        track_fx::PAN => MidiEngine::send_raw(&conn, &[0xB0 | rt.ch, 0x0A, (e.value & 0x7F) as u8]),
+                        track_fx::REVERB => MidiEngine::send_raw(&conn, &[0xB0 | rt.ch, 0x5B, (e.value & 0x7F) as u8]),
+                        track_fx::CHORUS => MidiEngine::send_raw(&conn, &[0xB0 | rt.ch, 0x5D, (e.value & 0x7F) as u8]),
+                        track_fx::MODULATION => MidiEngine::send_raw(&conn, &[0xB0 | rt.ch, 0x01, (e.value & 0x7F) as u8]),
+                        track_fx::PITCH_BEND => {
+                            let signed = e.value as i16 as i32;
+                            let p = (((signed + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+                            MidiEngine::send_raw(&conn, &[0xE0 | rt.ch, (p & 0x7F) as u8, ((p >> 7) & 0x7F) as u8]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let any_events = space.notes[..str_limit].iter().any(|&n| n != 0);
+            if rt.dont_let_ring && any_events {
+                for s in 0..str_limit {
+                    let cur = rt.currently_playing[s];
+                    if cur != 0 {
+                        let off_b = if cur == MUTED_STRING { 0x80 } else { cur };
+                        let n = (off_b as i16 + rt.base_offsets[s]).clamp(0, 127) as u8;
+                        MidiEngine::send_raw(&conn, &[0x80 | rt.ch, n, 0]);
+                    }
+                    let on = space.notes[s];
+                    rt.currently_playing[s] = if on >= 0x80 || on == MUTED_STRING { on } else { 0 };
+                }
+            } else {
+                for s in 0..str_limit {
+                    let on = space.notes[s];
+                    if on == 0 {
+                        continue;
+                    }
+                    let cur = rt.currently_playing[s];
+                    if cur != 0 {
+                        let off_b = if cur == MUTED_STRING { 0x80 } else { cur };
+                        let n = (off_b as i16 + rt.base_offsets[s]).clamp(0, 127) as u8;
+                        MidiEngine::send_raw(&conn, &[0x80 | rt.ch, n, 0]);
+                    }
+                    rt.currently_playing[s] = if on >= 0x80 || on == MUTED_STRING { on } else { 0 };
+                }
+            }
+
+            for s in 0..str_limit {
+                let mut on = space.notes[s];
+                if on == 0 || on == STOPPED_STRING {
+                    continue;
+                }
+                let is_muted = on == MUTED_STRING;
+                if is_muted {
+                    on = 0x80;
+                }
+                let midi_note = (on as i16 + rt.base_offsets[s]).clamp(0, 127) as u8;
+                let is_soft = space.effects[s] == 0x28;
+                let vel = if is_muted {
+                    ((rt.cur_vel as f32 * 0.45).round() as u8).clamp(1, 127)
+                } else if is_soft {
+                    ((rt.cur_vel as f32 * 0.85).round() as u8).clamp(1, 127)
+                } else {
+                    rt.cur_vel.max(1)
+                };
+                MidiEngine::send_raw(&conn, &[0x90 | rt.ch, midi_note, vel]);
+                if is_muted {
+                    rt.currently_playing[s] = 0;
+                    let conn_off = Arc::clone(&conn);
+                    let ch_off = rt.ch;
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(28));
+                        MidiEngine::send_raw(&conn_off, &[0x80 | ch_off, midi_note, 0]);
+                    });
+                }
+            }
+        }
+
+        // 1 plain space = 1/16th note = 60 / bpm / 4 seconds
+        let space_dur = Duration::from_secs_f64(60.0 / (cur_bpm as f64) / 4.0);
+        next_deadline += space_dur;
+
+        loop {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= next_deadline {
+                break;
+            }
+            let rem = next_deadline.saturating_duration_since(now);
+            thread::sleep(rem.min(Duration::from_millis(10)));
+        }
+    }
+
+    MidiEngine::send_all_notes_off(&conn);
+    if let Ok(mut s) = shared.lock() {
+        s.is_playing = false;
+    }
+}

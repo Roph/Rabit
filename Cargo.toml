@@ -1,0 +1,19 @@
+[package]
+name = "rabit"
+version = "0.1.0"
+edition = "2021"
+description = "Rabit — Modern native Windows guitar tablature editor & MIDI player with full TabIt (.tbt) compatibility"
+build = "build.rs"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+flate2 = "1.0"
+midir = "0.10"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
