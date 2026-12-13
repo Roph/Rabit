@@ -10,24 +10,35 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn load_window_icon() -> Option<egui::IconData> {
-    let candidates = [
-        PathBuf::from("assets/logo.png"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("assets").join("logo.png")))
-            .unwrap_or_default(),
-    ];
+#[cfg(has_embedded_logo)]
+pub const EMBEDDED_LOGO_PNG: Option<&[u8]> = Some(include_bytes!("../assets/logo.png"));
+#[cfg(not(has_embedded_logo))]
+pub const EMBEDDED_LOGO_PNG: Option<&[u8]> = None;
+
+pub fn load_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    if let Some(bytes) = EMBEDDED_LOGO_PNG {
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            return Some((rgba.into_raw(), w, h));
+        }
+    }
+
+    let mut candidates = vec![PathBuf::from("assets/logo.png")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join("logo.png"));
+            if let Some(up2) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(up2.join("assets").join("logo.png"));
+            }
+        }
+    }
     for p in candidates {
-        if !p.as_os_str().is_empty() && p.exists() {
+        if p.exists() {
             if let Ok(img) = image::open(&p) {
                 let rgba = img.to_rgba8();
-                let (width, height) = rgba.dimensions();
-                return Some(egui::IconData {
-                    rgba: rgba.into_raw(),
-                    width,
-                    height,
-                });
+                let (w, h) = rgba.dimensions();
+                return Some((rgba.into_raw(), w, h));
             }
         }
     }
@@ -36,12 +47,17 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Rabit")
+        .with_app_id("rabit")
+        .with_title("Rabit v0.2")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([840.0, 520.0]);
 
-    if let Some(icon) = load_window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
+    if let Some((rgba, width, height)) = load_logo_rgba() {
+        viewport = viewport.with_icon(Arc::new(egui::IconData {
+            rgba,
+            width,
+            height,
+        }));
     }
 
     let native_options = eframe::NativeOptions {

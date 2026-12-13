@@ -4,16 +4,17 @@ pub mod dialogs;
 use crate::editor::{EditorState, PlayWhileEditingMode};
 use crate::midi::MidiEngine;
 use crate::model::{
-    string_effect_from_char, track_fx, InstrumentKind, MUTED_STRING, STOPPED_STRING,
-    STRING_EFFECTS,
+    string_effect_from_char, track_fx, tuning_presets_for, InstrumentKind, MUTED_STRING,
+    STOPPED_STRING, STRING_EFFECTS,
 };
 use crate::tbt::{export_ascii_text, parse_tbt_file, write_tbt_file};
-use crate::theme::AppOptions;
-use canvas::{render_tab_canvas, CanvasAction};
+use crate::theme::{AppOptions, ThemeColors};
+use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
     apply_theme_to_egui, render_active_dialog, ActiveDialog, HelperTab, OptionsTab, TrackPropTab,
 };
 use egui::{Context, Event, Key};
+use egui_phosphor::regular as icon;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,13 +23,17 @@ pub struct RabitApp {
     pub options: AppOptions,
     pub midi: MidiEngine,
     pub dialog: ActiveDialog,
-    pub scroll_to_cursor: bool,
+    pub scroll: CanvasScrollState,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
 }
 
 impl RabitApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
+
         let options = AppOptions::load();
         apply_theme_to_egui(&cc.egui_ctx, &options.active_colors());
 
@@ -50,12 +55,12 @@ impl RabitApp {
         }
 
         Self {
-            last_theme_name: options.active_scheme_name.clone(),
+            last_theme_name: options.active_theme_name.clone(),
             editor,
             options,
             midi,
             dialog: ActiveDialog::None,
-            scroll_to_cursor: false,
+            scroll: CanvasScrollState::default(),
             logo_tex,
         }
     }
@@ -71,7 +76,7 @@ impl RabitApp {
                         self.midi.stop();
                         self.editor.load_song(song, Some(path.clone()));
                         self.editor.status_notice = Some(format!("Opened {}", path.display()));
-                        self.scroll_to_cursor = true;
+                        self.scroll.scroll_to_cursor = true;
                     }
                     Err(e) => self.editor.status_notice = Some(e),
                 },
@@ -111,10 +116,25 @@ impl RabitApp {
 
     fn open_track_properties(&mut self, track_idx: usize) {
         if let Some(tr) = self.editor.song.tracks.get(track_idx) {
+            let matched = tuning_presets_for(tr.instrument_kind)
+                .iter()
+                .find(|p| p.offsets == tr.tuning)
+                .map(|p| p.name.to_string())
+                .or_else(|| {
+                    self.options
+                        .user_tunings
+                        .iter()
+                        .find(|u| u.instrument_kind == tr.instrument_kind && u.offsets == tr.tuning)
+                        .map(|u| u.name.clone())
+                })
+                .unwrap_or_else(|| "(Custom)".to_string());
             self.dialog = ActiveDialog::TrackProperties {
                 track_idx,
                 tab: TrackPropTab::Main,
                 draft: tr.clone(),
+                selected_preset: matched,
+                save_as_open: false,
+                save_as_name: String::new(),
             };
         }
     }
@@ -308,12 +328,12 @@ impl RabitApp {
         // Navigation Keys
         if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
             self.editor.move_cursor_spaces(-1, shift);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
             self.editor.move_cursor_spaces(1, shift);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
@@ -326,17 +346,17 @@ impl RabitApp {
         }
         if ctx.input(|i| i.key_pressed(Key::PageUp)) {
             self.editor.move_cursor_bar(-1, shift);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::PageDown)) {
             self.editor.move_cursor_bar(1, shift);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Home)) {
             self.editor.set_cursor(self.editor.cursor.track_idx, 0, self.editor.cursor.visual_string);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::End)) {
@@ -346,7 +366,7 @@ impl RabitApp {
                 .map_or(0, |t| t.spaces.len().saturating_sub(1));
             self.editor
                 .set_cursor(self.editor.cursor.track_idx, last, self.editor.cursor.visual_string);
-            self.scroll_to_cursor = true;
+            self.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Backspace)) {
@@ -363,7 +383,7 @@ impl RabitApp {
                     || self.editor.cursor.visual_string == t.string_count as isize
             });
             if !on_text_row {
-                self.editor.toggle_barline_at_cursor();
+                self.editor.clear_at_cursor_or_selection(false);
                 return;
             }
         }
@@ -422,9 +442,9 @@ impl RabitApp {
 
 impl eframe::App for RabitApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.last_theme_name != self.options.active_scheme_name {
+        if self.last_theme_name != self.options.active_theme_name {
             apply_theme_to_egui(ctx, &self.options.active_colors());
-            self.last_theme_name = self.options.active_scheme_name.clone();
+            self.last_theme_name = self.options.active_theme_name.clone();
         }
 
         let playback = self.midi.snapshot();
@@ -440,10 +460,16 @@ impl eframe::App for RabitApp {
         };
         let dirty_mark = if self.editor.dirty { " *" } else { "" };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "Rabit — {song_title}{dirty_mark}"
+            "Rabit v0.2 — {song_title}{dirty_mark}"
         )));
 
         self.handle_global_shortcuts(ctx);
+
+        let colors = self.options.active_colors();
+        let icon_fg = ThemeColors::contrast_fg(colors.chrome_surface);
+        let text_fg = ThemeColors::c(colors.chrome_text);
+        let accent_c = ThemeColors::c(colors.accent);
+        let accent_fg = ThemeColors::contrast_fg(colors.accent);
 
         // Top Menu Bar
         egui::TopBottomPanel::top("rabit_menu_bar").show(ctx, |ui| {
@@ -577,7 +603,7 @@ impl eframe::App for RabitApp {
                         self.dialog = ActiveDialog::RecreateBarLines { spaces_per_bar: 16 };
                         ui.close_menu();
                     }
-                    if ui.button("Toggle Bar Line at Cursor (Space / |)").clicked() {
+                    if ui.button("Toggle Bar Line at Cursor (|)").clicked() {
                         self.editor.toggle_barline_at_cursor();
                         ui.close_menu();
                     }
@@ -594,7 +620,11 @@ impl eframe::App for RabitApp {
                         ui.close_menu();
                     }
                     if ui.button("Alternate-Time Region (ATR)...").clicked() {
-                        self.dialog = ActiveDialog::Atr { den: 2, num: 3 };
+                        self.dialog = ActiveDialog::Atr {
+                            den: 2,
+                            num: 3,
+                            fallback_plain_len: 2,
+                        };
                         ui.close_menu();
                     }
                     ui.separator();
@@ -664,14 +694,14 @@ impl eframe::App for RabitApp {
                         self.dialog = ActiveDialog::Options {
                             tab: OptionsTab::Colors,
                             draft: self.options.clone(),
-                            new_scheme_name: String::new(),
+                            new_theme_name: String::new(),
                         };
                         ui.close_menu();
                     }
                 });
 
                 ui.menu_button("Help", |ui| {
-                    if ui.button("Keyboard Shortcuts & Effects Guide...").clicked() {
+                    if ui.button(icon_btn_text(icon::QUESTION, "Keyboard Shortcuts & Effects Guide...", icon_fg, text_fg, 13.0)).clicked() {
                         self.dialog = ActiveDialog::HelpShortcuts;
                         ui.close_menu();
                     }
@@ -679,32 +709,66 @@ impl eframe::App for RabitApp {
             });
         });
 
-        // Compact Studio Toolbar
+        // Compact Studio Toolbar with Contrast-Aware Phosphor Icons
         egui::TopBottomPanel::top("rabit_toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open").clicked() {
+                if ui.button(icon_btn_text(icon::FOLDER_OPEN, "Open", icon_fg, text_fg, 12.5)).clicked() {
                     self.open_tbt_dialog();
                 }
-                if ui.button("Save").clicked() {
+                if ui.button(icon_btn_text(icon::FLOPPY_DISK, "Save", icon_fg, text_fg, 12.5)).clicked() {
                     self.save_tbt(false);
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(!self.editor.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .add_enabled(
+                        !self.editor.undo_stack.is_empty(),
+                        egui::Button::new(icon_btn_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo", icon_fg, text_fg, 12.5)),
+                    )
                     .clicked()
                 {
                     self.editor.undo();
                 }
                 if ui
-                    .add_enabled(!self.editor.redo_stack.is_empty(), egui::Button::new("Redo"))
+                    .add_enabled(
+                        !self.editor.redo_stack.is_empty(),
+                        egui::Button::new(icon_btn_text(icon::ARROW_CLOCKWISE, "Redo", icon_fg, text_fg, 12.5)),
+                    )
                     .clicked()
                 {
                     self.editor.redo();
                 }
-                if ui.button("Dup Bar").on_hover_text("Duplicate current bar (Ctrl+D)").clicked() {
+                if ui
+                    .button(icon_btn_text(icon::SCISSORS, "Cut", icon_fg, text_fg, 12.5))
+                    .on_hover_text("Cut (Ctrl+X)")
+                    .clicked()
+                {
+                    self.editor.copy(true);
+                }
+                if ui
+                    .button(icon_btn_text(icon::COPY, "Copy", icon_fg, text_fg, 12.5))
+                    .on_hover_text("Copy (Ctrl+C)")
+                    .clicked()
+                {
+                    self.editor.copy(false);
+                }
+                if ui
+                    .button(icon_btn_text(icon::CLIPBOARD, "Paste", icon_fg, text_fg, 12.5))
+                    .on_hover_text("Paste (Ctrl+V)")
+                    .clicked()
+                {
+                    self.editor.paste();
+                }
+                if ui
+                    .button(icon_btn_text(icon::PLUS, "Dup Bar", icon_fg, text_fg, 12.5))
+                    .on_hover_text("Duplicate current bar (Ctrl+D)")
+                    .clicked()
+                {
                     self.editor.duplicate_current_bar();
                 }
-                if ui.button("Chord / Scale").clicked() {
+                if ui
+                    .button(icon_btn_text(icon::MUSIC_NOTES, "Chord / Scale", icon_fg, text_fg, 12.5))
+                    .clicked()
+                {
                     self.dialog = ActiveDialog::ChordScaleHelper {
                         tab: HelperTab::Chord,
                         root_fret: 0,
@@ -717,14 +781,37 @@ impl eframe::App for RabitApp {
                 ui.separator();
 
                 // Transport
-                if ui.button("▶ Track (F5)").clicked() {
+                let play_btn = egui::Button::new(icon_btn_text(
+                    icon::PLAY,
+                    "Track (F5)",
+                    if playback.is_playing { accent_fg } else { icon_fg },
+                    if playback.is_playing { accent_fg } else { text_fg },
+                    12.5,
+                ));
+                let play_all_btn = egui::Button::new(icon_btn_text(
+                    icon::PLAY,
+                    "All (F6)",
+                    if playback.is_playing { accent_fg } else { icon_fg },
+                    if playback.is_playing { accent_fg } else { text_fg },
+                    12.5,
+                ));
+                if ui
+                    .add(if playback.is_playing { play_btn.fill(accent_c) } else { play_btn })
+                    .clicked()
+                {
                     self.start_play(true);
                 }
-                if ui.button("▶ All (F6)").clicked() {
+                if ui
+                    .add(if playback.is_playing { play_all_btn.fill(accent_c) } else { play_all_btn })
+                    .clicked()
+                {
                     self.start_play(false);
                 }
                 if ui
-                    .add_enabled(playback.is_playing, egui::Button::new("■ Stop (F8)"))
+                    .add_enabled(
+                        playback.is_playing,
+                        egui::Button::new(icon_btn_text(icon::STOP, "Stop (F8)", icon_fg, text_fg, 12.5)),
+                    )
                     .clicked()
                 {
                     self.midi.stop();
@@ -732,7 +819,13 @@ impl eframe::App for RabitApp {
                 ui.separator();
 
                 if ui
-                    .button(format!("Tempo: {} BPM", self.editor.song.initial_tempo))
+                    .button(icon_btn_text(
+                        icon::METRONOME,
+                        &format!("{} BPM", self.editor.song.initial_tempo),
+                        icon_fg,
+                        text_fg,
+                        12.5,
+                    ))
                     .clicked()
                 {
                     self.dialog = ActiveDialog::Tempo {
@@ -742,17 +835,26 @@ impl eframe::App for RabitApp {
                         tap_intervals: Vec::new(),
                     };
                 }
-                if ui.button("Track Props").clicked() {
+                if ui
+                    .button(icon_btn_text(icon::SLIDERS_HORIZONTAL, "Track Props", icon_fg, text_fg, 12.5))
+                    .clicked()
+                {
                     self.open_track_properties(self.editor.cursor.track_idx);
                 }
-                if ui.button("Track FX (F)").clicked() {
+                if ui
+                    .button(icon_btn_text(icon::FADERS, "Track FX (F)", icon_fg, text_fg, 12.5))
+                    .clicked()
+                {
                     self.open_track_effects(false);
                 }
-                if ui.button("Themes & Options").clicked() {
+                if ui
+                    .button(icon_btn_text(icon::PALETTE, "Themes & Options", icon_fg, text_fg, 12.5))
+                    .clicked()
+                {
                     self.dialog = ActiveDialog::Options {
                         tab: OptionsTab::Colors,
                         draft: self.options.clone(),
-                        new_scheme_name: String::new(),
+                        new_theme_name: String::new(),
                     };
                 }
                 ui.separator();
@@ -783,11 +885,19 @@ impl eframe::App for RabitApp {
                     });
 
                 // Zoom Controls
-                if ui.small_button("-").clicked() {
+                if ui
+                    .small_button(icon_btn_text(icon::MAGNIFYING_GLASS_MINUS, "", icon_fg, text_fg, 12.0))
+                    .on_hover_text("Zoom Out (Ctrl+-)")
+                    .clicked()
+                {
                     self.adjust_zoom(self.options.zoom - 0.1);
                 }
                 ui.label(format!("{}%", (self.options.zoom * 100.0).round() as i32));
-                if ui.small_button("+").clicked() {
+                if ui
+                    .small_button(icon_btn_text(icon::MAGNIFYING_GLASS_PLUS, "", icon_fg, text_fg, 12.0))
+                    .on_hover_text("Zoom In (Ctrl++)")
+                    .clicked()
+                {
                     self.adjust_zoom(self.options.zoom + 0.1);
                 }
             });
@@ -882,7 +992,7 @@ impl eframe::App for RabitApp {
                     &mut self.editor,
                     &self.options,
                     playback,
-                    &mut self.scroll_to_cursor,
+                    &mut self.scroll,
                 );
                 match action {
                     CanvasAction::None => {}
@@ -911,7 +1021,7 @@ impl eframe::App for RabitApp {
             &mut self.editor,
             &mut self.options,
             &mut self.midi,
-            &mut self.scroll_to_cursor,
+            &mut self.scroll,
         );
     }
 
@@ -921,16 +1031,60 @@ impl eframe::App for RabitApp {
     }
 }
 
+fn icon_btn_text(
+    glyph: &str,
+    label: &str,
+    icon_color: egui::Color32,
+    text_color: egui::Color32,
+    size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        glyph,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(size + 1.0),
+            color: icon_color,
+            ..Default::default()
+        },
+    );
+    if !label.is_empty() {
+        job.append(
+            &format!(" {label}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(size),
+                color: text_color,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
 fn load_logo_texture(ctx: &Context) -> Option<egui::TextureHandle> {
-    let candidates = [
-        PathBuf::from("assets/logo.png"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("assets").join("logo.png")))
-            .unwrap_or_default(),
-    ];
+    #[cfg(has_embedded_logo)]
+    {
+        let embedded = include_bytes!("../../assets/logo.png");
+        if let Ok(img) = image::load_from_memory(embedded) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            return Some(ctx.load_texture("rabit_logo", color_img, egui::TextureOptions::LINEAR));
+        }
+    }
+
+    let mut candidates = vec![PathBuf::from("assets/logo.png")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join("logo.png"));
+            if let Some(p2) = dir.parent().and_then(|d| d.parent()) {
+                candidates.push(p2.join("assets").join("logo.png"));
+            }
+        }
+    }
     for p in candidates {
-        if !p.as_os_str().is_empty() && p.exists() {
+        if p.exists() {
             if let Ok(img) = image::open(&p) {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];

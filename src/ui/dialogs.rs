@@ -5,8 +5,10 @@ use crate::model::{
     CHORD_TEMPLATES, GM_DRUM_KEYS, GM_INSTRUMENTS, SCALE_TEMPLATES,
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
-use crate::theme::{AppOptions, ThemeColors, ThemeScheme};
+use crate::theme::{AppOptions, Theme, ThemeColors, UserTuningPreset};
+use crate::ui::canvas::CanvasScrollState;
 use egui::Context;
+use egui_phosphor::regular as icon;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,9 @@ pub enum ActiveDialog {
         track_idx: usize,
         tab: TrackPropTab,
         draft: Track,
+        selected_preset: String,
+        save_as_open: bool,
+        save_as_name: String,
     },
     TrackEffects {
         track_idx: usize,
@@ -60,7 +65,7 @@ pub enum ActiveDialog {
     Options {
         tab: OptionsTab,
         draft: AppOptions,
-        new_scheme_name: String,
+        new_theme_name: String,
     },
     NewSong {
         spaces_per_bar: usize,
@@ -88,6 +93,7 @@ pub enum ActiveDialog {
     Atr {
         den: u8,
         num: u8,
+        fallback_plain_len: usize,
     },
     ChordScaleHelper {
         tab: HelperTab,
@@ -124,7 +130,7 @@ pub fn render_active_dialog(
     editor: &mut EditorState,
     options: &mut AppOptions,
     midi: &mut MidiEngine,
-    scroll_to_cursor: &mut bool,
+    scroll: &mut CanvasScrollState,
 ) {
     let mut close = false;
 
@@ -170,6 +176,9 @@ pub fn render_active_dialog(
             track_idx,
             tab,
             draft,
+            selected_preset,
+            save_as_open,
+            save_as_name,
         } => {
             let ti = *track_idx;
             egui::Window::new(format!("Track {} Properties", ti + 1))
@@ -202,7 +211,8 @@ pub fn render_active_dialog(
                                             if ui.selectable_value(&mut draft.instrument_kind, k, k.label()).changed() {
                                                 draft.string_count = k.string_count();
                                                 draft.is_drum = k.is_drum();
-                                                draft.tuning = k.default_tuning();
+                                                draft.tuning = options.default_tuning_for(k);
+                                                *selected_preset = "(Standard)".to_string();
                                                 if draft.is_drum {
                                                     draft.highest_note = 99;
                                                     draft.display_midi_notes = true;
@@ -239,39 +249,176 @@ pub fn render_active_dialog(
                                 ui.label("Pitch Bend (cents):");
                                 ui.add(egui::Slider::new(&mut draft.pitch_bend, -2400..=2400));
                                 ui.end_row();
-
-                                ui.label("Transpose (half steps):");
-                                ui.add(egui::DragValue::new(&mut draft.transpose_half_steps).range(-24..=24));
-                                ui.end_row();
                             });
                             ui.add_space(4.0);
-                            ui.checkbox(&mut draft.display_midi_notes, "Display tuning as MIDI note numbers");
                             ui.checkbox(&mut draft.show_top_line_text, "Display Top Text Line");
                             ui.checkbox(&mut draft.show_bottom_line_text, "Display Bottom Text Line");
                         }
                         TrackPropTab::Tuning => {
-                            let presets = tuning_presets_for(draft.instrument_kind);
-                            ui.horizontal(|ui| {
-                                ui.label("Preset:");
-                                egui::ComboBox::from_id_salt("tp_tuning_preset")
-                                    .selected_text("Apply Preset...")
-                                    .show_ui(ui, |ui| {
-                                        for p in presets {
-                                            if ui.button(p.name).clicked() {
-                                                draft.tuning = p.offsets;
-                                            }
+                            let builtin_presets = tuning_presets_for(draft.instrument_kind);
+                            let matching_user: Vec<UserTuningPreset> = options
+                                .user_tunings
+                                .iter()
+                                .filter(|u| u.instrument_kind == draft.instrument_kind)
+                                .cloned()
+                                .collect();
+
+                            ui.columns(2, |cols| {
+                                // Left column: Tuning steppers (TabIt style)
+                                cols[0].strong("Tuning");
+                                cols[0].separator();
+                                cols[0].add_space(4.0);
+                                for vs in 0..(draft.string_count as usize) {
+                                    let ls = EditorState::visual_to_logical(draft, vs as isize);
+                                    let (base_lbl, rel) = draft.tuning_display_pair(ls);
+                                    let disp = if rel == 0 {
+                                        format!("{base_lbl:<3}")
+                                    } else if rel > 0 {
+                                        format!("{base_lbl:<2} +{rel}")
+                                    } else {
+                                        format!("{base_lbl:<2} {rel}")
+                                    };
+                                    cols[0].horizontal(|ui| {
+                                        if ui.button(icon::CARET_LEFT).on_hover_text("Tune down 1 semitone").clicked() {
+                                            draft.tuning[ls] = (draft.tuning[ls] - 1).clamp(-64, 64);
+                                        }
+                                        ui.add_sized(
+                                            [74.0, 22.0],
+                                            egui::Button::new(egui::RichText::new(disp).monospace().strong())
+                                                .frame(true),
+                                        );
+                                        if ui.button(icon::CARET_RIGHT).on_hover_text("Tune up 1 semitone").clicked() {
+                                            draft.tuning[ls] = (draft.tuning[ls] + 1).clamp(-64, 64);
                                         }
                                     });
-                            });
-                            ui.add_space(6.0);
-                            for vs in 0..(draft.string_count as usize) {
-                                let ls = EditorState::visual_to_logical(draft, vs as isize);
-                                let note_name = draft.string_label(ls);
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("String {} ({note_name}):", vs + 1));
-                                    ui.add(egui::DragValue::new(&mut draft.tuning[ls]).range(-64..=64));
+                                }
+
+                                // Right column: Presets list & management
+                                cols[1].strong("Presets");
+                                cols[1].separator();
+                                egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("tuning_presets_scroll")
+                                        .max_height(148.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            for p in builtin_presets {
+                                                let sel = *selected_preset == p.name;
+                                                if ui.selectable_label(sel, p.name).clicked() {
+                                                    *selected_preset = p.name.to_string();
+                                                    draft.tuning = p.offsets;
+                                                }
+                                            }
+                                            for up in &matching_user {
+                                                let sel = *selected_preset == up.name;
+                                                let lbl = if up.is_default {
+                                                    format!("{} [Default]", up.name)
+                                                } else {
+                                                    up.name.clone()
+                                                };
+                                                if ui.selectable_label(sel, lbl).clicked() {
+                                                    *selected_preset = up.name.clone();
+                                                    draft.tuning = up.offsets;
+                                                }
+                                            }
+                                        });
                                 });
-                            }
+
+                                cols[1].add_space(4.0);
+                                let is_user_selected = matching_user.iter().any(|u| u.name == *selected_preset);
+                                cols[1].horizontal_wrapped(|ui| {
+                                    if ui.button("Save As...").clicked() {
+                                        *save_as_open = !*save_as_open;
+                                        if save_as_name.is_empty() {
+                                            *save_as_name = if is_user_selected {
+                                                selected_preset.clone()
+                                            } else {
+                                                "Custom Tuning".to_string()
+                                            };
+                                        }
+                                    }
+                                    if ui.add_enabled(is_user_selected, egui::Button::new("Delete")).clicked() {
+                                        options.delete_user_tuning(draft.instrument_kind, selected_preset);
+                                        *selected_preset = "(Standard)".to_string();
+                                    }
+                                    if ui.button("Set Default").clicked() {
+                                        let target_name = if selected_preset.trim().is_empty() {
+                                            "(Custom Default)".to_string()
+                                        } else {
+                                            selected_preset.clone()
+                                        };
+                                        options.save_user_tuning(UserTuningPreset {
+                                            name: target_name.clone(),
+                                            instrument_kind: draft.instrument_kind,
+                                            offsets: draft.tuning,
+                                            is_default: true,
+                                        });
+                                        *selected_preset = target_name;
+                                        editor.status_notice = Some(format!(
+                                            "Saved default {} tuning preset to tuning folder.",
+                                            draft.instrument_kind.label()
+                                        ));
+                                    }
+                                    if ui.button("Reset...").clicked() {
+                                        draft.tuning = draft.instrument_kind.default_tuning();
+                                        *selected_preset = "(Standard)".to_string();
+                                    }
+                                });
+
+                                if *save_as_open {
+                                    cols[1].add_space(4.0);
+                                    cols[1].horizontal(|ui| {
+                                        ui.label("Name:");
+                                        ui.text_edit_singleline(save_as_name);
+                                        if ui.button("Save").clicked() {
+                                            let trimmed = save_as_name.trim();
+                                            let name = if trimmed.is_empty() {
+                                                format!("Custom {}", matching_user.len() + 1)
+                                            } else {
+                                                trimmed.to_string()
+                                            };
+                                            options.save_user_tuning(UserTuningPreset {
+                                                name: name.clone(),
+                                                instrument_kind: draft.instrument_kind,
+                                                offsets: draft.tuning,
+                                                is_default: false,
+                                            });
+                                            *selected_preset = name;
+                                            *save_as_open = false;
+                                        }
+                                    });
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.strong("Options");
+                            ui.separator();
+                            ui.checkbox(
+                                &mut draft.display_midi_notes,
+                                "Display MIDI key numbers instead of note names",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("When playing, transpose");
+                                let mut abs_val = draft.transpose_half_steps.unsigned_abs().min(24);
+                                let mut up = draft.transpose_half_steps > 0;
+                                let changed_val = ui
+                                    .add(egui::DragValue::new(&mut abs_val).range(0..=24))
+                                    .changed();
+                                ui.label("half-steps");
+                                let dir_lbl = if up { "up" } else { "down" };
+                                let mut changed_dir = false;
+                                egui::ComboBox::from_id_salt("tp_transpose_dir")
+                                    .selected_text(dir_lbl)
+                                    .width(68.0)
+                                    .show_ui(ui, |ui| {
+                                        changed_dir |= ui.selectable_value(&mut up, false, "down").changed();
+                                        changed_dir |= ui.selectable_value(&mut up, true, "up").changed();
+                                    });
+                                if changed_val || changed_dir {
+                                    let s = abs_val as i8;
+                                    draft.transpose_half_steps = if up { s } else { -s };
+                                }
+                            });
                         }
                         TrackPropTab::Playback => {
                             egui::Grid::new("tp_pb").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -537,12 +684,12 @@ pub fn render_active_dialog(
         ActiveDialog::Options {
             tab,
             draft,
-            new_scheme_name,
+            new_theme_name,
         } => {
             egui::Window::new("Rabit Options & Theme Customizer")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(540.0)
+                .default_width(560.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(tab, OptionsTab::Misc, "Misc");
@@ -565,49 +712,55 @@ pub fn render_active_dialog(
                         }
                         OptionsTab::Colors => {
                             ui.horizontal(|ui| {
-                                ui.label("Color Scheme:");
-                                egui::ComboBox::from_id_salt("opt_scheme_sel")
-                                    .selected_text(&draft.active_scheme_name)
+                                ui.label("Theme:");
+                                egui::ComboBox::from_id_salt("opt_theme_sel")
+                                    .selected_text(&draft.active_theme_name)
                                     .show_ui(ui, |ui| {
-                                        for s in &draft.schemes {
-                                            ui.selectable_value(&mut draft.active_scheme_name, s.name.clone(), &s.name);
+                                        for t in &draft.themes {
+                                            ui.selectable_value(&mut draft.active_theme_name, t.name.clone(), &t.name);
                                         }
                                     });
                             });
                             ui.horizontal(|ui| {
-                                ui.text_edit_singleline(new_scheme_name);
+                                ui.text_edit_singleline(new_theme_name);
                                 if ui.button("Create Custom Copy").clicked() {
-                                    let name = if new_scheme_name.trim().is_empty() {
-                                        format!("Custom {}", draft.schemes.len() + 1)
+                                    let name = if new_theme_name.trim().is_empty() {
+                                        format!("Custom {}", draft.themes.len() + 1)
                                     } else {
-                                        new_scheme_name.trim().to_string()
+                                        new_theme_name.trim().to_string()
                                     };
                                     let colors = draft.active_colors();
-                                    draft.schemes.push(ThemeScheme {
-                                        name: name.clone(),
-                                        built_in: false,
-                                        colors,
-                                    });
-                                    draft.active_scheme_name = name;
-                                    new_scheme_name.clear();
+                                    if let Some(existing) = draft.themes.iter_mut().find(|t| t.name == name) {
+                                        existing.colors = colors;
+                                        existing.built_in = false;
+                                    } else {
+                                        draft.themes.push(Theme {
+                                            name: name.clone(),
+                                            built_in: false,
+                                            colors,
+                                        });
+                                    }
+                                    draft.active_theme_name = name;
+                                    new_theme_name.clear();
                                 }
                                 let is_builtin = draft
-                                    .schemes
+                                    .themes
                                     .iter()
-                                    .find(|s| s.name == draft.active_scheme_name)
-                                    .is_none_or(|s| s.built_in);
-                                if !is_builtin && ui.button("Delete Custom").clicked() {
-                                    let del = draft.active_scheme_name.clone();
-                                    draft.schemes.retain(|s| s.name != del);
-                                    draft.active_scheme_name = "rSynth Dark".to_string();
+                                    .find(|t| t.name == draft.active_theme_name)
+                                    .is_none_or(|t| t.built_in);
+                                if !is_builtin && ui.button("Delete Theme").clicked() {
+                                    let del = draft.active_theme_name.clone();
+                                    draft.themes.retain(|t| t.name != del);
+                                    draft.active_theme_name = "rSynth Dark".to_string();
                                 }
                             });
 
+                            ui.weak("Themes are saved individually as .json files in %APPDATA%\\rabit\\themes\\ for easy sharing.");
                             ui.separator();
                             if let Some(active) = draft
-                                .schemes
+                                .themes
                                 .iter_mut()
-                                .find(|s| s.name == draft.active_scheme_name)
+                                .find(|t| t.name == draft.active_theme_name)
                             {
                                 let c = &mut active.colors;
                                 if active.built_in {
@@ -631,6 +784,9 @@ pub fn render_active_dialog(
                                     ui.end_row();
                                     color_row(ui, "Chrome Background", &mut c.chrome_bg);
                                     color_row(ui, "Chrome Surface", &mut c.chrome_surface);
+                                    ui.end_row();
+                                    color_row(ui, "Chrome Border", &mut c.chrome_border);
+                                    color_row(ui, "Chrome Text", &mut c.chrome_text);
                                     ui.end_row();
                                 });
                             }
@@ -680,8 +836,19 @@ pub fn render_active_dialog(
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Save Options").clicked() {
+                            for old_t in &options.themes {
+                                if !old_t.built_in && !draft.themes.iter().any(|nt| nt.name == old_t.name) {
+                                    AppOptions::delete_theme_file(&old_t.name);
+                                }
+                            }
+                            for new_t in &draft.themes {
+                                if !new_t.built_in {
+                                    let _ = AppOptions::save_theme_file(new_t);
+                                }
+                            }
                             *options = draft.clone();
                             options.save();
+                            apply_theme_to_egui(ctx, &options.active_colors());
                             let _ = midi.open_port(&options.preferred_midi_port);
                             close = true;
                         }
@@ -712,7 +879,7 @@ pub fn render_active_dialog(
                 ui.horizontal(|ui| {
                     if ui.button("Create").clicked() {
                         editor.new_blank_song(*spaces_per_bar, *num_bars, *tempo);
-                        *scroll_to_cursor = true;
+                        scroll.scroll_to_cursor = true;
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -735,7 +902,7 @@ pub fn render_active_dialog(
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Add").clicked() {
-                        editor.add_track(*kind);
+                        editor.add_track(*kind, Some(options.default_tuning_for(*kind)));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -834,7 +1001,7 @@ pub fn render_active_dialog(
                             if let Some(tr) = editor.current_track() {
                                 let sp = tr.plain_to_track_space(plain);
                                 editor.set_cursor(editor.cursor.track_idx, sp, editor.cursor.visual_string);
-                                *scroll_to_cursor = true;
+                                scroll.scroll_to_cursor = true;
                             }
                         }
                         close = true;
@@ -866,25 +1033,28 @@ pub fn render_active_dialog(
                 });
             });
         }
-        ActiveDialog::Atr { den, num } => {
+        ActiveDialog::Atr {
+            den,
+            num,
+            fallback_plain_len,
+        } => {
             egui::Window::new("Alternate-Time Region (ATR)").collapsible(false).show(ctx, |ui| {
-                ui.label("Scales the space timing by Denominator / Numerator:");
+                ui.label("Scales timing by Denominator / Numerator (e.g. 2/3 fits 3 triplets into 2 plain spaces):");
                 ui.horizontal(|ui| {
                     if ui.small_button("2/3 (Triplet)").clicked() {
                         *den = 2;
                         *num = 3;
+                        *fallback_plain_len = 2;
                     }
                     if ui.small_button("4/5 (Quintuplet)").clicked() {
                         *den = 4;
                         *num = 5;
+                        *fallback_plain_len = 4;
                     }
                     if ui.small_button("1/2 (Half Space)").clicked() {
                         *den = 1;
                         *num = 2;
-                    }
-                    if ui.small_button("1/1 (Normal)").clicked() {
-                        *den = 1;
-                        *num = 1;
+                        *fallback_plain_len = 1;
                     }
                 });
                 ui.horizontal(|ui| {
@@ -892,9 +1062,24 @@ pub fn render_active_dialog(
                     ui.label("/");
                     ui.add(egui::DragValue::new(num).range(1..=16));
                 });
+                if let Some(sel) = editor.selection {
+                    ui.weak(format!(
+                        "Applying across active selection ({} space(s)).",
+                        sel.end_space - sel.start_space + 1
+                    ));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Plain spaces to replace:");
+                        ui.add(egui::DragValue::new(fallback_plain_len).range(1..=16));
+                    });
+                }
                 ui.horizontal(|ui| {
-                    if ui.button("Apply to Selection / Space").clicked() {
-                        editor.apply_atr(*den, *num);
+                    if ui.button("Apply ATR").clicked() {
+                        editor.apply_atr(*den, *num, *fallback_plain_len);
+                        close = true;
+                    }
+                    if ui.button("Remove ATR at Cursor").clicked() {
+                        editor.remove_atr();
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1104,6 +1289,7 @@ pub fn render_active_dialog(
                         ui.heading("Navigation & Editing");
                         ui.label("• 0–9: Enter fret / drum note (two digits combine up to Track Highest Note)");
                         ui.label("• x / *: Enter Muted ('x') or Stop Ring ('*')");
+                        ui.label("• Spacebar / Delete: Clear fret / text at cursor or selection");
                         ui.label("• Arrows / PageUp / PageDown / Home / End: Navigate strings, spaces, bars, tracks");
                         ui.label("• Click & Drag or Shift+Arrows: Select range across spaces");
                         ui.label("• Ctrl+Z / Ctrl+Y: Multi-level Undo / Redo");
@@ -1118,7 +1304,7 @@ pub fn render_active_dialog(
                         ui.label("• h / p / b / ^ / r / / / \\ / ~ / < / s / t / w / {: Visual guitar phrasing effects");
                         ui.label("• F: Open Track Effects (V Volume, T Tempo, I Instrument, P Pan, R Reverb, C Chorus, M Mod, B Bend)");
                         ui.label("• Shift+F: Quick-open Track Effects with last used effect");
-                        ui.label("• Spacebar / |: Toggle Bar Line   |   Ctrl+B: Toggle Double Bar / Staff Break");
+                        ui.label("• | (Pipe): Toggle Bar Line   |   Ctrl+B: Toggle Double Bar / Staff Break");
                         ui.label("• [ and ]: Open Repeat / Close Repeat");
                         ui.add_space(6.0);
                         ui.heading("Playback & Zoom");

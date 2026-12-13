@@ -1,4 +1,4 @@
-use crate::editor::{CursorPos, EditorState, SelectionRange};
+use crate::editor::{EditorState, SelectionRange};
 use crate::midi::PlaybackShared;
 use crate::model::{Song, Track, MUTED_STRING, STOPPED_STRING};
 use crate::theme::{AppOptions, ThemeColors};
@@ -14,6 +14,22 @@ pub enum CanvasAction {
     OpenTrackProperties(usize),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CanvasScrollState {
+    pub scroll_to_cursor: bool,
+    pub pending_scroll_x: Option<f32>,
+    pub last_scroll_x: f32,
+    pub last_view_grid_w: f32,
+    pub last_followed_playhead: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpaceLayout {
+    x: f32,
+    w: f32,
+    plain_start: f64,
+}
+
 struct TrackLayout {
     track_idx: usize,
     y_top: f32,
@@ -22,6 +38,18 @@ struct TrackLayout {
     top_text_y: Option<f32>,
     bottom_text_y: Option<f32>,
     fx_y: f32,
+    spaces: Vec<SpaceLayout>,
+}
+
+fn compute_space_layouts(tr: &Track, col_w: f32) -> Vec<SpaceLayout> {
+    tr.space_plain_positions()
+        .into_iter()
+        .map(|(plain_start, factor)| SpaceLayout {
+            x: (plain_start as f32) * col_w,
+            w: (factor as f32) * col_w,
+            plain_start,
+        })
+        .collect()
 }
 
 pub fn render_tab_canvas(
@@ -29,14 +57,14 @@ pub fn render_tab_canvas(
     editor: &mut EditorState,
     options: &AppOptions,
     playback: PlaybackShared,
-    scroll_to_cursor: &mut bool,
+    scroll: &mut CanvasScrollState,
 ) -> CanvasAction {
     let colors = options.active_colors();
     let zoom = options.zoom.clamp(0.6, 2.2);
-    let col_w = 22.0 * zoom;
+    let col_w = 24.0 * zoom;
     let row_h = 15.0 * zoom;
-    let ruler_h = 26.0 * zoom;
-    let gutter_w = 64.0 * zoom;
+    let ruler_h = 28.0 * zoom;
+    let gutter_w = 66.0 * zoom;
     let track_header_h = 18.0 * zoom;
     let fx_row_h = 16.0 * zoom;
     let track_gap = 10.0 * zoom;
@@ -56,12 +84,14 @@ pub fn render_tab_canvas(
     let accent_color = ThemeColors::c(colors.accent);
     let chrome_surface = ThemeColors::c(colors.chrome_surface);
     let chrome_border = ThemeColors::c(colors.chrome_border);
+    let chrome_fg = ThemeColors::contrast_fg(colors.chrome_surface);
 
     let mut action = CanvasAction::None;
 
-    // Precompute track vertical layout
+    // Precompute vertical and horizontal (fractional ATR-aware) track layouts
     let mut layouts = Vec::with_capacity(editor.song.tracks.len());
     let mut cur_y = ruler_h + 6.0 * zoom;
+    let mut max_plain_cols = editor.song.plain_space_count as f32;
     for (ti, tr) in editor.song.tracks.iter().enumerate() {
         let y_top = cur_y;
         cur_y += track_header_h;
@@ -87,6 +117,10 @@ pub fn render_tab_canvas(
         let fx_y = cur_y + fx_row_h * 0.5;
         cur_y += fx_row_h;
         let y_bottom = cur_y;
+        let spaces = compute_space_layouts(tr, col_w);
+        if let Some(last) = spaces.last() {
+            max_plain_cols = max_plain_cols.max((last.x + last.w) / col_w);
+        }
         layouts.push(TrackLayout {
             track_idx: ti,
             y_top,
@@ -95,11 +129,12 @@ pub fn render_tab_canvas(
             top_text_y,
             bottom_text_y,
             fx_y,
+            spaces,
         });
         cur_y += track_gap;
     }
 
-    let content_cols = editor.song.plain_space_count.max(16) + 2;
+    let content_cols = (max_plain_cols.ceil() as usize).max(16) + 2;
     let total_w = gutter_w + (content_cols as f32) * col_w;
     let total_h = cur_y.max(ui.available_height());
 
@@ -107,21 +142,37 @@ pub fn render_tab_canvas(
         .id_salt("rabit_tab_scroll")
         .auto_shrink([false, false]);
 
-    if *scroll_to_cursor {
-        if let Some(tr) = editor.song.tracks.get(editor.cursor.track_idx) {
-            let plain = tr.track_space_to_plain(editor.cursor.space_idx);
-            let target_x = if options.scroll_bar_at_a_time {
-                let (b0, _) = editor.current_bar_plain_bounds();
-                (b0 as f32 * col_w - 24.0 * zoom).max(0.0)
-            } else {
-                (plain as f32 * col_w - ui.available_width() * 0.35).max(0.0)
-            };
-            scroll_area = scroll_area.horizontal_scroll_offset(target_x);
+    // Apply cursor jump only if cursor left visible viewport
+    if scroll.scroll_to_cursor {
+        if let Some(tl) = layouts.get(editor.cursor.track_idx) {
+            if let Some(sp_l) = tl.spaces.get(editor.cursor.space_idx) {
+                let view_w = if scroll.last_view_grid_w > 40.0 {
+                    scroll.last_view_grid_w
+                } else {
+                    (ui.available_width() - gutter_w).max(120.0)
+                };
+                let cur_sx = scroll.last_scroll_x;
+                if sp_l.x < cur_sx + 6.0 {
+                    scroll.pending_scroll_x = Some((sp_l.x - col_w * 2.0).max(0.0));
+                } else if sp_l.x + sp_l.w > cur_sx + view_w - 24.0 * zoom {
+                    let target = if options.scroll_bar_at_a_time {
+                        let (b0, _) = editor.current_bar_plain_bounds();
+                        (b0 as f32 * col_w - 16.0 * zoom).max(0.0)
+                    } else {
+                        (sp_l.x + sp_l.w - view_w + col_w * 3.0).max(0.0)
+                    };
+                    scroll.pending_scroll_x = Some(target);
+                }
+            }
         }
-        *scroll_to_cursor = false;
+        scroll.scroll_to_cursor = false;
     }
 
-    scroll_area.show(ui, |ui| {
+    if let Some(target_x) = scroll.pending_scroll_x.take() {
+        scroll_area = scroll_area.horizontal_scroll_offset(target_x.max(0.0));
+    }
+
+    let scroll_out = scroll_area.show(ui, |ui| {
         let (alloc_rect, response) =
             ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click_and_drag());
         let clip = ui.clip_rect();
@@ -134,21 +185,20 @@ pub fn render_tab_canvas(
         // Horizontal scroll offset
         let scroll_x = (clip.left() - origin.x).max(0.0);
         let grid_origin_x = origin.x + gutter_w;
-        let vis_start_col = ((scroll_x - col_w * 2.0).max(0.0) / col_w).floor() as usize;
-        let vis_end_col =
-            (((scroll_x + clip.width()).max(0.0) / col_w).ceil() as usize + 2).min(editor.song.plain_space_count);
+        let vis_min_x = (scroll_x - col_w * 2.0).max(0.0);
+        let vis_max_x = scroll_x + clip.width() + col_w * 2.0;
+        let vis_start_col = (vis_min_x / col_w).floor() as usize;
+        let vis_end_col = ((vis_max_x / col_w).ceil() as usize).min(editor.song.plain_space_count);
 
-        // 1. Selection & Active-Track Band Highlights
+        // 1. Selection Highlights
         if let Some(sel) = editor.selection {
             draw_selection_overlay(
                 &painter,
-                &editor.song,
                 &layouts,
                 sel,
                 editor.select_all_tracks,
                 grid_origin_x,
                 origin.y,
-                col_w,
                 row_h,
                 ThemeColors::ca(colors.accent, 52),
                 ThemeColors::ca(colors.accent, 140),
@@ -167,13 +217,8 @@ pub fn render_tab_canvas(
                 continue;
             }
 
-            if is_active_track {
-                painter.rect_filled(
-                    track_rect,
-                    CornerRadius::ZERO,
-                    ThemeColors::ca(colors.accent, 14),
-                );
-            }
+            // NOTE: Never paint a translucent tint over the staff background so string lines stay sharp.
+            // Active track is indicated clearly in the left gutter & track header text.
 
             // Track mini header strip (right of gutter, subtle inline info)
             let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
@@ -197,12 +242,20 @@ pub fn render_tab_canvas(
                 Align2::LEFT_CENTER,
                 hdr_text,
                 FontId::proportional(small_font),
-                if is_active_track { tuning_color } else { ThemeColors::ca(colors.tuning_text, 155) },
+                if is_active_track {
+                    accent_color
+                } else {
+                    ThemeColors::ca(colors.tuning_text, 165)
+                },
             );
 
             // String horizontal lines
             let line_x0 = (clip.left() + gutter_w).max(grid_origin_x);
-            let line_x1 = (grid_origin_x + editor.song.plain_space_count as f32 * col_w).min(clip.right());
+            let track_end_x = tl
+                .spaces
+                .last()
+                .map_or(editor.song.plain_space_count as f32 * col_w, |l| l.x + l.w);
+            let line_x1 = (grid_origin_x + track_end_x).min(clip.right());
             for &sy in &tl.string_ys {
                 let y = origin.y + sy;
                 painter.line_segment(
@@ -212,14 +265,14 @@ pub fn render_tab_canvas(
             }
 
             // Subtle beat subdivision lines
-            for plain_sp in vis_start_col..vis_end_col {
+            for plain_sp in vis_start_col..=vis_end_col {
                 if plain_sp % 4 == 0 && !editor.song.bar_lines.contains_key(&plain_sp) {
                     let x = grid_origin_x + plain_sp as f32 * col_w;
                     let top_y = origin.y + tl.string_ys.first().copied().unwrap_or(tl.y_top);
                     let bot_y = origin.y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom);
                     painter.line_segment(
                         [Pos2::new(x, top_y), Pos2::new(x, bot_y)],
-                        Stroke::new(1.0, ThemeColors::ca(colors.lines, 85)),
+                        Stroke::new(1.0, ThemeColors::ca(colors.lines, 90)),
                     );
                 }
             }
@@ -274,7 +327,7 @@ pub fn render_tab_canvas(
                 }
             }
 
-            // Playback moving bar & highlight plain position
+            // Playback moving bar
             if playback.is_playing && options.display_moving_bar_during_playback {
                 let px = grid_origin_x + playback.current_plain_space as f32 * col_w + col_w * 0.5;
                 if px >= clip.left() && px <= clip.right() {
@@ -285,21 +338,38 @@ pub fn render_tab_canvas(
                 }
             }
 
-            // Visible spaces (mapped via plain index so ATR spaces show cleanly)
-            let plain_map = tr.build_plain_to_track_index();
-            for plain_sp in vis_start_col..vis_end_col {
-                let Some(sp_list) = plain_map.get(&plain_sp) else { continue };
-                let sub_count = sp_list.len().max(1);
-                for (sub_i, &sp_idx) in sp_list.iter().enumerate() {
-                    let Some(space) = tr.spaces.get(sp_idx) else { continue };
-                    let sub_w = col_w / (sub_count as f32);
-                    let cell_x = grid_origin_x + (plain_sp as f32) * col_w + (sub_i as f32) * sub_w + sub_w * 0.5;
+            // Visible spaces using exact fractional ATR positions
+            for (sp_idx, sp_l) in tl.spaces.iter().enumerate() {
+                if sp_l.x + sp_l.w < vis_min_x || sp_l.x > vis_max_x {
+                    continue;
+                }
+                let Some(space) = tr.spaces.get(sp_idx) else { continue };
+                let cell_x = grid_origin_x + sp_l.x + sp_l.w * 0.5;
 
-                    // ATR top marker if non-normal
-                    if let Some(atr) = space.atr {
-                        if !atr.is_normal() && sub_i == 0 {
+                // Contiguous ATR region bracket & ratio label (drawn once per contiguous matching block)
+                if let Some(atr) = space.atr {
+                    if !atr.is_normal() {
+                        let prev_same = sp_idx > 0
+                            && tr.spaces[sp_idx - 1].atr == Some(atr);
+                        if !prev_same {
+                            let mut end_idx = sp_idx;
+                            while end_idx + 1 < tr.spaces.len()
+                                && tr.spaces[end_idx + 1].atr == Some(atr)
+                            {
+                                end_idx += 1;
+                            }
+                            let run_x0 = grid_origin_x + sp_l.x + 2.0;
+                            let run_x1 = grid_origin_x
+                                + tl.spaces[end_idx].x
+                                + tl.spaces[end_idx].w
+                                - 2.0;
+                            let atr_y = origin.y + tl.y_top + track_header_h - 3.0;
+                            painter.line_segment(
+                                [Pos2::new(run_x0, atr_y), Pos2::new(run_x1, atr_y)],
+                                Stroke::new(1.0, ThemeColors::ca(colors.track_effects, 150)),
+                            );
                             painter.text(
-                                Pos2::new(cell_x, origin.y + tl.y_top + track_header_h - 4.0),
+                                Pos2::new((run_x0 + run_x1) * 0.5, atr_y - 1.0),
                                 Align2::CENTER_BOTTOM,
                                 format!("{}/{}", atr.den, atr.num),
                                 FontId::monospace((small_font * 0.85).max(7.0)),
@@ -307,167 +377,173 @@ pub fn render_tab_canvas(
                             );
                         }
                     }
-
-                    // Top text line
-                    if let (Some(ty), Some(ch_b)) = (tl.top_text_y, space.top_text) {
-                        let ch = ch_b as char;
-                        painter.text(
-                            Pos2::new(cell_x, origin.y + ty),
-                            Align2::CENTER_CENTER,
-                            ch.to_string(),
-                            FontId::monospace(small_font),
-                            text_line_color,
-                        );
-                    }
-
-                    // Bottom text line
-                    if let (Some(by), Some(ch_b)) = (tl.bottom_text_y, space.bottom_text) {
-                        let ch = ch_b as char;
-                        painter.text(
-                            Pos2::new(cell_x, origin.y + by),
-                            Align2::CENTER_CENTER,
-                            ch.to_string(),
-                            FontId::monospace(small_font),
-                            text_line_color,
-                        );
-                    }
-
-                    let is_playing_col = playback.is_playing
-                        && options.highlight_notes_during_playback
-                        && playback.current_plain_space == plain_sp;
-
-                    // Strings
-                    for vs in 0..(tr.string_count as usize) {
-                        let ls = EditorState::visual_to_logical(tr, vs as isize);
-                        let note = space.notes[ls];
-                        let eff = space.effects[ls];
-                        if note == 0 && eff == 0 {
-                            continue;
-                        }
-                        let cy = origin.y + tl.string_ys[vs];
-
-                        let (label, color) = if note == MUTED_STRING {
-                            ("x".to_string(), num_color)
-                        } else if note == STOPPED_STRING {
-                            ("*".to_string(), num_color)
-                        } else if note >= 0x80 {
-                            let fret = note - 0x80;
-                            if eff == 0x28 {
-                                (format!("({fret})"), eff_color)
-                            } else if (32..=126).contains(&eff) {
-                                (format!("{fret}{}", eff as char), num_color)
-                            } else {
-                                (fret.to_string(), num_color)
-                            }
-                        } else if (32..=126).contains(&eff) {
-                            ((eff as char).to_string(), eff_color)
-                        } else {
-                            continue;
-                        };
-
-                        let badge_w = (label.len() as f32 * (normal_font * 0.62) + 4.0).max(12.0 * zoom);
-                        let badge_rect = Rect::from_center_size(
-                            Pos2::new(cell_x, cy),
-                            Vec2::new(badge_w, row_h - 2.0),
-                        );
-
-                        if is_playing_col {
-                            painter.rect_filled(badge_rect, CornerRadius::same(3), hi_color);
-                        } else if !options.draw_numbers_transparently {
-                            painter.rect_filled(badge_rect, CornerRadius::same(2), bg_color);
-                        }
-
-                        painter.text(
-                            Pos2::new(cell_x, cy),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::monospace(normal_font),
-                            color,
-                        );
-                    }
-
-                    // Track effects row below staff
-                    if let Some(effs) = tr.track_effects.get(&sp_idx) {
-                        if !effs.is_empty() {
-                            let sym = if effs.len() > 1 {
-                                '+'
-                            } else {
-                                effs[0].letter()
-                            };
-                            let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
-                            let fx_rect = Rect::from_center_size(
-                                fx_center,
-                                Vec2::new(14.0 * zoom, fx_row_h - 2.0),
-                            );
-                            painter.rect_filled(
-                                fx_rect,
-                                CornerRadius::same(2),
-                                ThemeColors::ca(colors.track_effects, 36),
-                            );
-                            painter.text(
-                                fx_center,
-                                Align2::CENTER_CENTER,
-                                sym.to_string(),
-                                FontId::monospace(small_font),
-                                fx_color,
-                            );
-
-                            // Hover tooltip
-                            let tip = effs
-                                .iter()
-                                .map(|e| e.describe())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.interact(
-                                fx_rect.expand(3.0),
-                                egui::Id::new(("fx_tip", tl.track_idx, sp_idx)),
-                                egui::Sense::hover(),
-                            )
-                            .on_hover_text(tip);
-                        }
-                    }
                 }
-            }
-        }
 
-        // 3. Editing Cursor Box
-        let show_cursor = !(playback.is_playing && options.hide_cursor_while_playing);
-        if show_cursor {
-            if let Some(tl) = layouts.get(editor.cursor.track_idx) {
-                if let Some(tr) = editor.song.tracks.get(editor.cursor.track_idx) {
-                    let plain = tr.track_space_to_plain(editor.cursor.space_idx);
-                    let cx = grid_origin_x + (plain as f32) * col_w + col_w * 0.5;
-                    let cy = if editor.cursor.visual_string == -1 {
-                        tl.top_text_y.map(|y| origin.y + y)
-                    } else if editor.cursor.visual_string == tr.string_count as isize {
-                        tl.bottom_text_y.map(|y| origin.y + y)
+                // Top text line
+                if let (Some(ty), Some(ch_b)) = (tl.top_text_y, space.top_text) {
+                    let ch = ch_b as char;
+                    painter.text(
+                        Pos2::new(cell_x, origin.y + ty),
+                        Align2::CENTER_CENTER,
+                        ch.to_string(),
+                        FontId::monospace(small_font),
+                        text_line_color,
+                    );
+                }
+
+                // Bottom text line
+                if let (Some(by), Some(ch_b)) = (tl.bottom_text_y, space.bottom_text) {
+                    let ch = ch_b as char;
+                    painter.text(
+                        Pos2::new(cell_x, origin.y + by),
+                        Align2::CENTER_CENTER,
+                        ch.to_string(),
+                        FontId::monospace(small_font),
+                        text_line_color,
+                    );
+                }
+
+                let plain_bucket = (sp_l.plain_start + 1e-6).floor() as usize;
+                let is_playing_col = playback.is_playing
+                    && options.highlight_notes_during_playback
+                    && playback.current_plain_space == plain_bucket;
+
+                // Strings
+                for vs in 0..(tr.string_count as usize) {
+                    let ls = EditorState::visual_to_logical(tr, vs as isize);
+                    let note = space.notes[ls];
+                    let eff = space.effects[ls];
+                    if note == 0 && eff == 0 {
+                        continue;
+                    }
+                    let cy = origin.y + tl.string_ys[vs];
+
+                    let (label, color) = if note == MUTED_STRING {
+                        ("x".to_string(), num_color)
+                    } else if note == STOPPED_STRING {
+                        ("*".to_string(), num_color)
+                    } else if note >= 0x80 {
+                        let fret = note - 0x80;
+                        if eff == 0x28 {
+                            (format!("({fret})"), eff_color)
+                        } else if (32..=126).contains(&eff) {
+                            (format!("{fret}{}", eff as char), num_color)
+                        } else {
+                            (fret.to_string(), num_color)
+                        }
+                    } else if (32..=126).contains(&eff) {
+                        ((eff as char).to_string(), eff_color)
                     } else {
-                        tl.string_ys
-                            .get(editor.cursor.visual_string.max(0) as usize)
-                            .map(|y| origin.y + y)
+                        continue;
                     };
-                    if let Some(y) = cy {
-                        let cursor_rect = Rect::from_center_size(
-                            Pos2::new(cx, y),
-                            Vec2::new((col_w - 2.0).max(14.0), row_h),
+
+                    let badge_w = (label.len() as f32 * (normal_font * 0.58) + 3.0)
+                        .max(10.0 * zoom)
+                        .min((sp_l.w - 1.0).max(11.0 * zoom));
+                    let badge_rect = Rect::from_center_size(
+                        Pos2::new(cell_x, cy),
+                        Vec2::new(badge_w, row_h - 2.0),
+                    );
+
+                    if is_playing_col {
+                        painter.rect_filled(badge_rect, CornerRadius::same(3), hi_color);
+                    } else if !options.draw_numbers_transparently {
+                        painter.rect_filled(badge_rect, CornerRadius::same(2), bg_color);
+                    }
+
+                    painter.text(
+                        Pos2::new(cell_x, cy),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::monospace(normal_font),
+                        color,
+                    );
+                }
+
+                // Track effects row below staff
+                if let Some(effs) = tr.track_effects.get(&sp_idx) {
+                    if !effs.is_empty() {
+                        let sym = if effs.len() > 1 {
+                            '+'
+                        } else {
+                            effs[0].letter()
+                        };
+                        let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
+                        let fx_rect = Rect::from_center_size(
+                            fx_center,
+                            Vec2::new((sp_l.w - 2.0).clamp(11.0 * zoom, 15.0 * zoom), fx_row_h - 2.0),
                         );
                         painter.rect_filled(
-                            cursor_rect,
+                            fx_rect,
                             CornerRadius::same(2),
-                            ThemeColors::ca(colors.accent, 44),
+                            ThemeColors::ca(colors.track_effects, 36),
                         );
-                        painter.rect_stroke(
-                            cursor_rect,
-                            CornerRadius::same(2),
-                            Stroke::new(1.5, accent_color),
-                            StrokeKind::Inside,
+                        painter.text(
+                            fx_center,
+                            Align2::CENTER_CENTER,
+                            sym.to_string(),
+                            FontId::monospace(small_font),
+                            fx_color,
                         );
+
+                        let tip = effs
+                            .iter()
+                            .map(|e| e.describe())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.interact(
+                            fx_rect.expand(3.0),
+                            egui::Id::new(("fx_tip", tl.track_idx, sp_idx)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(tip);
                     }
                 }
             }
         }
 
-        // 4. Sticky Top Bar-Number Ruler
+        // 3. Editing Cursor Box (sized cleanly to the exact fractional SpaceLayout)
+        let show_cursor = !(playback.is_playing && options.hide_cursor_while_playing);
+        let mut cursor_ruler_x: Option<f32> = None;
+        if let Some(tl) = layouts.get(editor.cursor.track_idx) {
+            if let Some(tr) = editor.song.tracks.get(editor.cursor.track_idx) {
+                if let Some(sp_l) = tl.spaces.get(editor.cursor.space_idx) {
+                    let cx = grid_origin_x + sp_l.x + sp_l.w * 0.5;
+                    cursor_ruler_x = Some(cx);
+                    if show_cursor {
+                        let cy = if editor.cursor.visual_string == -1 {
+                            tl.top_text_y.map(|y| origin.y + y)
+                        } else if editor.cursor.visual_string == tr.string_count as isize {
+                            tl.bottom_text_y.map(|y| origin.y + y)
+                        } else {
+                            tl.string_ys
+                                .get(editor.cursor.visual_string.max(0) as usize)
+                                .map(|y| origin.y + y)
+                        };
+                        if let Some(y) = cy {
+                            let cw = (sp_l.w - 2.0).max(12.0 * zoom);
+                            let cursor_rect = Rect::from_center_size(
+                                Pos2::new(cx, y),
+                                Vec2::new(cw, row_h),
+                            );
+                            painter.rect_filled(
+                                cursor_rect,
+                                CornerRadius::same(2),
+                                ThemeColors::ca(colors.accent, 44),
+                            );
+                            painter.rect_stroke(
+                                cursor_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(1.5, accent_color),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Sticky Top Bar-Number Ruler with Beat & Space Ticks
         let ruler_rect = Rect::from_min_max(
             Pos2::new(clip.left(), clip.top()),
             Pos2::new(clip.right(), clip.top() + ruler_h),
@@ -480,32 +556,73 @@ pub fn render_tab_canvas(
             ],
             Stroke::new(1.0, chrome_border),
         );
+
         let bars = editor.song.sorted_bar_starts();
-        for (b_idx, &b_start) in bars.iter().enumerate() {
-            if b_start + 16 < vis_start_col || b_start > vis_end_col + 4 {
+        for plain_sp in vis_start_col..=vis_end_col {
+            let x = grid_origin_x + plain_sp as f32 * col_w;
+            if x < clip.left() + gutter_w - 2.0 || x > clip.right() + 2.0 {
                 continue;
             }
-            let x = grid_origin_x + b_start as f32 * col_w;
-            if x < clip.left() + gutter_w - 8.0 {
-                continue;
-            }
+            let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
+            let is_beat = plain_sp % 4 == 0;
+            let is_eighth = plain_sp % 2 == 0;
+
+            let (tick_h, tick_color, tick_w) = if is_bar {
+                (ruler_h - 3.0, bar_color, 1.3)
+            } else if is_beat {
+                (ruler_h * 0.54, ThemeColors::ca(colors.tuning_text, 165), 1.0)
+            } else if is_eighth {
+                (ruler_h * 0.34, ThemeColors::ca(colors.tuning_text, 105), 1.0)
+            } else {
+                (ruler_h * 0.19, ThemeColors::ca(colors.tuning_text, 65), 1.0)
+            };
+
             painter.line_segment(
                 [
-                    Pos2::new(x, ruler_rect.top() + 4.0),
+                    Pos2::new(x, ruler_rect.bottom() - tick_h),
                     Pos2::new(x, ruler_rect.bottom()),
                 ],
-                Stroke::new(1.2, bar_color),
+                Stroke::new(tick_w, tick_color),
             );
-            painter.text(
-                Pos2::new(x + 4.0, ruler_rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("{}", b_idx + 1),
-                FontId::monospace(small_font),
-                tuning_color,
-            );
+
+            if is_bar && plain_sp < editor.song.plain_space_count {
+                if let Some(b_idx) = bars.iter().position(|&b| b == plain_sp) {
+                    painter.text(
+                        Pos2::new(x + 4.0, ruler_rect.top() + ruler_h * 0.36),
+                        Align2::LEFT_CENTER,
+                        format!("{}", b_idx + 1),
+                        FontId::monospace(small_font),
+                        ThemeColors::ca(colors.tuning_text, 220),
+                    );
+                }
+            }
         }
 
-        // 5. Sticky Left Tuning Gutter (if always_keep_tuning_visible or scrolled near left)
+        if let Some(cx) = cursor_ruler_x {
+            if cx >= clip.left() + gutter_w {
+                painter.line_segment(
+                    [
+                        Pos2::new(cx, ruler_rect.top()),
+                        Pos2::new(cx, ruler_rect.bottom()),
+                    ],
+                    Stroke::new(2.5, accent_color),
+                );
+            }
+        }
+        if playback.is_playing && options.display_moving_bar_during_playback {
+            let px = grid_origin_x + playback.current_plain_space as f32 * col_w + col_w * 0.5;
+            if px >= clip.left() + gutter_w && px <= clip.right() {
+                painter.line_segment(
+                    [
+                        Pos2::new(px, ruler_rect.top()),
+                        Pos2::new(px, ruler_rect.bottom()),
+                    ],
+                    Stroke::new(2.5, fx_color),
+                );
+            }
+        }
+
+        // 5. Sticky Left Tuning Gutter
         let gutter_x = if options.always_keep_tuning_visible {
             clip.left()
         } else {
@@ -537,11 +654,20 @@ pub fn render_tab_canvas(
             for tl in &layouts {
                 let Some(tr) = editor.song.tracks.get_mut(tl.track_idx) else { continue };
                 let is_active = tl.track_idx == editor.cursor.track_idx;
+                if is_active {
+                    let stripe = Rect::from_min_max(
+                        Pos2::new(gutter_x, (origin.y + tl.y_top).max(ruler_rect.bottom())),
+                        Pos2::new(gutter_x + 3.0, (origin.y + tl.y_bottom).min(clip.bottom())),
+                    );
+                    if stripe.height() > 0.0 {
+                        painter.rect_filled(stripe, CornerRadius::ZERO, accent_color);
+                    }
+                }
+
                 let hy = origin.y + tl.y_top + track_header_h * 0.5;
                 if hy >= ruler_rect.bottom() && hy <= clip.bottom() {
-                    // Track badge + M / S buttons
                     painter.text(
-                        Pos2::new(gutter_x + 6.0, hy),
+                        Pos2::new(gutter_x + 7.0, hy),
                         Align2::LEFT_CENTER,
                         format!("T{}", tl.track_idx + 1),
                         FontId::monospace(small_font),
@@ -555,38 +681,32 @@ pub fn render_tab_canvas(
                         Pos2::new(gutter_x + gutter_w - 11.0 * zoom, hy),
                         Vec2::new(15.0 * zoom, 13.0 * zoom),
                     );
-                    painter.rect_filled(
-                        m_rect,
-                        CornerRadius::same(2),
-                        if tr.ui_muted {
-                            Color32::from_rgb(185, 65, 65)
-                        } else {
-                            chrome_surface
-                        },
-                    );
+                    let m_bg = if tr.ui_muted {
+                        [185, 65, 65]
+                    } else {
+                        colors.chrome_surface
+                    };
+                    painter.rect_filled(m_rect, CornerRadius::same(2), ThemeColors::c(m_bg));
                     painter.text(
                         m_rect.center(),
                         Align2::CENTER_CENTER,
                         "M",
                         FontId::monospace((small_font * 0.88).max(7.0)),
-                        Color32::WHITE,
+                        if tr.ui_muted { Color32::WHITE } else { chrome_fg },
                     );
 
-                    painter.rect_filled(
-                        s_rect,
-                        CornerRadius::same(2),
-                        if tr.ui_solo {
-                            Color32::from_rgb(200, 145, 35)
-                        } else {
-                            chrome_surface
-                        },
-                    );
+                    let s_bg = if tr.ui_solo {
+                        [200, 145, 35]
+                    } else {
+                        colors.chrome_surface
+                    };
+                    painter.rect_filled(s_rect, CornerRadius::same(2), ThemeColors::c(s_bg));
                     painter.text(
                         s_rect.center(),
                         Align2::CENTER_CENTER,
                         "S",
                         FontId::monospace((small_font * 0.88).max(7.0)),
-                        Color32::WHITE,
+                        if tr.ui_solo { Color32::WHITE } else { chrome_fg },
                     );
 
                     if let Some(p) = pointer_click {
@@ -657,7 +777,6 @@ pub fn render_tab_canvas(
                         &layouts,
                         origin,
                         grid_origin_x,
-                        col_w,
                         row_h,
                         gutter_rect.right(),
                     ) {
@@ -674,7 +793,6 @@ pub fn render_tab_canvas(
                         &layouts,
                         origin,
                         grid_origin_x,
-                        col_w,
                         row_h,
                         gutter_rect.right(),
                     ) {
@@ -689,7 +807,6 @@ pub fn render_tab_canvas(
                         &layouts,
                         origin,
                         grid_origin_x,
-                        col_w,
                         row_h,
                         gutter_rect.right(),
                     ) {
@@ -711,7 +828,6 @@ pub fn render_tab_canvas(
                         &layouts,
                         origin,
                         grid_origin_x,
-                        col_w,
                         row_h,
                         gutter_rect.right(),
                     ) {
@@ -741,28 +857,59 @@ pub fn render_tab_canvas(
         }
     });
 
+    // Save viewport bounds & auto-follow moving playhead
+    let cur_scroll_x = scroll_out.state.offset.x;
+    let view_grid_w = (scroll_out.inner_rect.width() - gutter_w).max(120.0);
+    scroll.last_scroll_x = cur_scroll_x;
+    scroll.last_view_grid_w = view_grid_w;
+
+    if playback.is_playing {
+        if scroll.last_followed_playhead != Some(playback.current_plain_space) {
+            scroll.last_followed_playhead = Some(playback.current_plain_space);
+            let px = playback.current_plain_space as f32 * col_w;
+            if px < cur_scroll_x + 6.0 || px + col_w > cur_scroll_x + view_grid_w - 24.0 * zoom {
+                let target = if options.scroll_bar_at_a_time {
+                    let bars = editor.song.sorted_bar_starts();
+                    let bar_start = bars
+                        .iter()
+                        .copied()
+                        .rfind(|&b| b <= playback.current_plain_space)
+                        .unwrap_or(playback.current_plain_space);
+                    (bar_start as f32 * col_w - 16.0 * zoom).max(0.0)
+                } else {
+                    (px - view_grid_w * 0.25).max(0.0)
+                };
+                scroll.pending_scroll_x = Some(target);
+            }
+        }
+    } else {
+        scroll.last_followed_playhead = None;
+    }
+
     action
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_selection_overlay(
     painter: &egui::Painter,
-    song: &Song,
     layouts: &[TrackLayout],
     sel: SelectionRange,
     all_tracks: bool,
     grid_origin_x: f32,
     origin_y: f32,
-    col_w: f32,
     row_h: f32,
     fill: Color32,
     border: Color32,
 ) {
-    let Some(anchor_tr) = song.tracks.get(sel.track_idx) else { return };
-    let p0 = anchor_tr.track_space_to_plain(sel.start_space);
-    let p1 = anchor_tr.track_space_to_plain(sel.end_space);
-    let x0 = grid_origin_x + p0 as f32 * col_w;
-    let x1 = grid_origin_x + (p1 + 1) as f32 * col_w;
+    let Some(anchor_tl) = layouts.get(sel.track_idx) else { return };
+    let (Some(s0), Some(s1)) = (
+        anchor_tl.spaces.get(sel.start_space),
+        anchor_tl.spaces.get(sel.end_space),
+    ) else {
+        return;
+    };
+    let x0 = grid_origin_x + s0.x;
+    let x1 = grid_origin_x + s1.x + s1.w;
 
     for tl in layouts {
         if !all_tracks && tl.track_idx != sel.track_idx {
@@ -777,23 +924,19 @@ fn draw_selection_overlay(
 }
 
 /// Returns `(track_idx, space_idx, visual_string)` where `visual_string == -99` means track effects row.
-#[allow(clippy::too_many_arguments)]
 fn hit_test_grid(
     pos: Pos2,
     song: &Song,
     layouts: &[TrackLayout],
     origin: Pos2,
     grid_origin_x: f32,
-    col_w: f32,
     row_h: f32,
     gutter_right: f32,
 ) -> Option<(usize, usize, isize)> {
     if pos.x < gutter_right {
         return None;
     }
-    let plain_sp = ((pos.x - grid_origin_x) / col_w)
-        .floor()
-        .max(0.0) as usize;
+    let rel_x = (pos.x - grid_origin_x).max(0.0);
     let rel_y = pos.y - origin.y;
 
     for tl in layouts {
@@ -801,9 +944,14 @@ fn hit_test_grid(
             continue;
         }
         let tr = &song.tracks[tl.track_idx];
-        let sp = tr
-            .plain_to_track_space(plain_sp)
-            .min(tr.spaces.len().saturating_sub(1));
+        if tl.spaces.is_empty() {
+            continue;
+        }
+        let sp = tl
+            .spaces
+            .iter()
+            .position(|s| rel_x >= s.x && rel_x < s.x + s.w)
+            .unwrap_or_else(|| tl.spaces.len().saturating_sub(1));
 
         if (rel_y - tl.fx_y).abs() <= row_h * 0.6 {
             return Some((tl.track_idx, sp, -99));

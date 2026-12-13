@@ -1,3 +1,4 @@
+use crate::model::InstrumentKind;
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -28,13 +29,44 @@ impl ThemeColors {
     pub fn ca(rgb: [u8; 3], alpha: u8) -> Color32 {
         Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)
     }
+
+    pub fn luminance(rgb: [u8; 3]) -> f32 {
+        (0.2126 * (rgb[0] as f32) + 0.7152 * (rgb[1] as f32) + 0.0722 * (rgb[2] as f32)) / 255.0
+    }
+
+    /// Returns high-contrast foreground color (crisp white or dark ink) for icons/text over `bg`.
+    pub fn contrast_fg(bg: [u8; 3]) -> Color32 {
+        if Self::luminance(bg) > 0.56 {
+            Color32::from_rgb(0x11, 0x18, 0x27)
+        } else {
+            Color32::from_rgb(0xF1, 0xF5, 0xF9)
+        }
+    }
+
+    /// Returns secondary foreground color with guaranteed legibility over `bg`.
+    pub fn contrast_fg_muted(bg: [u8; 3]) -> Color32 {
+        if Self::luminance(bg) > 0.56 {
+            Color32::from_rgb(0x33, 0x41, 0x55)
+        } else {
+            Color32::from_rgb(0xCB, 0xD5, 0xE1)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ThemeScheme {
+pub struct Theme {
     pub name: String,
     pub built_in: bool,
     pub colors: ThemeColors,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserTuningPreset {
+    pub name: String,
+    pub instrument_kind: InstrumentKind,
+    pub offsets: [i8; 8],
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,35 +86,72 @@ impl Default for FontSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppOptions {
+    #[serde(default = "default_true")]
     pub scroll_bar_at_a_time: bool,
+    #[serde(default)]
     pub mouse_wheel_vertical: bool,
+    #[serde(default)]
     pub draw_numbers_transparently: bool,
+    #[serde(default = "default_true")]
     pub always_keep_tuning_visible: bool,
+    #[serde(default)]
     pub hide_cursor_while_playing: bool,
+    #[serde(default = "default_true")]
     pub highlight_notes_during_playback: bool,
+    #[serde(default = "default_true")]
     pub display_moving_bar_during_playback: bool,
+    #[serde(default = "default_true")]
     pub enable_bank_selection: bool,
+    #[serde(default)]
     pub preferred_midi_port: String,
+    #[serde(default = "default_metro_vol")]
     pub metronome_volume: u8,
+    #[serde(default = "default_true")]
     pub accent_first_beat: bool,
+    #[serde(default = "default_metro_drum")]
     pub metronome_drum: u8,
+    #[serde(default = "default_zoom")]
     pub zoom: f32,
-    pub active_scheme_name: String,
-    pub schemes: Vec<ThemeScheme>,
+    #[serde(default = "default_theme_name", alias = "active_scheme_name")]
+    pub active_theme_name: String,
+    #[serde(default)]
     pub fonts: FontSettings,
+
+    /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
+    #[serde(skip)]
+    pub themes: Vec<Theme>,
+    /// Loaded dynamically from `%APPDATA%\rabit\tuning\*.json` (never serialized into options.json)
+    #[serde(skip)]
+    pub user_tunings: Vec<UserTuningPreset>,
 }
 
-pub fn builtin_schemes() -> Vec<ThemeScheme> {
+fn default_true() -> bool {
+    true
+}
+fn default_metro_vol() -> u8 {
+    96
+}
+fn default_metro_drum() -> u8 {
+    37
+}
+fn default_zoom() -> f32 {
+    1.0
+}
+fn default_theme_name() -> String {
+    "rSynth Dark".to_string()
+}
+
+pub fn builtin_themes() -> Vec<Theme> {
     vec![
-        ThemeScheme {
+        Theme {
             name: "rSynth Dark".to_string(),
             built_in: true,
             colors: ThemeColors {
                 background: [0x08, 0x1A, 0x24],
-                lines: [0x19, 0x3A, 0x4D],
-                bar_lines: [0x44, 0x79, 0x99],
-                tuning_text: [0x82, 0xBA, 0xD9],
-                numbers: [0xC7, 0xEC, 0xFF],
+                lines: [0x26, 0x52, 0x6B],
+                bar_lines: [0x4E, 0x86, 0xA8],
+                tuning_text: [0x8C, 0xC4, 0xE2],
+                numbers: [0xD2, 0xF0, 0xFF],
                 effects: [0x4E, 0xB8, 0xFF],
                 track_effects: [0x38, 0xD9, 0xC0],
                 blank_line_text: [0x93, 0xC5, 0xFD],
@@ -94,12 +163,12 @@ pub fn builtin_schemes() -> Vec<ThemeScheme> {
                 accent: [0x2D, 0x7D, 0xD2],
             },
         },
-        ThemeScheme {
+        Theme {
             name: "Midnight Studio".to_string(),
             built_in: true,
             colors: ThemeColors {
                 background: [0x0F, 0x13, 0x1A],
-                lines: [0x24, 0x2D, 0x3D],
+                lines: [0x2A, 0x36, 0x4A],
                 bar_lines: [0x58, 0x6E, 0x91],
                 tuning_text: [0x94, 0xA3, 0xB8],
                 numbers: [0xF1, 0xF5, 0xF9],
@@ -114,12 +183,12 @@ pub fn builtin_schemes() -> Vec<ThemeScheme> {
                 accent: [0x3B, 0x82, 0xF6],
             },
         },
-        ThemeScheme {
+        Theme {
             name: "Classic TabIt Light".to_string(),
             built_in: true,
             colors: ThemeColors {
                 background: [0xFF, 0xFF, 0xFF],
-                lines: [0xC4, 0xC4, 0xC4],
+                lines: [0xB8, 0xBF, 0xC9],
                 bar_lines: [0x11, 0x18, 0x27],
                 tuning_text: [0x11, 0x18, 0x27],
                 numbers: [0x00, 0x00, 0x00],
@@ -153,50 +222,224 @@ impl Default for AppOptions {
             accent_first_beat: true,
             metronome_drum: 37,
             zoom: 1.0,
-            active_scheme_name: "rSynth Dark".to_string(),
-            schemes: builtin_schemes(),
+            active_theme_name: "rSynth Dark".to_string(),
             fonts: FontSettings::default(),
+            themes: builtin_themes(),
+            user_tunings: Vec::new(),
         }
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "preset".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
 impl AppOptions {
     pub fn active_colors(&self) -> ThemeColors {
-        self.schemes
+        self.themes
             .iter()
-            .find(|s| s.name == self.active_scheme_name)
-            .map(|s| s.colors.clone())
-            .unwrap_or_else(|| builtin_schemes()[0].colors.clone())
+            .find(|t| t.name == self.active_theme_name)
+            .map(|t| t.colors.clone())
+            .unwrap_or_else(|| builtin_themes()[0].colors.clone())
     }
 
-    pub fn config_path() -> Option<PathBuf> {
+    pub fn app_data_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let base = std::env::var_os("APPDATA").map(PathBuf::from);
         #[cfg(not(target_os = "windows"))]
         let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"));
-        base.map(|p| p.join("rabit").join("options.json"))
+        base.map(|p| p.join("rabit"))
+    }
+
+    pub fn config_path() -> Option<PathBuf> {
+        Self::app_data_dir().map(|d| d.join("options.json"))
+    }
+
+    pub fn themes_dir() -> Option<PathBuf> {
+        Self::app_data_dir().map(|d| d.join("themes"))
+    }
+
+    pub fn tuning_dir() -> Option<PathBuf> {
+        Self::app_data_dir().map(|d| d.join("tuning"))
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
+        let mut opts = if let Some(path) = Self::config_path() {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<AppOptions>(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            Self::default()
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        let Ok(mut loaded) = serde_json::from_str::<AppOptions>(&raw) else {
-            return Self::default();
-        };
-        // Ensure built-in schemes are always up to date
-        let mut merged = builtin_schemes();
-        for s in loaded.schemes.drain(..) {
-            if !s.built_in && !merged.iter().any(|b| b.name == s.name) {
-                merged.push(s);
+
+        opts.zoom = opts.zoom.clamp(0.6, 2.2);
+        opts.themes = Self::load_themes_from_disk();
+        opts.user_tunings = Self::load_user_tunings_from_disk();
+
+        // One-time migration from legacy options.json schemes array if present
+        if let Some(path) = Self::config_path() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = val.get("schemes").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Ok(legacy_theme) = serde_json::from_value::<Theme>(item.clone()) {
+                                if !legacy_theme.built_in
+                                    && !opts.themes.iter().any(|t| t.name == legacy_theme.name)
+                                {
+                                    let _ = Self::save_theme_file(&legacy_theme);
+                                    opts.themes.push(legacy_theme);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        loaded.schemes = merged;
-        loaded.zoom = loaded.zoom.clamp(0.6, 2.2);
-        loaded
+
+        if !opts.themes.iter().any(|t| t.name == opts.active_theme_name) {
+            opts.active_theme_name = "rSynth Dark".to_string();
+        }
+        opts
+    }
+
+    pub fn load_themes_from_disk() -> Vec<Theme> {
+        let mut themes = builtin_themes();
+        if let Some(dir) = Self::themes_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            // Export built-in themes into themes/ if not already present so users can inspect/share them
+            for bt in &themes {
+                let p = dir.join(format!("{}.json", sanitize_filename(&bt.name)));
+                if !p.exists() {
+                    if let Ok(json) = serde_json::to_string_pretty(bt) {
+                        let _ = std::fs::write(p, json);
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            if let Ok(parsed) = serde_json::from_str::<Theme>(&raw) {
+                                if let Some(existing) = themes.iter_mut().find(|t| t.name == parsed.name) {
+                                    *existing = parsed;
+                                } else {
+                                    themes.push(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        themes
+    }
+
+    pub fn save_theme_file(theme: &Theme) -> Result<(), String> {
+        let Some(dir) = Self::themes_dir() else {
+            return Err("Config directory unavailable".to_string());
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating themes dir: {e}"))?;
+        let path = dir.join(format!("{}.json", sanitize_filename(&theme.name)));
+        let json = serde_json::to_string_pretty(theme).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| format!("Failed writing theme file: {e}"))
+    }
+
+    pub fn delete_theme_file(name: &str) {
+        if let Some(dir) = Self::themes_dir() {
+            let path = dir.join(format!("{}.json", sanitize_filename(name)));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub fn load_user_tunings_from_disk() -> Vec<UserTuningPreset> {
+        let mut list = Vec::new();
+        let Some(dir) = Self::tuning_dir() else {
+            return list;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if let Ok(preset) = serde_json::from_str::<UserTuningPreset>(&raw) {
+                            list.push(preset);
+                        }
+                    }
+                }
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    fn tuning_file_path(kind: InstrumentKind, name: &str) -> Option<PathBuf> {
+        let kind_tag = format!("{kind:?}");
+        Self::tuning_dir().map(|d| d.join(format!("{}_{}.json", kind_tag, sanitize_filename(name))))
+    }
+
+    pub fn save_user_tuning(&mut self, preset: UserTuningPreset) {
+        if let Some(dir) = Self::tuning_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        if preset.is_default {
+            for existing in &mut self.user_tunings {
+                if existing.instrument_kind == preset.instrument_kind && existing.is_default {
+                    existing.is_default = false;
+                    if let Some(p) = Self::tuning_file_path(existing.instrument_kind, &existing.name) {
+                        if let Ok(j) = serde_json::to_string_pretty(existing) {
+                            let _ = std::fs::write(p, j);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(idx) = self
+            .user_tunings
+            .iter()
+            .position(|t| t.instrument_kind == preset.instrument_kind && t.name == preset.name)
+        {
+            self.user_tunings[idx] = preset.clone();
+        } else {
+            self.user_tunings.push(preset.clone());
+        }
+        if let Some(p) = Self::tuning_file_path(preset.instrument_kind, &preset.name) {
+            if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                let _ = std::fs::write(p, json);
+            }
+        }
+    }
+
+    pub fn delete_user_tuning(&mut self, kind: InstrumentKind, name: &str) {
+        self.user_tunings
+            .retain(|t| !(t.instrument_kind == kind && t.name == name));
+        if let Some(p) = Self::tuning_file_path(kind, name) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub fn default_tuning_for(&self, kind: InstrumentKind) -> [i8; 8] {
+        self.user_tunings
+            .iter()
+            .find(|t| t.instrument_kind == kind && t.is_default)
+            .map_or_else(|| kind.default_tuning(), |t| t.offsets)
     }
 
     pub fn save(&self) {

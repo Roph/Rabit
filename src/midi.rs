@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+const TICKS_PER_SPACE: f64 = 48.0;
+
 #[derive(Clone, Debug)]
 pub struct MidiPortInfo {
     pub index: usize,
@@ -83,7 +85,6 @@ impl MidiEngine {
     pub fn open_port(&mut self, preferred_name: &str) -> Result<String, String> {
         self.stop();
 
-        // Close any existing port first
         if let Ok(mut guard) = self.conn.lock() {
             if let Some(old) = guard.take() {
                 old.close();
@@ -101,11 +102,7 @@ impl MidiEngine {
         let chosen = if !preferred_name.is_empty() {
             ports
                 .iter()
-                .find(|p| {
-                    midi_out
-                        .port_name(p)
-                        .is_ok_and(|name| name == preferred_name)
-                })
+                .find(|p| midi_out.port_name(p).is_ok_and(|name| name == preferred_name))
                 .or_else(|| {
                     ports.iter().find(|p| {
                         midi_out
@@ -115,7 +112,6 @@ impl MidiEngine {
                 })
                 .unwrap_or(&ports[0])
         } else {
-            // Prefer Microsoft GS Wavetable Synth or software synth if present
             ports
                 .iter()
                 .find(|p| {
@@ -150,10 +146,7 @@ impl MidiEngine {
     }
 
     pub fn snapshot(&self) -> PlaybackShared {
-        self.shared
-            .lock()
-            .map(|s| *s)
-            .unwrap_or_default()
+        self.shared.lock().map(|s| *s).unwrap_or_default()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -194,7 +187,6 @@ impl MidiEngine {
             return;
         }
 
-        // Turn off previous preview notes cleanly
         if let Ok(mut prev) = self.preview_notes.lock() {
             for (ch, note) in prev.drain(..) {
                 Self::send_raw(&self.conn, &[0x80 | ch, note, 0]);
@@ -231,10 +223,15 @@ impl MidiEngine {
             let Some(space) = tr.spaces.get(sp_idx) else { continue };
             let ch = channel_map[ti];
 
-            // Effective program and velocity up to sp_idx
             let mut program = tr.clean_program & 0x7F;
             let mut bank = tr.midi_bank & 0x7F;
             let mut vel_base = tr.volume.min(127);
+            let mut pan = tr.pan & 0x7F;
+            let mut reverb = tr.reverb & 0x7F;
+            let mut chorus = tr.chorus & 0x7F;
+            let mut modulation = tr.modulation & 0x7F;
+            let mut pitch_bend = tr.pitch_bend;
+
             for (&eff_sp, list) in &tr.track_effects {
                 if eff_sp > sp_idx {
                     break;
@@ -248,6 +245,11 @@ impl MidiEngine {
                                 bank = ((e.value >> 8) & 0x7F) as u8;
                             }
                         }
+                        track_fx::PAN => pan = (e.value & 0x7F) as u8,
+                        track_fx::REVERB => reverb = (e.value & 0x7F) as u8,
+                        track_fx::CHORUS => chorus = (e.value & 0x7F) as u8,
+                        track_fx::MODULATION => modulation = (e.value & 0x7F) as u8,
+                        track_fx::PITCH_BEND => pitch_bend = e.value as i16,
                         _ => {}
                     }
                 }
@@ -258,8 +260,12 @@ impl MidiEngine {
             }
             Self::send_raw(&self.conn, &[0xC0 | ch, program]);
             Self::send_raw(&self.conn, &[0xB0 | ch, 0x07, 127]);
-            Self::send_raw(&self.conn, &[0xB0 | ch, 0x0A, tr.pan & 0x7F]);
-            Self::send_raw(&self.conn, &[0xB0 | ch, 0x5B, tr.reverb & 0x7F]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x0A, pan]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x5B, reverb]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x5D, chorus]);
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x01, modulation]);
+            let pb = (((pitch_bend as i32 + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+            Self::send_raw(&self.conn, &[0xE0 | ch, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
 
             let str_limit = (tr.string_count as usize).min(8);
             for s in 0..str_limit {
@@ -377,6 +383,14 @@ impl Drop for MidiEngine {
     }
 }
 
+#[derive(Default)]
+struct TimelineMoment {
+    playhead: Option<(usize, usize)>,
+    bpm_changes: Vec<u16>,
+    metronome_click: Option<(u8, u8)>,
+    track_spaces: Vec<(usize, usize)>, // (rt_idx, sp_idx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_playback_loop(
     song: Song,
@@ -393,10 +407,7 @@ fn run_playback_loop(
 ) {
     let channel_map = song.compute_midi_channel_map();
     let seq = song.build_plain_playback_spaces(ignore_repeats);
-    let start_idx = seq
-        .iter()
-        .position(|&sp| sp >= start_plain)
-        .unwrap_or(0);
+    let start_seq_idx = seq.iter().position(|&sp| sp >= start_plain).unwrap_or(0);
 
     let any_solo = song.tracks.iter().any(|t| t.ui_solo);
     let active_tracks: Vec<usize> = (0..song.tracks.len())
@@ -411,51 +422,112 @@ fn run_playback_loop(
         })
         .collect();
 
-    // Tempo map across all tracks
-    let mut tempo_map: BTreeMap<usize, u16> = BTreeMap::new();
-    for tr in &song.tracks {
-        let mut acc = 0.0f64;
-        for (sp, space) in tr.spaces.iter().enumerate() {
-            if let Some(effs) = tr.track_effects.get(&sp) {
-                for e in effs {
-                    if e.id == track_fx::TEMPO {
-                        tempo_map.insert((acc + 1e-6).floor() as usize, e.value);
-                    }
-                }
+    // Precompute exact fractional plain-bucket mappings for ALL tracks (so even muted tracks' Tempo FX apply)
+    let all_track_buckets: Vec<BTreeMap<usize, Vec<(usize, f64)>>> = song
+        .tracks
+        .iter()
+        .map(|tr| {
+            let mut map: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+            for (sp_idx, (plain_start, _factor)) in tr.space_plain_positions().into_iter().enumerate() {
+                let bucket = (plain_start + 1e-6).floor() as usize;
+                let frac = (plain_start - (bucket as f64)).clamp(0.0, 0.999_999);
+                map.entry(bucket).or_default().push((sp_idx, frac));
             }
-            acc += space.atr.map_or(1.0, |a| a.factor());
-        }
-    }
+            map
+        })
+        .collect();
 
-    // Track state per active track
     struct TrackRuntime {
         ti: usize,
         ch: u8,
         dont_let_ring: bool,
         cur_vel: u8,
         base_offsets: [i16; 8],
-        plain_to_track: BTreeMap<usize, Vec<usize>>,
         currently_playing: [u8; 8],
+    }
+
+    // 1. Chronological catch-up scan over `seq[0..start_seq_idx]` so EVERY prior Tempo and Track Effect is active!
+    let mut cur_bpm = song.initial_tempo.clamp(30, 500);
+    for &plain_sp in &seq[..start_seq_idx] {
+        // Collect any Tempo FX within this plain space across ALL tracks sorted by fractional offset
+        let mut tempo_hits: Vec<(f64, u16)> = Vec::new();
+        for (ti, tr) in song.tracks.iter().enumerate() {
+            if let Some(entries) = all_track_buckets[ti].get(&plain_sp) {
+                for &(sp_idx, frac) in entries {
+                    if let Some(effs) = tr.track_effects.get(&sp_idx) {
+                        for e in effs {
+                            if e.id == track_fx::TEMPO {
+                                tempo_hits.push((frac, e.value.clamp(30, 500)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tempo_hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, bpm) in tempo_hits {
+            cur_bpm = bpm;
+        }
     }
 
     let mut runtimes = Vec::new();
     for &ti in &active_tracks {
         let tr = &song.tracks[ti];
         let ch = channel_map[ti];
-        if enable_bank && tr.midi_bank != 0 {
-            MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x00, tr.midi_bank & 0x7F]);
+
+        let mut cur_vel = tr.volume.min(127);
+        let mut dont_let_ring = tr.dont_let_ring;
+        let mut program = tr.clean_program & 0x7F;
+        let mut bank = tr.midi_bank & 0x7F;
+        let mut pan = tr.pan & 0x7F;
+        let mut reverb = tr.reverb & 0x7F;
+        let mut chorus = tr.chorus & 0x7F;
+        let mut modulation = tr.modulation & 0x7F;
+        let mut pitch_bend = tr.pitch_bend;
+
+        // Scan chronological playback history up to `start_seq_idx`
+        for &plain_sp in &seq[..start_seq_idx] {
+            if let Some(entries) = all_track_buckets[ti].get(&plain_sp) {
+                for &(sp_idx, _) in entries {
+                    if let Some(effs) = tr.track_effects.get(&sp_idx) {
+                        for e in effs {
+                            match e.id {
+                                track_fx::VOLUME => cur_vel = (e.value & 0x7F) as u8,
+                                track_fx::INSTRUMENT => {
+                                    dont_let_ring = (e.value & 0x80) != 0;
+                                    if (e.value & 0x8000) != 0 {
+                                        bank = ((e.value >> 8) & 0x7F) as u8;
+                                    }
+                                    program = (e.value & 0x7F) as u8;
+                                }
+                                track_fx::PAN => pan = (e.value & 0x7F) as u8,
+                                track_fx::REVERB => reverb = (e.value & 0x7F) as u8,
+                                track_fx::CHORUS => chorus = (e.value & 0x7F) as u8,
+                                track_fx::MODULATION => modulation = (e.value & 0x7F) as u8,
+                                track_fx::PITCH_BEND => pitch_bend = e.value as i16,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
-        MidiEngine::send_raw(&conn, &[0xC0 | ch, tr.clean_program & 0x7F]);
+
+        // Transmit caught-up MIDI channel setup before playback begins
+        if enable_bank && bank != 0 {
+            MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x00, bank]);
+        }
+        MidiEngine::send_raw(&conn, &[0xC0 | ch, program]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x07, 127]);
-        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, tr.pan & 0x7F]);
-        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, tr.reverb & 0x7F]);
-        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, tr.chorus & 0x7F]);
-        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x01, tr.modulation & 0x7F]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, pan]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, reverb]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, chorus]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x01, modulation]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x65, 0]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x64, 0]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x06, 24]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x26, 0]);
-        let pb = (((tr.pitch_bend as i32 + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+        let pb = (((pitch_bend as i32 + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
         MidiEngine::send_raw(&conn, &[0xE0 | ch, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
 
         let str_limit = (tr.string_count as usize).min(8);
@@ -469,83 +541,30 @@ fn run_playback_loop(
             base_offsets[s] = -0x80 + (tr.tuning[s] as i16) + (tr.transpose_half_steps as i16) + base;
         }
 
-        // Catch up track effects before start_plain
-        let mut cur_vel = tr.volume.min(127);
-        let mut dont_let_ring = tr.dont_let_ring;
-        let plain_to_track = tr.build_plain_to_track_index();
-        let target_sp = tr.plain_to_track_space(start_plain);
-        for (&sp, effs) in &tr.track_effects {
-            if sp >= target_sp {
-                break;
-            }
-            for e in effs {
-                match e.id {
-                    track_fx::VOLUME => cur_vel = (e.value & 0x7F) as u8,
-                    track_fx::INSTRUMENT => {
-                        dont_let_ring = (e.value & 0x80) != 0;
-                        if enable_bank && (e.value & 0x8000) != 0 {
-                            MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x00, ((e.value >> 8) & 0x7F) as u8]);
-                        }
-                        MidiEngine::send_raw(&conn, &[0xC0 | ch, (e.value & 0x7F) as u8]);
-                    }
-                    track_fx::PAN => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, (e.value & 0x7F) as u8]),
-                    track_fx::REVERB => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, (e.value & 0x7F) as u8]),
-                    track_fx::CHORUS => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, (e.value & 0x7F) as u8]),
-                    track_fx::MODULATION => MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x01, (e.value & 0x7F) as u8]),
-                    track_fx::PITCH_BEND => {
-                        let signed = e.value as i16 as i32;
-                        let p = (((signed + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
-                        MidiEngine::send_raw(&conn, &[0xE0 | ch, (p & 0x7F) as u8, ((p >> 7) & 0x7F) as u8]);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         runtimes.push(TrackRuntime {
             ti,
             ch,
             dont_let_ring,
             cur_vel,
             base_offsets,
-            plain_to_track,
             currently_playing: [0u8; 8],
         });
     }
 
-    let mut cur_bpm = song.initial_tempo.clamp(30, 500);
-    for (&sp, &bpm) in &tempo_map {
-        if sp < start_plain {
-            cur_bpm = bpm.clamp(30, 500);
-        }
-    }
-
+    // 2. Build high-resolution 48-ticks/space timeline across `seq[start_seq_idx..]`
+    // Handles both integer plain beats/bars AND arbitrary fractional ATR subdivisions!
     let sorted_bars = song.sorted_bar_starts();
-    let mut next_deadline = Instant::now();
+    let mut timeline: BTreeMap<i64, TimelineMoment> = BTreeMap::new();
 
-    for &plain_sp in &seq[start_idx..] {
-        if stop_flag.load(Ordering::SeqCst) {
-            break;
-        }
-        if let Some(&bpm) = tempo_map.get(&plain_sp) {
-            cur_bpm = bpm.clamp(30, 500);
-        }
-
-        let bar_idx = sorted_bars
-            .iter()
-            .rposition(|&b| b <= plain_sp)
-            .unwrap_or(0);
+    for (rel_idx, &plain_sp) in seq[start_seq_idx..].iter().enumerate() {
+        let base_tick = (rel_idx as i64) * (TICKS_PER_SPACE as i64);
+        let bar_idx = sorted_bars.iter().rposition(|&b| b <= plain_sp).unwrap_or(0);
         let bar_start = sorted_bars.get(bar_idx).copied().unwrap_or(0);
         let pos_in_bar = plain_sp.saturating_sub(bar_start);
 
-        if let Ok(mut s) = shared.lock() {
-            s.is_playing = true;
-            s.current_plain_space = plain_sp;
-            s.current_bar = bar_idx + 1;
-            s.current_bpm = cur_bpm;
-        }
+        let base_moment = timeline.entry(base_tick).or_default();
+        base_moment.playhead = Some((plain_sp, bar_idx + 1));
 
-        // Metronome click on quarter-note beats (every 4 spaces inside bar)
         if metro_vol > 0 && pos_in_bar % 4 == 0 {
             let is_beat_one = pos_in_bar == 0;
             let note = if is_beat_one && accent_first {
@@ -558,18 +577,105 @@ fn run_playback_loop(
             } else {
                 ((metro_vol as f32 * 0.72) as u8).clamp(1, 127)
             };
+            base_moment.metronome_click = Some((note, vel));
+        }
+
+        // Tempo FX across ALL tracks (including muted tracks) at exact ATR fractional ticks
+        for (ti, tr) in song.tracks.iter().enumerate() {
+            if let Some(entries) = all_track_buckets[ti].get(&plain_sp) {
+                for &(sp_idx, frac) in entries {
+                    let ev_tick = base_tick + (frac * TICKS_PER_SPACE).round() as i64;
+                    if let Some(effs) = tr.track_effects.get(&sp_idx) {
+                        for e in effs {
+                            if e.id == track_fx::TEMPO {
+                                timeline
+                                    .entry(ev_tick)
+                                    .or_default()
+                                    .bpm_changes
+                                    .push(e.value.clamp(30, 500));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active track spaces at exact ATR fractional ticks
+        for (rt_idx, rt) in runtimes.iter().enumerate() {
+            if let Some(entries) = all_track_buckets[rt.ti].get(&plain_sp) {
+                for &(sp_idx, frac) in entries {
+                    let ev_tick = base_tick + (frac * TICKS_PER_SPACE).round() as i64;
+                    timeline
+                        .entry(ev_tick)
+                        .or_default()
+                        .track_spaces
+                        .push((rt_idx, sp_idx));
+                }
+            }
+        }
+    }
+
+    // Add final end tick after the last plain space so final notes ring cleanly
+    let end_tick = ((seq.len().saturating_sub(start_seq_idx)) as i64) * (TICKS_PER_SPACE as i64);
+    timeline.entry(end_tick).or_default();
+
+    // 3. Execute timeline with deadline accuracy
+    let mut prev_tick = 0i64;
+    let mut next_deadline = Instant::now();
+
+    for (tick, moment) in timeline {
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        let delta_ticks = tick - prev_tick;
+        if delta_ticks > 0 {
+            let sec_per_tick = 60.0 / (cur_bpm as f64) / 4.0 / TICKS_PER_SPACE;
+            next_deadline += Duration::from_secs_f64((delta_ticks as f64) * sec_per_tick);
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= next_deadline {
+                    break;
+                }
+                let rem = next_deadline.saturating_duration_since(now);
+                thread::sleep(rem.min(Duration::from_millis(8)));
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        prev_tick = tick;
+
+        for &bpm in &moment.bpm_changes {
+            cur_bpm = bpm;
+        }
+
+        if let Some((plain_sp, bar_num)) = moment.playhead {
+            if let Ok(mut s) = shared.lock() {
+                s.is_playing = true;
+                s.current_plain_space = plain_sp;
+                s.current_bar = bar_num;
+                s.current_bpm = cur_bpm;
+            }
+        } else if !moment.bpm_changes.is_empty() {
+            if let Ok(mut s) = shared.lock() {
+                s.current_bpm = cur_bpm;
+            }
+        }
+
+        if let Some((note, vel)) = moment.metronome_click {
             MidiEngine::send_raw(&conn, &[0x99, note, vel]);
         }
 
-        // Trigger active tracks at this plain space
-        for rt in &mut runtimes {
+        for (rt_idx, sp_idx) in moment.track_spaces {
+            let rt = &mut runtimes[rt_idx];
             let tr = &song.tracks[rt.ti];
             let str_limit = (tr.string_count as usize).min(8);
-            let Some(spaces) = rt.plain_to_track.get(&plain_sp) else { continue };
-            let Some(&sp) = spaces.first() else { continue };
-            let space = &tr.spaces[sp];
+            let Some(space) = tr.spaces.get(sp_idx) else { continue };
 
-            if let Some(effs) = tr.track_effects.get(&sp) {
+            if let Some(effs) = tr.track_effects.get(&sp_idx) {
                 for e in effs {
                     match e.id {
                         track_fx::VOLUME => rt.cur_vel = (e.value & 0x7F) as u8,
@@ -651,22 +757,6 @@ fn run_playback_loop(
                     });
                 }
             }
-        }
-
-        // 1 plain space = 1/16th note = 60 / bpm / 4 seconds
-        let space_dur = Duration::from_secs_f64(60.0 / (cur_bpm as f64) / 4.0);
-        next_deadline += space_dur;
-
-        loop {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            let now = Instant::now();
-            if now >= next_deadline {
-                break;
-            }
-            let rem = next_deadline.saturating_duration_since(now);
-            thread::sleep(rem.min(Duration::from_millis(10)));
         }
     }
 

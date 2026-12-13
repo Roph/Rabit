@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MUTED_STRING: u8 = 0x11;
@@ -7,7 +8,7 @@ pub const STOPPED_STRING: u8 = 0x12;
 pub const OPEN_STRING_TO_MIDI_NOTE: [i16; 8] = [0x28, 0x2D, 0x32, 0x37, 0x3B, 0x40, 0x00, 0x00];
 pub const OPEN_STRING_TO_MIDI_NOTE_LE6A: [i16; 6] = [0x40, 0x3B, 0x37, 0x32, 0x2D, 0x28];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstrumentKind {
     Bass4,
     Bass5,
@@ -288,6 +289,34 @@ impl Track {
         } else {
             midi_note_name(pitch, false).0.to_string()
         }
+    }
+
+    /// Returns `(standard_or_midi_label, semitone_offset_from_kind_default)` for TabIt-style tuning rows.
+    pub fn tuning_display_pair(&self, logical_string: usize) -> (String, i8) {
+        let base_off = self.instrument_kind.default_tuning().get(logical_string).copied().unwrap_or(0);
+        let cur_off = self.tuning.get(logical_string).copied().unwrap_or(0);
+        let rel = cur_off.saturating_sub(base_off);
+        let pitch = self.open_string_midi(logical_string).clamp(0, 127) as u8;
+        if self.display_midi_notes {
+            (pitch.to_string(), rel)
+        } else {
+            let std_pitch = (OPEN_STRING_TO_MIDI_NOTE.get(logical_string).copied().unwrap_or(0)
+                + base_off as i16)
+                .clamp(0, 127) as u8;
+            (midi_note_name(std_pitch, false).0.to_string(), rel)
+        }
+    }
+
+    /// Computes `(plain_start, plain_factor)` for every space on this track, preserving exact ATR fractions.
+    pub fn space_plain_positions(&self) -> Vec<(f64, f64)> {
+        let mut out = Vec::with_capacity(self.spaces.len());
+        let mut acc = 0.0f64;
+        for sp in &self.spaces {
+            let factor = sp.atr.map_or(1.0, |a| a.factor());
+            out.push((acc, factor));
+            acc += factor;
+        }
+        out
     }
 
     pub fn plain_to_track_space(&self, target_plain: usize) -> usize {
