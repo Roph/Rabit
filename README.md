@@ -14,8 +14,11 @@ rabit/
 │   ├── model.rs           # Song, Track, BarLine, ATR fractional positions, Note formatting, Presets
 │   ├── tbt.rs             # Full .tbt binary reader/writer, debug dumper, SMF MIDI & TXT export
 │   ├── midi.rs            # Threaded midir + rSynth Named Pipe (Direct Link) playback & preview
+│   ├── pipe_link.rs       # Direct Link protocol: packet framing, decoder & reference named-pipe server (std only)
 │   ├── theme.rs           # Themes (\themes\*.json), tunings (\tuning\*.json), recent files & options
 │   ├── editor.rs          # Undo/Redo, 1-space & cross-track selection, pitch move, bar dup, chords
+│   ├── bin/
+│   │   └── mock-rsynth-pipe.rs  # Standalone harness: acts as rSynth to validate Rabit's pipe output
 │   └── ui/
 │       ├── mod.rs         # Merged title/menu bar, Phosphor toolbar, recent files, exit confirmation
 │       ├── canvas.rs      # Dynamic ATR spacing, tooltips, Phosphor M/S gutter icons, drag slice
@@ -42,3 +45,26 @@ For fast debug builds during testing:
 ```powershell
 cargo run
 ```
+
+## Testing the rSynth Direct Link
+
+The "Direct Link" streams MIDI to rSynth over the Windows named pipe `\\.\pipe\rsynth-midi`
+(spec & rSynth implementation guide: `RSYNTH_DIRECT_LINK.md`). To exercise it without rSynth:
+
+```powershell
+# Terminal 1 — mock rSynth server; logs every MIDI message Rabit sends:
+cargo run --bin mock-rsynth-pipe
+
+# Terminal 2 — Rabit, with "rSynth (Direct Link)" selected as the MIDI output:
+cargo run
+```
+
+Protocol & re-framing tests (run anywhere, no GUI/audio deps):
+
+```powershell
+cargo test pipe_link
+```
+
+This covers packet framing, decoding across split/coalesced reads, violation resync, and an
+end-to-end round-trip against a real server — a Unix domain socket on dev hosts, and a real
+Windows named pipe (on a scratch `rsynth-midi-selftest-<pid>` name) under `cargo test`.

@@ -5,6 +5,7 @@
 !.gitignore
 !Cargo.toml
 !README.md
+!RSYNTH_DIRECT_LINK.md
 !build.rs
 !src/
 !assets/

@@ -3,6 +3,7 @@ use crate::model::{
     track_fx, Song, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE, OPEN_STRING_TO_MIDI_NOTE_LE6A,
     STOPPED_STRING,
 };
+use crate::pipe_link;
 use crate::theme::AppOptions;
 use midir::{MidiOutput, MidiOutputConnection};
 use std::collections::BTreeMap;
@@ -15,7 +16,9 @@ use std::time::{Duration, Instant};
 
 const TICKS_PER_SPACE: f64 = 48.0;
 pub const RSYNTH_PIPE_PORT_NAME: &str = "rSynth (Direct Link)";
-pub const RSYNTH_PIPE_PATH: &str = r"\\.\pipe\rsynth-midi";
+/// Full Windows named-pipe path, shared with the `pipe_link` protocol module
+/// and the `mock-rsynth-pipe` test harness (single source of truth).
+pub const RSYNTH_PIPE_PATH: &str = pipe_link::PIPE_PATH;
 
 enum ActiveOutput {
     Midir(MidiOutputConnection),
@@ -216,11 +219,15 @@ impl MidiEngine {
                     let _ = conn.send(msg);
                 }
                 Some(ActiveOutput::Pipe(file)) => {
-                    let mut pkt = [0u8; 64];
-                    pkt[0] = msg.len() as u8;
-                    pkt[1..1 + msg.len()].copy_from_slice(msg);
-                    if file.write_all(&pkt[..1 + msg.len()]).is_err() {
-                        drop_pipe = true;
+                    // Frame as [len u8][payload] via the shared protocol module
+                    // so Rabit's wire format and the rSynth-side decoder (and the
+                    // mock-rsynth-pipe test harness) can never drift apart.
+                    // send_raw's guard above already ensures 1..=63 bytes, so
+                    // encode_packet always returns Some here.
+                    if let Some(pkt) = pipe_link::encode_packet(msg) {
+                        if file.write_all(&pkt).is_err() {
+                            drop_pipe = true;
+                        }
                     }
                 }
                 None => {}

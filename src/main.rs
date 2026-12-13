@@ -3,6 +3,7 @@
 mod editor;
 mod midi;
 mod model;
+mod pipe_link; // rSynth "Direct Link" named-pipe MIDI transport (see RSYNTH_DIRECT_LINK.md)
 mod tbt;
 mod theme;
 mod ui;
