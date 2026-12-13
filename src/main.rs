@@ -48,7 +48,8 @@ pub fn load_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("rabit")
-        .with_title("Rabit v0.2")
+        .with_title("Untitled — Rabit")
+        .with_decorations(false)
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([840.0, 520.0]);
 

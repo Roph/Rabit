@@ -307,6 +307,82 @@ impl Track {
         }
     }
 
+    pub fn format_cell_note_label(&self, space_idx: usize, ls: usize) -> Option<String> {
+        let sp = self.spaces.get(space_idx)?;
+        let note = *sp.notes.get(ls)?;
+        if note == 0 {
+            return None;
+        }
+        if note == MUTED_STRING {
+            return Some("Muted (x)".to_string());
+        }
+        if note == STOPPED_STRING {
+            return Some("Stop Ring (*)".to_string());
+        }
+        if note < 0x80 {
+            return None;
+        }
+        let fret = note - 0x80;
+        let midi = (self.open_string_midi(ls) + fret as i16).clamp(0, 127) as u8;
+        if self.is_drum {
+            let drum_name = GM_DRUM_KEYS
+                .iter()
+                .find(|&&(k, _)| k == midi)
+                .map_or("Percussion", |&(_, name)| name);
+            Some(format!("Drum {midi} · {drum_name}"))
+        } else {
+            let (sharp, oct) = midi_note_name(midi, false);
+            let (flat, _) = midi_note_name(midi, true);
+            if sharp == flat {
+                Some(format!("{sharp} {oct}"))
+            } else {
+                Some(format!("{flat} / {sharp} {oct}"))
+            }
+        }
+    }
+
+    pub fn format_cell_tooltip(&self, space_idx: usize, ls: usize) -> Option<String> {
+        let sp = self.spaces.get(space_idx)?;
+        let note = *sp.notes.get(ls)?;
+        let eff = *sp.effects.get(ls)?;
+        if note == 0 && eff == 0 {
+            return None;
+        }
+        if note == MUTED_STRING {
+            return Some("Muted String (x)".to_string());
+        }
+        if note == STOPPED_STRING {
+            return Some("Stop Ring (*)".to_string());
+        }
+        if note >= 0x80 {
+            let fret = note - 0x80;
+            let midi = (self.open_string_midi(ls) + fret as i16).clamp(0, 127) as u8;
+            if self.is_drum {
+                let drum_name = GM_DRUM_KEYS
+                    .iter()
+                    .find(|&&(k, _)| k == midi)
+                    .map_or("Percussion", |&(_, name)| name);
+                return Some(format!("Drum Key {midi} ({drum_name})"));
+            }
+            let (sharp, oct) = midi_note_name(midi, false);
+            let (flat, _) = midi_note_name(midi, true);
+            let pitch = if sharp == flat {
+                format!("{sharp}{oct}")
+            } else {
+                format!("{flat}{oct} / {sharp}{oct}")
+            };
+            let eff_txt = if eff == 0x28 {
+                " · Soft (85% vel)".to_string()
+            } else if (32..=126).contains(&eff) {
+                format!(" · '{}'", eff as char)
+            } else {
+                String::new()
+            };
+            return Some(format!("{pitch} · Fret {fret} · MIDI {midi}{eff_txt}"));
+        }
+        None
+    }
+
     /// Computes `(plain_start, plain_factor)` for every space on this track, preserving exact ATR fractions.
     pub fn space_plain_positions(&self) -> Vec<(f64, f64)> {
         let mut out = Vec::with_capacity(self.spaces.len());

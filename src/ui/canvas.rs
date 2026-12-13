@@ -12,6 +12,7 @@ pub enum CanvasAction {
     PreviewSpace,
     OpenTrackEffects,
     OpenTrackProperties(usize),
+    OpenAddTrack,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -21,6 +22,7 @@ pub struct CanvasScrollState {
     pub last_scroll_x: f32,
     pub last_view_grid_w: f32,
     pub last_followed_playhead: Option<usize>,
+    pub context_track_idx: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,13 +43,109 @@ struct TrackLayout {
     spaces: Vec<SpaceLayout>,
 }
 
-fn compute_space_layouts(tr: &Track, col_w: f32) -> Vec<SpaceLayout> {
+struct PlainTimeGrid {
+    plain_x: Vec<f32>,
+    plain_w: Vec<f32>,
+}
+
+impl PlainTimeGrid {
+    fn build(song: &Song, zoom: f32, normal_font: f32) -> Self {
+        let base_col_w = 24.0 * zoom;
+        let total_plain = song.plain_space_count.max(16);
+        let mut plain_w = vec![base_col_w; total_plain + 2];
+
+        for tr in &song.tracks {
+            let positions = tr.space_plain_positions();
+            let str_count = (tr.string_count as usize).min(8);
+            for (sp_idx, &(plain_start, factor)) in positions.iter().enumerate() {
+                let Some(space) = tr.spaces.get(sp_idx) else { continue };
+                let is_atr = space.atr.is_some_and(|a| !a.is_normal());
+                let mut max_chars = 1usize;
+                for s in 0..str_count {
+                    let note = space.notes[s];
+                    let eff = space.effects[s];
+                    if note == 0 && eff == 0 {
+                        continue;
+                    }
+                    let chars = if note == MUTED_STRING || note == STOPPED_STRING {
+                        1
+                    } else if note >= 0x80 {
+                        let fret = note - 0x80;
+                        let digits = if fret >= 10 { 2 } else { 1 };
+                        if eff == 0x28 {
+                            digits + 2
+                        } else if (32..=126).contains(&eff) {
+                            digits + 1
+                        } else {
+                            digits
+                        }
+                    } else if (32..=126).contains(&eff) {
+                        1
+                    } else {
+                        0
+                    };
+                    max_chars = max_chars.max(chars);
+                }
+
+                // Ensure ample padding around digits so adjacent notes never merge visually
+                let badge_px = (max_chars as f32) * (normal_font * 0.60) + 10.0 * zoom;
+                if is_atr || badge_px > base_col_w {
+                    let needed_slot = badge_px.max(23.0 * zoom);
+                    let req_plain_w = (needed_slot / factor.max(0.05) as f32)
+                        .min(base_col_w * 8.0)
+                        .max(base_col_w);
+                    let p0 = (plain_start + 1e-6).floor() as usize;
+                    let p1 = ((plain_start + factor - 1e-6).floor() as usize).max(p0);
+                    for p in p0..=p1.min(plain_w.len() - 1) {
+                        plain_w[p] = plain_w[p].max(req_plain_w);
+                    }
+                }
+            }
+        }
+
+        let mut plain_x = Vec::with_capacity(plain_w.len() + 1);
+        let mut acc = 0.0f32;
+        for &w in &plain_w {
+            plain_x.push(acc);
+            acc += w;
+        }
+        plain_x.push(acc);
+
+        Self { plain_x, plain_w }
+    }
+
+    fn map_plain(&self, p_float: f64) -> f32 {
+        let p = p_float.max(0.0);
+        let max_idx = self.plain_w.len().saturating_sub(1);
+        let idx = (p.floor() as usize).min(max_idx);
+        let frac = (p - (idx as f64)).clamp(0.0, 1.0) as f32;
+        self.plain_x[idx] + frac * self.plain_w[idx]
+    }
+
+    fn plain_col_x(&self, p: usize) -> f32 {
+        self.plain_x.get(p).copied().unwrap_or_else(|| {
+            let last_x = *self.plain_x.last().unwrap_or(&0.0);
+            let extra = p.saturating_sub(self.plain_x.len().saturating_sub(1));
+            last_x + (extra as f32) * (*self.plain_w.last().unwrap_or(&24.0))
+        })
+    }
+
+    fn plain_col_w(&self, p: usize) -> f32 {
+        self.plain_w.get(p).copied().unwrap_or_else(|| *self.plain_w.last().unwrap_or(&24.0))
+    }
+}
+
+fn compute_space_layouts(tr: &Track, grid: &PlainTimeGrid) -> Vec<SpaceLayout> {
     tr.space_plain_positions()
         .into_iter()
-        .map(|(plain_start, factor)| SpaceLayout {
-            x: (plain_start as f32) * col_w,
-            w: (factor as f32) * col_w,
-            plain_start,
+        .map(|(plain_start, factor)| {
+            let x = grid.map_plain(plain_start);
+            let x_end = grid.map_plain(plain_start + factor);
+            SpaceLayout {
+                x,
+                w: (x_end - x).max(10.0),
+                plain_start,
+            }
         })
         .collect()
 }
@@ -61,7 +159,6 @@ pub fn render_tab_canvas(
 ) -> CanvasAction {
     let colors = options.active_colors();
     let zoom = options.zoom.clamp(0.6, 2.2);
-    let col_w = 24.0 * zoom;
     let row_h = 15.0 * zoom;
     let ruler_h = 28.0 * zoom;
     let gutter_w = 66.0 * zoom;
@@ -71,6 +168,8 @@ pub fn render_tab_canvas(
 
     let normal_font = (options.fonts.normal_size * zoom).clamp(8.0, 28.0);
     let small_font = (options.fonts.small_size * zoom).clamp(7.0, 22.0);
+
+    let time_grid = PlainTimeGrid::build(&editor.song, zoom, normal_font);
 
     let bg_color = ThemeColors::c(colors.background);
     let line_color = ThemeColors::c(colors.lines);
@@ -88,10 +187,10 @@ pub fn render_tab_canvas(
 
     let mut action = CanvasAction::None;
 
-    // Precompute vertical and horizontal (fractional ATR-aware) track layouts
+    // Precompute vertical and horizontal (dynamic ATR-aware) track layouts
     let mut layouts = Vec::with_capacity(editor.song.tracks.len());
     let mut cur_y = ruler_h + 6.0 * zoom;
-    let mut max_plain_cols = editor.song.plain_space_count as f32;
+    let mut max_grid_w = time_grid.plain_col_x(editor.song.plain_space_count.max(16));
     for (ti, tr) in editor.song.tracks.iter().enumerate() {
         let y_top = cur_y;
         cur_y += track_header_h;
@@ -117,9 +216,9 @@ pub fn render_tab_canvas(
         let fx_y = cur_y + fx_row_h * 0.5;
         cur_y += fx_row_h;
         let y_bottom = cur_y;
-        let spaces = compute_space_layouts(tr, col_w);
+        let spaces = compute_space_layouts(tr, &time_grid);
         if let Some(last) = spaces.last() {
-            max_plain_cols = max_plain_cols.max((last.x + last.w) / col_w);
+            max_grid_w = max_grid_w.max(last.x + last.w);
         }
         layouts.push(TrackLayout {
             track_idx: ti,
@@ -134,8 +233,7 @@ pub fn render_tab_canvas(
         cur_y += track_gap;
     }
 
-    let content_cols = (max_plain_cols.ceil() as usize).max(16) + 2;
-    let total_w = gutter_w + (content_cols as f32) * col_w;
+    let total_w = gutter_w + max_grid_w + 48.0 * zoom;
     let total_h = cur_y.max(ui.available_height());
 
     let mut scroll_area = egui::ScrollArea::both()
@@ -153,13 +251,13 @@ pub fn render_tab_canvas(
                 };
                 let cur_sx = scroll.last_scroll_x;
                 if sp_l.x < cur_sx + 6.0 {
-                    scroll.pending_scroll_x = Some((sp_l.x - col_w * 2.0).max(0.0));
+                    scroll.pending_scroll_x = Some((sp_l.x - 48.0 * zoom).max(0.0));
                 } else if sp_l.x + sp_l.w > cur_sx + view_w - 24.0 * zoom {
                     let target = if options.scroll_bar_at_a_time {
                         let (b0, _) = editor.current_bar_plain_bounds();
-                        (b0 as f32 * col_w - 16.0 * zoom).max(0.0)
+                        (time_grid.plain_col_x(b0) - 16.0 * zoom).max(0.0)
                     } else {
-                        (sp_l.x + sp_l.w - view_w + col_w * 3.0).max(0.0)
+                        (sp_l.x + sp_l.w - view_w + 72.0 * zoom).max(0.0)
                     };
                     scroll.pending_scroll_x = Some(target);
                 }
@@ -172,6 +270,9 @@ pub fn render_tab_canvas(
         scroll_area = scroll_area.horizontal_scroll_offset(target_x.max(0.0));
     }
 
+    let mut hovered_note_tip: Option<(Rect, String)> = None;
+    let mut secondary_click_track: Option<usize> = None;
+
     let scroll_out = scroll_area.show(ui, |ui| {
         let (alloc_rect, response) =
             ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click_and_drag());
@@ -182,13 +283,20 @@ pub fn render_tab_canvas(
         // Background
         painter.rect_filled(clip, CornerRadius::ZERO, bg_color);
 
-        // Horizontal scroll offset
         let scroll_x = (clip.left() - origin.x).max(0.0);
         let grid_origin_x = origin.x + gutter_w;
-        let vis_min_x = (scroll_x - col_w * 2.0).max(0.0);
-        let vis_max_x = scroll_x + clip.width() + col_w * 2.0;
-        let vis_start_col = (vis_min_x / col_w).floor() as usize;
-        let vis_end_col = ((vis_max_x / col_w).ceil() as usize).min(editor.song.plain_space_count);
+        let vis_min_x = (scroll_x - 64.0 * zoom).max(0.0);
+        let vis_max_x = scroll_x + clip.width() + 64.0 * zoom;
+
+        // Determine visible plain columns from dynamic plain_x prefix sums
+        let vis_start_col = time_grid
+            .plain_x
+            .partition_point(|&x| x < vis_min_x)
+            .saturating_sub(1);
+        let vis_end_col = time_grid
+            .plain_x
+            .partition_point(|&x| x <= vis_max_x)
+            .min(editor.song.plain_space_count);
 
         // 1. Selection Highlights
         if let Some(sel) = editor.selection {
@@ -205,6 +313,8 @@ pub fn render_tab_canvas(
             );
         }
 
+        let hover_pos = ui.ctx().pointer_hover_pos();
+
         // 2. Track Rows (string lines, notes, text, effects)
         for tl in &layouts {
             let Some(tr) = editor.song.tracks.get(tl.track_idx) else { continue };
@@ -217,62 +327,30 @@ pub fn render_tab_canvas(
                 continue;
             }
 
-            // NOTE: Never paint a translucent tint over the staff background so string lines stay sharp.
-            // Active track is indicated clearly in the left gutter & track header text.
-
-            // Track mini header strip (right of gutter, subtle inline info)
-            let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
-            let ch_map = editor.song.compute_midi_channel_map();
-            let ch_disp = ch_map.get(tl.track_idx).copied().unwrap_or(0) + 1;
-            let instr_name = crate::model::GM_INSTRUMENTS
-                .get(tr.clean_program as usize)
-                .copied()
-                .unwrap_or("Instrument");
-            let hdr_text = format!(
-                "Track {} · {} · Ch {} · Vol {}{}{}",
-                tl.track_idx + 1,
-                if tr.is_drum { "Drum Kit" } else { instr_name },
-                ch_disp,
-                tr.volume,
-                if tr.ui_muted { " [MUTED]" } else { "" },
-                if tr.ui_solo { " [SOLO]" } else { "" },
-            );
-            painter.text(
-                Pos2::new((clip.left() + gutter_w + 8.0 * zoom).max(grid_origin_x + 4.0), hdr_y),
-                Align2::LEFT_CENTER,
-                hdr_text,
-                FontId::proportional(small_font),
-                if is_active_track {
-                    accent_color
-                } else {
-                    ThemeColors::ca(colors.tuning_text, 165)
-                },
-            );
-
             // String horizontal lines
             let line_x0 = (clip.left() + gutter_w).max(grid_origin_x);
             let track_end_x = tl
                 .spaces
                 .last()
-                .map_or(editor.song.plain_space_count as f32 * col_w, |l| l.x + l.w);
+                .map_or(time_grid.plain_col_x(editor.song.plain_space_count), |l| l.x + l.w);
             let line_x1 = (grid_origin_x + track_end_x).min(clip.right());
             for &sy in &tl.string_ys {
                 let y = origin.y + sy;
                 painter.line_segment(
                     [Pos2::new(line_x0, y), Pos2::new(line_x1, y)],
-                    Stroke::new(1.0, line_color),
+                    Stroke::new(1.0_f32, line_color),
                 );
             }
 
             // Subtle beat subdivision lines
             for plain_sp in vis_start_col..=vis_end_col {
                 if plain_sp % 4 == 0 && !editor.song.bar_lines.contains_key(&plain_sp) {
-                    let x = grid_origin_x + plain_sp as f32 * col_w;
+                    let x = grid_origin_x + time_grid.plain_col_x(plain_sp);
                     let top_y = origin.y + tl.string_ys.first().copied().unwrap_or(tl.y_top);
                     let bot_y = origin.y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom);
                     painter.line_segment(
                         [Pos2::new(x, top_y), Pos2::new(x, bot_y)],
-                        Stroke::new(1.0, ThemeColors::ca(colors.lines, 90)),
+                        Stroke::new(1.0_f32, ThemeColors::ca(colors.lines, 90)),
                     );
                 }
             }
@@ -284,27 +362,27 @@ pub fn render_tab_canvas(
                 if pos + 1 < vis_start_col || pos > vis_end_col + 1 {
                     continue;
                 }
-                let x = grid_origin_x + pos as f32 * col_w;
+                let x = grid_origin_x + time_grid.plain_col_x(pos);
                 if bl.is_double_bar {
                     painter.line_segment(
                         [Pos2::new(x - 2.0, staff_top), Pos2::new(x - 2.0, staff_bot)],
-                        Stroke::new(1.6, bar_color),
+                        Stroke::new(1.6_f32, bar_color),
                     );
                     painter.line_segment(
                         [Pos2::new(x + 2.0, staff_top), Pos2::new(x + 2.0, staff_bot)],
-                        Stroke::new(1.6, bar_color),
+                        Stroke::new(1.6_f32, bar_color),
                     );
                 } else {
                     painter.line_segment(
                         [Pos2::new(x, staff_top), Pos2::new(x, staff_bot)],
-                        Stroke::new(1.5, bar_color),
+                        Stroke::new(1.5_f32, bar_color),
                     );
                 }
                 if bl.is_open_repeat {
                     let mid = (staff_top + staff_bot) * 0.5;
                     painter.line_segment(
                         [Pos2::new(x + 3.0, staff_top), Pos2::new(x + 3.0, staff_bot)],
-                        Stroke::new(2.2, accent_color),
+                        Stroke::new(2.2_f32, accent_color),
                     );
                     painter.circle_filled(Pos2::new(x + 8.0, mid - 5.0 * zoom), 2.2 * zoom, accent_color);
                     painter.circle_filled(Pos2::new(x + 8.0, mid + 5.0 * zoom), 2.2 * zoom, accent_color);
@@ -313,7 +391,7 @@ pub fn render_tab_canvas(
                     let mid = (staff_top + staff_bot) * 0.5;
                     painter.line_segment(
                         [Pos2::new(x - 3.0, staff_top), Pos2::new(x - 3.0, staff_bot)],
-                        Stroke::new(2.2, accent_color),
+                        Stroke::new(2.2_f32, accent_color),
                     );
                     painter.circle_filled(Pos2::new(x - 8.0, mid - 5.0 * zoom), 2.2 * zoom, accent_color);
                     painter.circle_filled(Pos2::new(x - 8.0, mid + 5.0 * zoom), 2.2 * zoom, accent_color);
@@ -329,16 +407,18 @@ pub fn render_tab_canvas(
 
             // Playback moving bar
             if playback.is_playing && options.display_moving_bar_during_playback {
-                let px = grid_origin_x + playback.current_plain_space as f32 * col_w + col_w * 0.5;
+                let px = grid_origin_x
+                    + time_grid.plain_col_x(playback.current_plain_space)
+                    + time_grid.plain_col_w(playback.current_plain_space) * 0.5;
                 if px >= clip.left() && px <= clip.right() {
                     painter.line_segment(
                         [Pos2::new(px, origin.y + tl.y_top), Pos2::new(px, origin.y + tl.y_bottom)],
-                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(56, 217, 192, 200)),
+                        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(56, 217, 192, 200)),
                     );
                 }
             }
 
-            // Visible spaces using exact fractional ATR positions
+            // Visible spaces using dynamic fractional ATR positions
             for (sp_idx, sp_l) in tl.spaces.iter().enumerate() {
                 if sp_l.x + sp_l.w < vis_min_x || sp_l.x > vis_max_x {
                     continue;
@@ -346,11 +426,10 @@ pub fn render_tab_canvas(
                 let Some(space) = tr.spaces.get(sp_idx) else { continue };
                 let cell_x = grid_origin_x + sp_l.x + sp_l.w * 0.5;
 
-                // Contiguous ATR region bracket & ratio label (drawn once per contiguous matching block)
+                // Contiguous ATR region bracket & ratio label (drawn BEFORE track header text so header masks it)
                 if let Some(atr) = space.atr {
                     if !atr.is_normal() {
-                        let prev_same = sp_idx > 0
-                            && tr.spaces[sp_idx - 1].atr == Some(atr);
+                        let prev_same = sp_idx > 0 && tr.spaces[sp_idx - 1].atr == Some(atr);
                         if !prev_same {
                             let mut end_idx = sp_idx;
                             while end_idx + 1 < tr.spaces.len()
@@ -366,7 +445,7 @@ pub fn render_tab_canvas(
                             let atr_y = origin.y + tl.y_top + track_header_h - 3.0;
                             painter.line_segment(
                                 [Pos2::new(run_x0, atr_y), Pos2::new(run_x1, atr_y)],
-                                Stroke::new(1.0, ThemeColors::ca(colors.track_effects, 150)),
+                                Stroke::new(1.0_f32, ThemeColors::ca(colors.track_effects, 150)),
                             );
                             painter.text(
                                 Pos2::new((run_x0 + run_x1) * 0.5, atr_y - 1.0),
@@ -437,9 +516,10 @@ pub fn render_tab_canvas(
                         continue;
                     };
 
-                    let badge_w = (label.len() as f32 * (normal_font * 0.58) + 3.0)
-                        .max(10.0 * zoom)
-                        .min((sp_l.w - 1.0).max(11.0 * zoom));
+                    // Clear horizontal margin around fret numbers so consecutive notes never visually run together
+                    let badge_w = (label.len() as f32 * (normal_font * 0.58) + 4.0 * zoom)
+                        .max(11.0 * zoom)
+                        .min((sp_l.w - 3.0 * zoom).max(11.0 * zoom));
                     let badge_rect = Rect::from_center_size(
                         Pos2::new(cell_x, cy),
                         Vec2::new(badge_w, row_h - 2.0),
@@ -458,20 +538,27 @@ pub fn render_tab_canvas(
                         FontId::monospace(normal_font),
                         color,
                     );
+
+                    if let Some(hp) = hover_pos {
+                        if hp.x > clip.left() + gutter_w
+                            && hp.y > clip.top() + ruler_h
+                            && badge_rect.expand(2.0).contains(hp)
+                        {
+                            if let Some(tip) = tr.format_cell_tooltip(sp_idx, ls) {
+                                hovered_note_tip = Some((badge_rect, tip));
+                            }
+                        }
+                    }
                 }
 
                 // Track effects row below staff
                 if let Some(effs) = tr.track_effects.get(&sp_idx) {
                     if !effs.is_empty() {
-                        let sym = if effs.len() > 1 {
-                            '+'
-                        } else {
-                            effs[0].letter()
-                        };
+                        let sym = if effs.len() > 1 { '+' } else { effs[0].letter() };
                         let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
                         let fx_rect = Rect::from_center_size(
                             fx_center,
-                            Vec2::new((sp_l.w - 2.0).clamp(11.0 * zoom, 15.0 * zoom), fx_row_h - 2.0),
+                            Vec2::new((sp_l.w - 3.0).clamp(11.0 * zoom, 15.0 * zoom), fx_row_h - 2.0),
                         );
                         painter.rect_filled(
                             fx_rect,
@@ -500,9 +587,44 @@ pub fn render_tab_canvas(
                     }
                 }
             }
+
+            // Sticky track header title WITH opaque background mask so ATR labels scroll cleanly underneath
+            let hdr_x = (clip.left() + gutter_w + 8.0 * zoom).max(grid_origin_x + 4.0);
+            let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
+            let ch_map = editor.song.compute_midi_channel_map();
+            let ch_disp = ch_map.get(tl.track_idx).copied().unwrap_or(0) + 1;
+            let instr_name = crate::model::GM_INSTRUMENTS
+                .get(tr.clean_program as usize)
+                .copied()
+                .unwrap_or("Instrument");
+            let hdr_text = format!(
+                "Track {} · {} · Ch {} · Vol {}{}{}",
+                tl.track_idx + 1,
+                if tr.is_drum { "Drum Kit" } else { instr_name },
+                ch_disp,
+                tr.volume,
+                if tr.ui_muted { " [MUTED]" } else { "" },
+                if tr.ui_solo { " [SOLO]" } else { "" },
+            );
+            let hdr_color = if is_active_track {
+                accent_color
+            } else {
+                ThemeColors::ca(colors.tuning_text, 175)
+            };
+            let hdr_galley = painter.layout_no_wrap(hdr_text, FontId::proportional(small_font), hdr_color);
+            let hdr_bg = Rect::from_min_size(
+                Pos2::new(hdr_x - 4.0 * zoom, origin.y + tl.y_top),
+                Vec2::new(hdr_galley.size().x + 10.0 * zoom, track_header_h),
+            );
+            painter.rect_filled(hdr_bg, CornerRadius::ZERO, bg_color);
+            painter.galley(
+                Pos2::new(hdr_x, hdr_y - hdr_galley.size().y * 0.5),
+                hdr_galley,
+                hdr_color,
+            );
         }
 
-        // 3. Editing Cursor Box (sized cleanly to the exact fractional SpaceLayout)
+        // 3. Editing Cursor Box
         let show_cursor = !(playback.is_playing && options.hide_cursor_while_playing);
         let mut cursor_ruler_x: Option<f32> = None;
         if let Some(tl) = layouts.get(editor.cursor.track_idx) {
@@ -521,7 +643,7 @@ pub fn render_tab_canvas(
                                 .map(|y| origin.y + y)
                         };
                         if let Some(y) = cy {
-                            let cw = (sp_l.w - 2.0).max(12.0 * zoom);
+                            let cw = (sp_l.w - 3.0 * zoom).max(12.0 * zoom);
                             let cursor_rect = Rect::from_center_size(
                                 Pos2::new(cx, y),
                                 Vec2::new(cw, row_h),
@@ -534,7 +656,7 @@ pub fn render_tab_canvas(
                             painter.rect_stroke(
                                 cursor_rect,
                                 CornerRadius::same(2),
-                                Stroke::new(1.5, accent_color),
+                                Stroke::new(1.5_f32, accent_color),
                                 StrokeKind::Inside,
                             );
                         }
@@ -554,12 +676,12 @@ pub fn render_tab_canvas(
                 Pos2::new(clip.left(), ruler_rect.bottom()),
                 Pos2::new(clip.right(), ruler_rect.bottom()),
             ],
-            Stroke::new(1.0, chrome_border),
+            Stroke::new(1.0_f32, chrome_border),
         );
 
         let bars = editor.song.sorted_bar_starts();
         for plain_sp in vis_start_col..=vis_end_col {
-            let x = grid_origin_x + plain_sp as f32 * col_w;
+            let x = grid_origin_x + time_grid.plain_col_x(plain_sp);
             if x < clip.left() + gutter_w - 2.0 || x > clip.right() + 2.0 {
                 continue;
             }
@@ -568,13 +690,13 @@ pub fn render_tab_canvas(
             let is_eighth = plain_sp % 2 == 0;
 
             let (tick_h, tick_color, tick_w) = if is_bar {
-                (ruler_h - 3.0, bar_color, 1.3)
+                (ruler_h - 3.0, bar_color, 1.3_f32)
             } else if is_beat {
-                (ruler_h * 0.54, ThemeColors::ca(colors.tuning_text, 165), 1.0)
+                (ruler_h * 0.54, ThemeColors::ca(colors.tuning_text, 165), 1.0_f32)
             } else if is_eighth {
-                (ruler_h * 0.34, ThemeColors::ca(colors.tuning_text, 105), 1.0)
+                (ruler_h * 0.34, ThemeColors::ca(colors.tuning_text, 105), 1.0_f32)
             } else {
-                (ruler_h * 0.19, ThemeColors::ca(colors.tuning_text, 65), 1.0)
+                (ruler_h * 0.19, ThemeColors::ca(colors.tuning_text, 65), 1.0_f32)
             };
 
             painter.line_segment(
@@ -605,19 +727,21 @@ pub fn render_tab_canvas(
                         Pos2::new(cx, ruler_rect.top()),
                         Pos2::new(cx, ruler_rect.bottom()),
                     ],
-                    Stroke::new(2.5, accent_color),
+                    Stroke::new(2.5_f32, accent_color),
                 );
             }
         }
         if playback.is_playing && options.display_moving_bar_during_playback {
-            let px = grid_origin_x + playback.current_plain_space as f32 * col_w + col_w * 0.5;
+            let px = grid_origin_x
+                + time_grid.plain_col_x(playback.current_plain_space)
+                + time_grid.plain_col_w(playback.current_plain_space) * 0.5;
             if px >= clip.left() + gutter_w && px <= clip.right() {
                 painter.line_segment(
                     [
                         Pos2::new(px, ruler_rect.top()),
                         Pos2::new(px, ruler_rect.bottom()),
                     ],
-                    Stroke::new(2.5, fx_color),
+                    Stroke::new(2.5_f32, fx_color),
                 );
             }
         }
@@ -642,7 +766,7 @@ pub fn render_tab_canvas(
                     Pos2::new(gutter_rect.right(), gutter_rect.top()),
                     Pos2::new(gutter_rect.right(), gutter_rect.bottom()),
                 ],
-                Stroke::new(1.2, bar_color),
+                Stroke::new(1.2_f32, bar_color),
             );
 
             let pointer_click = if response.clicked() {
@@ -748,11 +872,11 @@ pub fn render_tab_canvas(
             painter.rect_filled(corner_rect, CornerRadius::ZERO, chrome_surface);
             painter.line_segment(
                 [corner_rect.right_top(), corner_rect.right_bottom()],
-                Stroke::new(1.0, chrome_border),
+                Stroke::new(1.0_f32, chrome_border),
             );
             painter.line_segment(
                 [corner_rect.left_bottom(), corner_rect.right_bottom()],
-                Stroke::new(1.0, chrome_border),
+                Stroke::new(1.0_f32, chrome_border),
             );
             painter.text(
                 corner_rect.center(),
@@ -767,7 +891,99 @@ pub fn render_tab_canvas(
             editor.set_cursor(ti, editor.cursor.space_idx, 0);
         }
 
-        // 6. Grid Mouse Interaction (Click, Shift+Click, Drag Selection, Double-Click)
+        if let Some((h_rect, tip)) = hovered_note_tip.take() {
+            ui.interact(
+                h_rect.expand(2.0),
+                egui::Id::new("note_hover_tip"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(tip);
+        }
+
+        // Track right-click detection for context menu
+        if response.secondary_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let rel_y = pos.y - origin.y;
+                if let Some(tl) = layouts.iter().find(|tl| rel_y >= tl.y_top && rel_y <= tl.y_bottom) {
+                    secondary_click_track = Some(tl.track_idx);
+                    if let Some((_, sp, vs)) = hit_test_grid(
+                        pos,
+                        &editor.song,
+                        &layouts,
+                        origin,
+                        grid_origin_x,
+                        row_h,
+                        gutter_rect.right(),
+                    ) {
+                        if vs >= -1 {
+                            editor.set_cursor(tl.track_idx, sp, vs);
+                        }
+                    } else {
+                        editor.set_cursor(tl.track_idx, editor.cursor.space_idx, 0);
+                    }
+                }
+            }
+        }
+
+        if let Some(ti) = secondary_click_track {
+            scroll.context_track_idx = Some(ti);
+        }
+
+        let ctx_ti = scroll.context_track_idx.unwrap_or(editor.cursor.track_idx);
+        response.context_menu(|ui| {
+            let track_state = editor
+                .song
+                .tracks
+                .get(ctx_ti)
+                .map(|tr| (tr.ui_muted, tr.ui_solo));
+            if let Some((is_muted, is_solo)) = track_state {
+                ui.label(egui::RichText::new(format!("Track {}", ctx_ti + 1)).strong());
+                ui.separator();
+                if ui.button("Track Properties...").clicked() {
+                    action = CanvasAction::OpenTrackProperties(ctx_ti);
+                    ui.close_menu();
+                }
+                if ui.button("Track Effects at Cursor...").clicked() {
+                    editor.set_cursor(ctx_ti, editor.cursor.space_idx, 0);
+                    action = CanvasAction::OpenTrackEffects;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button(if is_muted { "Unmute Track" } else { "Mute Track" })
+                    .clicked()
+                {
+                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                        tr.ui_muted = !tr.ui_muted;
+                    }
+                    ui.close_menu();
+                }
+                if ui
+                    .button(if is_solo { "Unsolo Track" } else { "Solo Track" })
+                    .clicked()
+                {
+                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                        tr.ui_solo = !tr.ui_solo;
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Add Track...").clicked() {
+                    action = CanvasAction::OpenAddTrack;
+                    ui.close_menu();
+                }
+                let can_del = editor.song.tracks.len() > 1;
+                if ui
+                    .add_enabled(can_del, egui::Button::new("Delete Track"))
+                    .clicked()
+                {
+                    editor.delete_track(ctx_ti);
+                    ui.close_menu();
+                }
+            }
+        });
+
+        // 6. Grid Mouse Interaction (Click, Shift+Click, Drag Selection — double-click removed)
         if !clicked_mute_solo {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
@@ -797,26 +1013,6 @@ pub fn render_tab_canvas(
                         gutter_rect.right(),
                     ) {
                         editor.update_drag_selection(sp);
-                    }
-                }
-            } else if response.double_clicked() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some((ti, sp, vs)) = hit_test_grid(
-                        pos,
-                        &editor.song,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        row_h,
-                        gutter_rect.right(),
-                    ) {
-                        if vs == -99 {
-                            editor.set_cursor(ti, sp, 0);
-                            action = CanvasAction::OpenTrackEffects;
-                        } else {
-                            editor.set_cursor(ti, sp, vs.max(0));
-                            action = CanvasAction::OpenTrackProperties(ti);
-                        }
                     }
                 }
             } else if response.clicked() {
@@ -866,8 +1062,9 @@ pub fn render_tab_canvas(
     if playback.is_playing {
         if scroll.last_followed_playhead != Some(playback.current_plain_space) {
             scroll.last_followed_playhead = Some(playback.current_plain_space);
-            let px = playback.current_plain_space as f32 * col_w;
-            if px < cur_scroll_x + 6.0 || px + col_w > cur_scroll_x + view_grid_w - 24.0 * zoom {
+            let px = time_grid.plain_col_x(playback.current_plain_space);
+            let pw = time_grid.plain_col_w(playback.current_plain_space);
+            if px < cur_scroll_x + 6.0 || px + pw > cur_scroll_x + view_grid_w - 24.0 * zoom {
                 let target = if options.scroll_bar_at_a_time {
                     let bars = editor.song.sorted_bar_starts();
                     let bar_start = bars
@@ -875,7 +1072,7 @@ pub fn render_tab_canvas(
                         .copied()
                         .rfind(|&b| b <= playback.current_plain_space)
                         .unwrap_or(playback.current_plain_space);
-                    (bar_start as f32 * col_w - 16.0 * zoom).max(0.0)
+                    (time_grid.plain_col_x(bar_start) - 16.0 * zoom).max(0.0)
                 } else {
                     (px - view_grid_w * 0.25).max(0.0)
                 };
@@ -919,7 +1116,7 @@ fn draw_selection_overlay(
         let bot = origin_y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom) + row_h * 0.5;
         let rect = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1, bot));
         painter.rect_filled(rect, CornerRadius::same(2), fill);
-        painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, border), StrokeKind::Inside);
+        painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
     }
 }
 

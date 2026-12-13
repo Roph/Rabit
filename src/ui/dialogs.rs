@@ -708,6 +708,7 @@ pub fn render_active_dialog(
                             ui.checkbox(&mut draft.hide_cursor_while_playing, "Hide editing cursor during playback");
                             ui.checkbox(&mut draft.highlight_notes_during_playback, "Highlight played notes during playback");
                             ui.checkbox(&mut draft.display_moving_bar_during_playback, "Display moving playhead bar during playback");
+                            ui.checkbox(&mut draft.rewind_on_stop, "Rewind cursor when stopping playback");
                             ui.checkbox(&mut draft.enable_bank_selection, "Send MIDI Bank Select (CC0)");
                         }
                         OptionsTab::Colors => {
@@ -1351,11 +1352,11 @@ pub fn apply_theme_to_egui(ctx: &Context, colors: &ThemeColors) {
     };
     visuals.panel_fill = bg;
     visuals.window_fill = bg;
-    visuals.window_stroke = egui::Stroke::new(1.0, border);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, border);
     visuals.widgets.noninteractive.bg_fill = surface;
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text);
     visuals.widgets.inactive.bg_fill = surface;
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text);
     visuals.widgets.hovered.bg_fill = accent;
     visuals.selection.bg_fill = accent;
     style.visuals = visuals;

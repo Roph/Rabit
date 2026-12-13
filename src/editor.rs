@@ -1,6 +1,6 @@
 use crate::model::{
     track_fx, AtrRatio, BarLine, InstrumentKind, Song, Track, TrackEffectChange, TrackSpace,
-    CHORD_TEMPLATES, MUTED_STRING, SCALE_TEMPLATES, STOPPED_STRING,
+    CHORD_TEMPLATES, MUTED_STRING, SCALE_TEMPLATES,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -60,7 +60,7 @@ impl Default for EditorState {
 
 impl EditorState {
     pub fn new() -> Self {
-        let song = create_showcase_song();
+        let song = Song::blank(16, 8);
         let next_uid = song.tracks.iter().map(|t| t.uid).max().unwrap_or(0) + 1;
         Self {
             song,
@@ -84,6 +84,27 @@ impl EditorState {
             status_notice: None,
             next_uid,
         }
+    }
+
+    pub fn has_copyable_content(&self) -> bool {
+        if self.selection.is_some() {
+            return true;
+        }
+        let Some(tr) = self.current_track() else {
+            return false;
+        };
+        let Some(sp) = tr.spaces.get(self.cursor.space_idx) else {
+            return false;
+        };
+        sp.notes.iter().any(|&n| n != 0)
+            || sp.effects.iter().any(|&e| e != 0)
+            || sp.top_text.is_some()
+            || sp.bottom_text.is_some()
+            || tr.track_effects.contains_key(&self.cursor.space_idx)
+    }
+
+    pub fn has_valid_clipboard(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|c| !c.spaces.is_empty())
     }
 
     pub fn visual_to_logical(tr: &Track, visual_string: isize) -> usize {
@@ -1129,6 +1150,7 @@ impl EditorState {
     }
 }
 
+#[allow(dead_code)]
 pub fn create_showcase_song() -> Song {
     let mut song = Song::blank(16, 4);
     song.initial_tempo = 128;

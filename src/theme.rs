@@ -102,6 +102,8 @@ pub struct AppOptions {
     pub display_moving_bar_during_playback: bool,
     #[serde(default = "default_true")]
     pub enable_bank_selection: bool,
+    #[serde(default = "default_true")]
+    pub rewind_on_stop: bool,
     #[serde(default)]
     pub preferred_midi_port: String,
     #[serde(default = "default_metro_vol")]
@@ -217,6 +219,7 @@ impl Default for AppOptions {
             highlight_notes_during_playback: true,
             display_moving_bar_during_playback: true,
             enable_bank_selection: true,
+            rewind_on_stop: true,
             preferred_midi_port: String::new(),
             metronome_volume: 96,
             accent_first_beat: true,

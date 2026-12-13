@@ -5,7 +5,7 @@ use crate::editor::{EditorState, PlayWhileEditingMode};
 use crate::midi::MidiEngine;
 use crate::model::{
     string_effect_from_char, track_fx, tuning_presets_for, InstrumentKind, MUTED_STRING,
-    STOPPED_STRING, STRING_EFFECTS,
+    STOPPED_STRING,
 };
 use crate::tbt::{export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
@@ -13,7 +13,10 @@ use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
     apply_theme_to_egui, render_active_dialog, ActiveDialog, HelperTab, OptionsTab, TrackPropTab,
 };
-use egui::{Context, Event, Key};
+use egui::{
+    Align, Align2, Color32, Context, CornerRadius, Event, FontId, Key, Layout, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Vec2,
+};
 use egui_phosphor::regular as icon;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,6 +29,10 @@ pub struct RabitApp {
     pub scroll: CanvasScrollState,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
+    last_non_zero_metro_vol: u8,
+    playback_mode_all: Option<bool>,
+    playback_start_pos: Option<(usize, usize)>,
+    was_playing: bool,
 }
 
 impl RabitApp {
@@ -42,7 +49,6 @@ impl RabitApp {
 
         let logo_tex = load_logo_texture(&cc.egui_ctx);
 
-        // Optional CLI argument to open a .tbt file directly
         let mut editor = EditorState::new();
         if let Some(arg_path) = std::env::args().nth(1) {
             let p = PathBuf::from(arg_path);
@@ -54,14 +60,41 @@ impl RabitApp {
             }
         }
 
+        let last_non_zero_metro_vol = if options.metronome_volume > 0 {
+            options.metronome_volume
+        } else {
+            110
+        };
+
         Self {
             last_theme_name: options.active_theme_name.clone(),
+            last_non_zero_metro_vol,
+            playback_mode_all: None,
+            playback_start_pos: None,
+            was_playing: false,
             editor,
             options,
             midi,
             dialog: ActiveDialog::None,
             scroll: CanvasScrollState::default(),
             logo_tex,
+        }
+    }
+
+    fn document_display_name(&self) -> String {
+        let base = if let Some(path) = &self.editor.file_path {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string())
+        } else if !self.editor.song.metadata.title.trim().is_empty() {
+            self.editor.song.metadata.title.trim().to_string()
+        } else {
+            "Untitled".to_string()
+        };
+        if self.editor.dirty {
+            format!("{base} *")
+        } else {
+            base
         }
     }
 
@@ -73,9 +106,14 @@ impl RabitApp {
             match std::fs::read(&path) {
                 Ok(bytes) => match parse_tbt_file(&bytes) {
                     Ok(song) => {
-                        self.midi.stop();
+                        self.stop_playback_now(false);
                         self.editor.load_song(song, Some(path.clone()));
-                        self.editor.status_notice = Some(format!("Opened {}", path.display()));
+                        self.editor.status_notice = Some(format!(
+                            "Opened {}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        ));
                         self.scroll.scroll_to_cursor = true;
                     }
                     Err(e) => self.editor.status_notice = Some(e),
@@ -87,10 +125,14 @@ impl RabitApp {
 
     fn save_tbt(&mut self, save_as: bool) {
         let target = if save_as || self.editor.file_path.is_none() {
-            let default_name = if self.editor.song.metadata.title.trim().is_empty() {
-                "untitled.tbt".to_string()
-            } else {
+            let default_name = if let Some(p) = &self.editor.file_path {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "untitled.tbt".to_string())
+            } else if !self.editor.song.metadata.title.trim().is_empty() {
                 format!("{}.tbt", self.editor.song.metadata.title.trim())
+            } else {
+                "untitled.tbt".to_string()
             };
             rfd::FileDialog::new()
                 .add_filter("TabIt Files", &["tbt"])
@@ -106,7 +148,12 @@ impl RabitApp {
                 Ok(_) => {
                     self.editor.file_path = Some(path.clone());
                     self.editor.dirty = false;
-                    self.editor.status_notice = Some(format!("Saved {}", path.display()));
+                    self.editor.status_notice = Some(format!(
+                        "Saved {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
                 }
                 Err(e) => self.editor.status_notice = Some(format!("Write error: {e}")),
             },
@@ -161,6 +208,7 @@ impl RabitApp {
     }
 
     fn start_play(&mut self, current_track_only: bool) {
+        self.playback_start_pos = Some((self.editor.cursor.track_idx, self.editor.cursor.space_idx));
         let start_plain = self
             .editor
             .current_track()
@@ -170,15 +218,62 @@ impl RabitApp {
         } else {
             None
         };
-        if let Err(e) = self.midi.start_playback(
+        match self.midi.start_playback(
             &self.editor.song,
             start_plain,
             only,
             self.editor.ignore_repeats_on_playback,
             &self.options,
         ) {
-            self.editor.status_notice = Some(e);
+            Ok(()) => {
+                self.playback_mode_all = Some(!current_track_only);
+                self.was_playing = true;
+            }
+            Err(e) => {
+                self.playback_mode_all = None;
+                self.playback_start_pos = None;
+                self.was_playing = false;
+                self.editor.status_notice = Some(e);
+            }
         }
+    }
+
+    fn stop_playback_now(&mut self, apply_rewind: bool) {
+        let snap = self.midi.snapshot();
+        self.midi.stop();
+        self.was_playing = false;
+        self.playback_mode_all = None;
+        if apply_rewind {
+            if self.options.rewind_on_stop {
+                if let Some((start_ti, start_sp)) = self.playback_start_pos.take() {
+                    let ti = start_ti.min(self.editor.song.tracks.len().saturating_sub(1));
+                    self.editor
+                        .set_cursor(ti, start_sp, self.editor.cursor.visual_string);
+                    self.scroll.scroll_to_cursor = true;
+                }
+            } else if snap.is_playing {
+                if let Some(tr) = self.editor.current_track() {
+                    let stopped_sp = tr.plain_to_track_space(snap.current_plain_space);
+                    self.editor.set_cursor(
+                        self.editor.cursor.track_idx,
+                        stopped_sp,
+                        self.editor.cursor.visual_string,
+                    );
+                    self.scroll.scroll_to_cursor = true;
+                }
+            }
+        }
+        self.playback_start_pos = None;
+    }
+
+    fn toggle_metronome(&mut self) {
+        if self.options.metronome_volume > 0 {
+            self.last_non_zero_metro_vol = self.options.metronome_volume;
+            self.options.metronome_volume = 0;
+        } else {
+            self.options.metronome_volume = self.last_non_zero_metro_vol.max(100);
+        }
+        self.options.save();
     }
 
     fn adjust_zoom(&mut self, new_zoom: f32) {
@@ -197,7 +292,6 @@ impl RabitApp {
             return;
         }
 
-        // Handle Ctrl+Wheel / Trackpad Pinch zoom
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 0.001 {
             self.adjust_zoom(self.options.zoom * zoom_delta);
@@ -209,7 +303,6 @@ impl RabitApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        // Global Playback Keys
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.start_play(true);
             return;
@@ -219,11 +312,10 @@ impl RabitApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F8)) {
-            self.midi.stop();
+            self.stop_playback_now(true);
             return;
         }
 
-        // Ctrl Shortcuts
         if ctrl {
             if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
                 self.adjust_zoom(self.options.zoom + 0.1);
@@ -305,7 +397,6 @@ impl RabitApp {
             return;
         }
 
-        // Alt Shortcuts
         if alt {
             if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
                 self.editor.move_note_string(-1);
@@ -325,7 +416,6 @@ impl RabitApp {
             }
         }
 
-        // Navigation Keys
         if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
             self.editor.move_cursor_spaces(-1, shift);
             self.scroll.scroll_to_cursor = true;
@@ -355,7 +445,8 @@ impl RabitApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Home)) {
-            self.editor.set_cursor(self.editor.cursor.track_idx, 0, self.editor.cursor.visual_string);
+            self.editor
+                .set_cursor(self.editor.cursor.track_idx, 0, self.editor.cursor.visual_string);
             self.scroll.scroll_to_cursor = true;
             return;
         }
@@ -388,7 +479,6 @@ impl RabitApp {
             }
         }
 
-        // Text / Printable Character Input
         for ev in events {
             if let Event::Text(text) = ev {
                 for ch in text.chars() {
@@ -438,6 +528,263 @@ impl RabitApp {
             }
         }
     }
+
+    fn render_menus(&mut self, ui: &mut egui::Ui, ctx: &Context, icon_fg: Color32, text_fg: Color32) {
+        ui.menu_button("File", |ui| {
+            if ui.button("New Song... (Ctrl+N)").clicked() {
+                self.dialog = ActiveDialog::NewSong {
+                    spaces_per_bar: 16,
+                    num_bars: 8,
+                    tempo: 120,
+                };
+                ui.close_menu();
+            }
+            if ui.button("Open .tbt... (Ctrl+O)").clicked() {
+                self.open_tbt_dialog();
+                ui.close_menu();
+            }
+            if ui.button("Save .tbt (Ctrl+S)").clicked() {
+                self.save_tbt(false);
+                ui.close_menu();
+            }
+            if ui.button("Save As .tbt... (Ctrl+Shift+S)").clicked() {
+                self.save_tbt(true);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Export Standard MIDI (.mid)...").clicked() {
+                self.dialog = ActiveDialog::ExportMidi {
+                    all_tracks: true,
+                    include_muted: true,
+                    include_bank_selects: self.options.enable_bank_selection,
+                };
+                ui.close_menu();
+            }
+            if ui.button("Export ASCII Text (.txt)...").clicked() {
+                let indices: Vec<usize> = (0..self.editor.song.tracks.len()).collect();
+                let preview = export_ascii_text(&self.editor.song, 80, true, &indices);
+                self.dialog = ActiveDialog::ExportText {
+                    all_tracks: true,
+                    line_width: 80,
+                    break_at_bar: true,
+                    preview,
+                };
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+
+        ui.menu_button("Edit", |ui| {
+            if ui
+                .add_enabled(!self.editor.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl+Z)"))
+                .clicked()
+            {
+                self.editor.undo();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(!self.editor.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Y)"))
+                .clicked()
+            {
+                self.editor.redo();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.editor.has_copyable_content(), egui::Button::new("Cut (Ctrl+X)"))
+                .clicked()
+            {
+                self.editor.copy(true);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(self.editor.has_copyable_content(), egui::Button::new("Copy (Ctrl+C)"))
+                .clicked()
+            {
+                self.editor.copy(false);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(self.editor.has_valid_clipboard(), egui::Button::new("Paste (Ctrl+V)"))
+                .clicked()
+            {
+                self.editor.paste();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Duplicate Current Bar (Ctrl+D)").clicked() {
+                self.editor.duplicate_current_bar();
+                ui.close_menu();
+            }
+            if ui.button("Copy Bar Into Next Bar (Ctrl+Shift+D)").clicked() {
+                self.editor.paste_bar_into_next();
+                ui.close_menu();
+            }
+            if ui.button("Insert Chord / Scale Helper...").clicked() {
+                self.dialog = ActiveDialog::ChordScaleHelper {
+                    tab: HelperTab::Chord,
+                    root_fret: 0,
+                    chord_idx: 0,
+                    scale_idx: 2,
+                    start_visual_str: self.editor.cursor.visual_string.max(0) as usize,
+                    step_spaces: 2,
+                };
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Go to Bar...").clicked() {
+                self.dialog = ActiveDialog::GoToBar { bar: 1 };
+                ui.close_menu();
+            }
+        });
+
+        ui.menu_button("Song", |ui| {
+            if ui.button("Title & Comments...").clicked() {
+                self.dialog = ActiveDialog::TitleComments(self.editor.song.metadata.clone());
+                ui.close_menu();
+            }
+            if ui.button("Tempo & Tap Tempo...").clicked() {
+                self.dialog = ActiveDialog::Tempo {
+                    bpm: self.editor.song.initial_tempo.clamp(30, 500),
+                    apply_initial: true,
+                    last_tap: None,
+                    tap_intervals: Vec::new(),
+                };
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Add Bars...").clicked() {
+                self.dialog = ActiveDialog::AddBars {
+                    num_bars: 4,
+                    spaces_per_bar: 16,
+                    at_end: true,
+                };
+                ui.close_menu();
+            }
+            if ui.button("Recreate Bar Lines...").clicked() {
+                self.dialog = ActiveDialog::RecreateBarLines { spaces_per_bar: 16 };
+                ui.close_menu();
+            }
+            if ui.button("Toggle Bar Line at Cursor (|)").clicked() {
+                self.editor.toggle_barline_at_cursor();
+                ui.close_menu();
+            }
+            if ui.button("Toggle Double Bar / Staff Break (Ctrl+B)").clicked() {
+                self.editor.toggle_staff_break();
+                ui.close_menu();
+            }
+            if ui.button("Toggle Open Repeat ([)").clicked() {
+                self.editor.toggle_open_repeat();
+                ui.close_menu();
+            }
+            if ui.button("Repeat Close (])...").clicked() {
+                self.dialog = ActiveDialog::RepeatClose { count: 2 };
+                ui.close_menu();
+            }
+            if ui.button("Alternate-Time Region (ATR)...").clicked() {
+                self.dialog = ActiveDialog::Atr {
+                    den: 2,
+                    num: 3,
+                    fallback_plain_len: 2,
+                };
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Time at Cursor...").clicked() {
+                self.dialog = ActiveDialog::TimeAtCursor;
+                ui.close_menu();
+            }
+        });
+
+        ui.menu_button("Track", |ui| {
+            if ui.button("Track Properties...").clicked() {
+                self.open_track_properties(self.editor.cursor.track_idx);
+                ui.close_menu();
+            }
+            if ui.button("Track Effects at Cursor (F)...").clicked() {
+                self.open_track_effects(false);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Add Track...").clicked() {
+                self.dialog = ActiveDialog::AddTrack {
+                    kind: InstrumentKind::Guitar6,
+                };
+                ui.close_menu();
+            }
+            if ui.button("Move / Delete Tracks...").clicked() {
+                self.dialog = ActiveDialog::MoveTracks;
+                ui.close_menu();
+            }
+        });
+
+        ui.menu_button("Play", |ui| {
+            if ui.button("Play Current Track (F5)").clicked() {
+                self.start_play(true);
+                ui.close_menu();
+            }
+            if ui.button("Play All Tracks (F6)").clicked() {
+                self.start_play(false);
+                ui.close_menu();
+            }
+            if ui.button("Stop (F8)").clicked() {
+                self.stop_playback_now(true);
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.checkbox(
+                &mut self.options.rewind_on_stop,
+                "Rewind Cursor on Stop",
+            );
+            ui.checkbox(
+                &mut self.editor.ignore_repeats_on_playback,
+                "Ignore Repeats During Playback",
+            );
+        });
+
+        ui.menu_button("View", |ui| {
+            if ui.button("Zoom In (Ctrl++)").clicked() {
+                self.adjust_zoom(self.options.zoom + 0.1);
+                ui.close_menu();
+            }
+            if ui.button("Zoom Out (Ctrl+-)").clicked() {
+                self.adjust_zoom(self.options.zoom - 0.1);
+                ui.close_menu();
+            }
+            if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
+                self.adjust_zoom(1.0);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Options & Theme Customizer...").clicked() {
+                self.dialog = ActiveDialog::Options {
+                    tab: OptionsTab::Colors,
+                    draft: self.options.clone(),
+                    new_theme_name: String::new(),
+                };
+                ui.close_menu();
+            }
+        });
+
+        ui.menu_button("Help", |ui| {
+            if ui
+                .button(icon_menu_text(
+                    icon::QUESTION,
+                    "Keyboard Shortcuts & Effects Guide...",
+                    icon_fg,
+                    text_fg,
+                    13.0,
+                ))
+                .clicked()
+            {
+                self.dialog = ActiveDialog::HelpShortcuts;
+                ui.close_menu();
+            }
+        });
+    }
 }
 
 impl eframe::App for RabitApp {
@@ -446,542 +793,821 @@ impl eframe::App for RabitApp {
             apply_theme_to_egui(ctx, &self.options.active_colors());
             self.last_theme_name = self.options.active_theme_name.clone();
         }
+        if self.options.metronome_volume > 0 {
+            self.last_non_zero_metro_vol = self.options.metronome_volume;
+        }
 
         let playback = self.midi.snapshot();
         if playback.is_playing {
             ctx.request_repaint_after(Duration::from_millis(20));
+        } else if self.was_playing {
+            // Natural end of song playback
+            self.was_playing = false;
+            self.playback_mode_all = None;
+            if self.options.rewind_on_stop {
+                if let Some((start_ti, start_sp)) = self.playback_start_pos.take() {
+                    let ti = start_ti.min(self.editor.song.tracks.len().saturating_sub(1));
+                    self.editor
+                        .set_cursor(ti, start_sp, self.editor.cursor.visual_string);
+                    self.scroll.scroll_to_cursor = true;
+                }
+            } else {
+                if let Some(tr) = self.editor.current_track() {
+                    let end_sp = tr.plain_to_track_space(playback.current_plain_space);
+                    self.editor.set_cursor(
+                        self.editor.cursor.track_idx,
+                        end_sp,
+                        self.editor.cursor.visual_string,
+                    );
+                    self.scroll.scroll_to_cursor = true;
+                }
+                self.playback_start_pos = None;
+            }
         }
 
-        // Update OS Window Title with dirty/filename indicator
-        let song_title = if self.editor.song.metadata.title.trim().is_empty() {
-            "Untitled".to_string()
-        } else {
-            self.editor.song.metadata.title.clone()
-        };
-        let dirty_mark = if self.editor.dirty { " *" } else { "" };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "Rabit v0.2 — {song_title}{dirty_mark}"
-        )));
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        handle_borderless_window_resize(ctx, is_maximized);
+
+        let doc_name = self.document_display_name();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{doc_name} — Rabit")));
 
         self.handle_global_shortcuts(ctx);
 
         let colors = self.options.active_colors();
-        let icon_fg = ThemeColors::contrast_fg(colors.chrome_surface);
-        let text_fg = ThemeColors::c(colors.chrome_text);
+        let bg_chrome = ThemeColors::c(colors.chrome_bg);
+        let surface = ThemeColors::c(colors.chrome_surface);
+        let border_c = ThemeColors::c(colors.chrome_border);
         let accent_c = ThemeColors::c(colors.accent);
-        let accent_fg = ThemeColors::contrast_fg(colors.accent);
+        let icon_fg = ThemeColors::contrast_fg(colors.chrome_surface);
+        let title_fg = ThemeColors::contrast_fg(colors.chrome_bg);
+        let title_muted = ThemeColors::contrast_fg_muted(colors.chrome_bg);
+        let text_fg = ThemeColors::c(colors.chrome_text);
+        let disabled_fg = Color32::from_rgba_unmultiplied(icon_fg.r(), icon_fg.g(), icon_fg.b(), 72);
 
-        // Top Menu Bar
-        egui::TopBottomPanel::top("rabit_menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                if let Some(tex) = &self.logo_tex {
-                    ui.image((tex.id(), egui::vec2(18.0, 18.0)));
-                }
-                ui.strong("Rabit");
-                ui.separator();
+        // Custom Integrated Windows Title Bar + Menu Bar (Photocraft style)
+        egui::TopBottomPanel::top("rabit_title_bar")
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_chrome)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 2,
+                        top: 2,
+                        bottom: 2,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                let mut menus_right_x = bar_rect.left() + 8.0;
 
-                ui.menu_button("File", |ui| {
-                    if ui.button("New Song... (Ctrl+N)").clicked() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(tex) = &self.logo_tex {
+                        ui.image((tex.id(), Vec2::new(18.0, 18.0)));
+                    }
+                    ui.label(
+                        egui::RichText::new("Rabit")
+                            .strong()
+                            .size(13.0)
+                            .color(title_fg),
+                    );
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        ui.visuals_mut().button_frame = false;
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        self.render_menus(ui, ctx, icon_fg, text_fg);
+                        menus_right_x = ui.cursor().min.x;
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        // Close button
+                        let (close_r, close_resp) =
+                            ui.allocate_exact_size(Vec2::new(38.0, 26.0), Sense::click());
+                        if close_resp.hovered() {
+                            ui.painter().rect_filled(
+                                close_r,
+                                CornerRadius::ZERO,
+                                Color32::from_rgb(0xDC, 0x26, 0x26),
+                            );
+                        }
+                        ui.painter().text(
+                            close_r.center(),
+                            Align2::CENTER_CENTER,
+                            icon::X,
+                            FontId::proportional(13.0),
+                            if close_resp.hovered() { Color32::WHITE } else { title_fg },
+                        );
+                        if close_resp.on_hover_text("Close").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        // Maximize / Restore button
+                        let (max_r, max_resp) =
+                            ui.allocate_exact_size(Vec2::new(36.0, 26.0), Sense::click());
+                        if max_resp.hovered() {
+                            ui.painter().rect_filled(max_r, CornerRadius::ZERO, surface);
+                        }
+                        ui.painter().text(
+                            max_r.center(),
+                            Align2::CENTER_CENTER,
+                            if is_maximized { icon::COPY } else { icon::SQUARE },
+                            FontId::proportional(12.5),
+                            title_fg,
+                        );
+                        if max_resp
+                            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+
+                        // Minimize button
+                        let (min_r, min_resp) =
+                            ui.allocate_exact_size(Vec2::new(36.0, 26.0), Sense::click());
+                        if min_resp.hovered() {
+                            ui.painter().rect_filled(min_r, CornerRadius::ZERO, surface);
+                        }
+                        ui.painter().text(
+                            min_r.center(),
+                            Align2::CENTER_CENTER,
+                            icon::MINUS,
+                            FontId::proportional(13.0),
+                            title_fg,
+                        );
+                        if min_resp.on_hover_text("Minimize").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        // Draggable / Double-click title strip spanning the remaining middle gap
+                        let controls_left_x = ui.cursor().max.x;
+                        let drag_w = (controls_left_x - menus_right_x).max(0.0);
+                        let (drag_r, drag_resp) =
+                            ui.allocate_exact_size(Vec2::new(drag_w, 26.0), Sense::click_and_drag());
+                        if drag_resp.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+
+                        // Centered document filename that gracefully joins right of Help when narrow
+                        if drag_r.width() > 24.0 {
+                            let galley = ui.painter().layout_no_wrap(
+                                doc_name.clone(),
+                                FontId::proportional(12.5),
+                                title_muted,
+                            );
+                            let ideal_x = bar_rect.center().x - galley.size().x * 0.5;
+                            let min_x = menus_right_x + 16.0;
+                            let max_right = controls_left_x - 10.0;
+                            let draw_x = ideal_x.max(min_x);
+                            let draw_y = bar_rect.center().y - galley.size().y * 0.5;
+                            if draw_x < max_right {
+                                let clip = Rect::from_min_max(
+                                    Pos2::new(min_x - 2.0, bar_rect.top()),
+                                    Pos2::new(max_right, bar_rect.bottom()),
+                                );
+                                ui.painter()
+                                    .with_clip_rect(clip)
+                                    .galley(Pos2::new(draw_x, draw_y), galley, title_muted);
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Compact Icon-Only Studio Toolbar
+        egui::TopBottomPanel::top("rabit_toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_chrome)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+
+                    // 1. New file
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "New Song (Ctrl+N)",
+                        |p, rect, _| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::FILE_PLUS,
+                                FontId::proportional(15.0),
+                                icon_fg,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
                         self.dialog = ActiveDialog::NewSong {
                             spaces_per_bar: 16,
                             num_bars: 8,
                             tempo: 120,
                         };
-                        ui.close_menu();
                     }
-                    if ui.button("Open .tbt... (Ctrl+O)").clicked() {
+
+                    // 2. Open (folder-open duotone #ebe6a9)
+                    let open_tint = Color32::from_rgb(0xEB, 0xE6, 0xA9);
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Open .tbt (Ctrl+O)",
+                        |p, rect, _| {
+                            paint_duotone_icon(p, rect.center(), icon::FOLDER_OPEN, 15.0, open_tint, true);
+                        },
+                    )
+                    .clicked()
+                    {
                         self.open_tbt_dialog();
-                        ui.close_menu();
                     }
-                    if ui.button("Save .tbt (Ctrl+S)").clicked() {
+
+                    // 3. Save (floppy-disk duotone #5454e9)
+                    let save_tint = Color32::from_rgb(0x54, 0x54, 0xE9);
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Save .tbt (Ctrl+S)",
+                        |p, rect, _| {
+                            paint_duotone_icon(p, rect.center(), icon::FLOPPY_DISK, 15.0, save_tint, false);
+                        },
+                    )
+                    .clicked()
+                    {
                         self.save_tbt(false);
-                        ui.close_menu();
                     }
-                    if ui.button("Save As .tbt... (Ctrl+Shift+S)").clicked() {
-                        self.save_tbt(true);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Export Standard MIDI (.mid)...").clicked() {
-                        self.dialog = ActiveDialog::ExportMidi {
-                            all_tracks: true,
-                            include_muted: true,
-                            include_bank_selects: self.options.enable_bank_selection,
-                        };
-                        ui.close_menu();
-                    }
-                    if ui.button("Export ASCII Text (.txt)...").clicked() {
-                        let indices: Vec<usize> = (0..self.editor.song.tracks.len()).collect();
-                        let preview = export_ascii_text(&self.editor.song, 80, true, &indices);
-                        self.dialog = ActiveDialog::ExportText {
-                            all_tracks: true,
-                            line_width: 80,
-                            break_at_bar: true,
-                            preview,
-                        };
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
 
-                ui.menu_button("Edit", |ui| {
-                    if ui.add_enabled(!self.editor.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
-                        self.editor.undo();
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(!self.editor.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Y)")).clicked() {
-                        self.editor.redo();
-                        ui.close_menu();
-                    }
                     ui.separator();
-                    if ui.button("Cut (Ctrl+X)").clicked() {
-                        self.editor.copy(true);
-                        ui.close_menu();
-                    }
-                    if ui.button("Copy (Ctrl+C)").clicked() {
-                        self.editor.copy(false);
-                        ui.close_menu();
-                    }
-                    if ui.button("Paste (Ctrl+V)").clicked() {
-                        self.editor.paste();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Duplicate Current Bar (Ctrl+D)").clicked() {
-                        self.editor.duplicate_current_bar();
-                        ui.close_menu();
-                    }
-                    if ui.button("Copy Bar Into Next Bar (Ctrl+Shift+D)").clicked() {
-                        self.editor.paste_bar_into_next();
-                        ui.close_menu();
-                    }
-                    if ui.button("Insert Chord / Scale Helper...").clicked() {
-                        self.dialog = ActiveDialog::ChordScaleHelper {
-                            tab: HelperTab::Chord,
-                            root_fret: 0,
-                            chord_idx: 0,
-                            scale_idx: 2,
-                            start_visual_str: self.editor.cursor.visual_string.max(0) as usize,
-                            step_spaces: 2,
-                        };
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Go to Bar...").clicked() {
-                        self.dialog = ActiveDialog::GoToBar { bar: 1 };
-                        ui.close_menu();
-                    }
-                });
 
-                ui.menu_button("Song", |ui| {
-                    if ui.button("Title & Comments...").clicked() {
+                    // 4. Title & Comments
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Title & Comments...",
+                        |p, rect, _| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::NOTE_PENCIL,
+                                FontId::proportional(15.0),
+                                icon_fg,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
                         self.dialog = ActiveDialog::TitleComments(self.editor.song.metadata.clone());
-                        ui.close_menu();
                     }
-                    if ui.button("Tempo & Tap Tempo...").clicked() {
+
+                    ui.separator();
+
+                    // 5. Cut, Copy, Paste, Undo, Redo (greyed out when unavailable)
+                    let can_copy = self.editor.has_copyable_content();
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        can_copy,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Cut (Ctrl+X)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::SCISSORS,
+                                FontId::proportional(15.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.editor.copy(true);
+                    }
+
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        can_copy,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Copy (Ctrl+C)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::COPY,
+                                FontId::proportional(15.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.editor.copy(false);
+                    }
+
+                    let can_paste = self.editor.has_valid_clipboard();
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        can_paste,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Paste (Ctrl+V)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::CLIPBOARD,
+                                FontId::proportional(15.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.editor.paste();
+                    }
+
+                    let can_undo = !self.editor.undo_stack.is_empty();
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        can_undo,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Undo (Ctrl+Z)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::ARROW_COUNTER_CLOCKWISE,
+                                FontId::proportional(15.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.editor.undo();
+                    }
+
+                    let can_redo = !self.editor.redo_stack.is_empty();
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        can_redo,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Redo (Ctrl+Y)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::ARROW_CLOCKWISE,
+                                FontId::proportional(15.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.editor.redo();
+                    }
+
+                    ui.separator();
+
+                    // 6. Play (single green triangle), Play All (double green triangles), Stop (red / greyed)
+                    let green_play = Color32::from_rgb(0x22, 0xC5, 0x5E);
+                    let green_active_bg = Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 42);
+                    let play_track_active = playback.is_playing && self.playback_mode_all == Some(false);
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        play_track_active,
+                        surface,
+                        green_active_bg,
+                        green_play,
+                        "Play Current Track (F5)",
+                        |p, rect, _| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::PLAY,
+                                FontId::proportional(15.0),
+                                green_play,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.start_play(true);
+                    }
+
+                    let play_all_active = playback.is_playing && self.playback_mode_all == Some(true);
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(32.0, 24.0),
+                        true,
+                        play_all_active,
+                        surface,
+                        green_active_bg,
+                        green_play,
+                        "Play All Tracks (F6)",
+                        |p, rect, _| {
+                            let c = rect.center();
+                            p.text(
+                                Pos2::new(c.x - 4.0, c.y),
+                                Align2::CENTER_CENTER,
+                                icon::PLAY,
+                                FontId::proportional(13.5),
+                                green_play,
+                            );
+                            p.text(
+                                Pos2::new(c.x + 4.0, c.y),
+                                Align2::CENTER_CENTER,
+                                icon::PLAY,
+                                FontId::proportional(13.5),
+                                green_play,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.start_play(false);
+                    }
+
+                    let red_stop = Color32::from_rgb(0xEF, 0x44, 0x44);
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        playback.is_playing,
+                        false,
+                        surface,
+                        accent_c,
+                        border_c,
+                        "Stop Playback (F8)",
+                        |p, rect, en| {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::STOP,
+                                FontId::proportional(15.0),
+                                if en { red_stop } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.stop_playback_now(true);
+                    }
+
+                    ui.separator();
+
+                    // 7. Preview While Editing (Ear icon + dropdown popup)
+                    let preview_on = !matches!(self.editor.play_while_editing, PlayWhileEditingMode::Off);
+                    let preview_tip = match self.editor.play_while_editing {
+                        PlayWhileEditingMode::Off => "Preview While Editing: Off (click to change)",
+                        PlayWhileEditingMode::CurrentTrack => {
+                            "Preview While Editing: Current Track (click to change)"
+                        }
+                        PlayWhileEditingMode::AllTracks => {
+                            "Preview While Editing: All Tracks (click to change)"
+                        }
+                    };
+                    let preview_resp = toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        preview_on,
+                        surface,
+                        accent_c,
+                        accent_c,
+                        preview_tip,
+                        |p, rect, _| {
+                            let g = if preview_on { icon::EAR } else { icon::EAR_SLASH };
+                            let col = if preview_on {
+                                ThemeColors::contrast_fg(colors.accent)
+                            } else {
+                                icon_fg
+                            };
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                g,
+                                FontId::proportional(15.0),
+                                col,
+                            );
+                        },
+                    );
+                    let preview_popup_id = ui.make_persistent_id("preview_mode_popup");
+                    if preview_resp.clicked() {
+                        ui.memory_mut(|mem| mem.toggle_popup(preview_popup_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        preview_popup_id,
+                        &preview_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(145.0);
+                            if ui
+                                .selectable_label(
+                                    matches!(self.editor.play_while_editing, PlayWhileEditingMode::Off),
+                                    "Preview: Off",
+                                )
+                                .clicked()
+                            {
+                                self.editor.play_while_editing = PlayWhileEditingMode::Off;
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(
+                                        self.editor.play_while_editing,
+                                        PlayWhileEditingMode::CurrentTrack
+                                    ),
+                                    "Preview: Current Track",
+                                )
+                                .clicked()
+                            {
+                                self.editor.play_while_editing = PlayWhileEditingMode::CurrentTrack;
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(
+                                        self.editor.play_while_editing,
+                                        PlayWhileEditingMode::AllTracks
+                                    ),
+                                    "Preview: All Tracks",
+                                )
+                                .clicked()
+                            {
+                                self.editor.play_while_editing = PlayWhileEditingMode::AllTracks;
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                        },
+                    );
+
+                    ui.separator();
+
+                    // 8. Current BPM (only text button on toolbar)
+                    let bpm_btn = egui::Button::new(
+                        egui::RichText::new(format!("{} BPM", self.editor.song.initial_tempo))
+                            .size(12.0)
+                            .strong()
+                            .color(text_fg),
+                    )
+                    .fill(surface)
+                    .min_size(Vec2::new(58.0, 24.0));
+                    if ui
+                        .add(bpm_btn)
+                        .on_hover_text("Tempo & Tap Tempo...")
+                        .clicked()
+                    {
                         self.dialog = ActiveDialog::Tempo {
                             bpm: self.editor.song.initial_tempo.clamp(30, 500),
                             apply_initial: true,
                             last_tap: None,
                             tap_intervals: Vec::new(),
                         };
-                        ui.close_menu();
                     }
-                    ui.separator();
-                    if ui.button("Add Bars...").clicked() {
-                        self.dialog = ActiveDialog::AddBars {
-                            num_bars: 4,
-                            spaces_per_bar: 16,
-                            at_end: true,
-                        };
-                        ui.close_menu();
-                    }
-                    if ui.button("Recreate Bar Lines...").clicked() {
-                        self.dialog = ActiveDialog::RecreateBarLines { spaces_per_bar: 16 };
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Bar Line at Cursor (|)").clicked() {
-                        self.editor.toggle_barline_at_cursor();
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Double Bar / Staff Break (Ctrl+B)").clicked() {
-                        self.editor.toggle_staff_break();
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Open Repeat ([)").clicked() {
-                        self.editor.toggle_open_repeat();
-                        ui.close_menu();
-                    }
-                    if ui.button("Repeat Close (])...").clicked() {
-                        self.dialog = ActiveDialog::RepeatClose { count: 2 };
-                        ui.close_menu();
-                    }
-                    if ui.button("Alternate-Time Region (ATR)...").clicked() {
-                        self.dialog = ActiveDialog::Atr {
-                            den: 2,
-                            num: 3,
-                            fallback_plain_len: 2,
-                        };
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Time at Cursor...").clicked() {
-                        self.dialog = ActiveDialog::TimeAtCursor;
-                        ui.close_menu();
-                    }
-                });
 
-                ui.menu_button("Track", |ui| {
-                    if ui.button("Track Properties...").clicked() {
-                        self.open_track_properties(self.editor.cursor.track_idx);
-                        ui.close_menu();
+                    // 9. Metronome toggle
+                    let metro_on = self.options.metronome_volume > 0;
+                    let metro_tip = if metro_on {
+                        "Metronome: On (click to mute)"
+                    } else {
+                        "Metronome: Off (click to enable)"
+                    };
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        metro_on,
+                        surface,
+                        accent_c,
+                        accent_c,
+                        metro_tip,
+                        |p, rect, _| {
+                            let col = if metro_on {
+                                ThemeColors::contrast_fg(colors.accent)
+                            } else {
+                                icon_fg
+                            };
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::METRONOME,
+                                FontId::proportional(15.0),
+                                col,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.toggle_metronome();
                     }
-                    if ui.button("Track Effects at Cursor (F)...").clicked() {
-                        self.open_track_effects(false);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Add Track...").clicked() {
-                        self.dialog = ActiveDialog::AddTrack {
-                            kind: InstrumentKind::Guitar6,
-                        };
-                        ui.close_menu();
-                    }
-                    if ui.button("Move / Delete Tracks...").clicked() {
-                        self.dialog = ActiveDialog::MoveTracks;
-                        ui.close_menu();
-                    }
-                });
 
-                ui.menu_button("Play", |ui| {
-                    if ui.button("Play Current Track (F5)").clicked() {
-                        self.start_play(true);
-                        ui.close_menu();
-                    }
-                    if ui.button("Play All Tracks (F6)").clicked() {
-                        self.start_play(false);
-                        ui.close_menu();
-                    }
-                    if ui.button("Stop (F8)").clicked() {
-                        self.midi.stop();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    ui.checkbox(
-                        &mut self.editor.ignore_repeats_on_playback,
-                        "Ignore Repeats During Playback",
-                    );
-                });
-
-                ui.menu_button("View", |ui| {
-                    if ui.button("Zoom In (Ctrl++)").clicked() {
-                        self.adjust_zoom(self.options.zoom + 0.1);
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Out (Ctrl+-)").clicked() {
-                        self.adjust_zoom(self.options.zoom - 0.1);
-                        ui.close_menu();
-                    }
-                    if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
-                        self.adjust_zoom(1.0);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Options & Theme Customizer...").clicked() {
-                        self.dialog = ActiveDialog::Options {
-                            tab: OptionsTab::Colors,
-                            draft: self.options.clone(),
-                            new_theme_name: String::new(),
-                        };
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Help", |ui| {
-                    if ui.button(icon_btn_text(icon::QUESTION, "Keyboard Shortcuts & Effects Guide...", icon_fg, text_fg, 13.0)).clicked() {
-                        self.dialog = ActiveDialog::HelpShortcuts;
-                        ui.close_menu();
+                    // 10. Rewind on Stop toggle
+                    let rewind_on = self.options.rewind_on_stop;
+                    let rewind_tip = if rewind_on {
+                        "Rewind on Stop: On (cursor returns to playback start)"
+                    } else {
+                        "Rewind on Stop: Off (cursor stays at stopped position)"
+                    };
+                    if toolbar_icon_btn(
+                        ui,
+                        Vec2::new(26.0, 24.0),
+                        true,
+                        rewind_on,
+                        surface,
+                        accent_c,
+                        accent_c,
+                        rewind_tip,
+                        |p, rect, _| {
+                            let col = if rewind_on {
+                                ThemeColors::contrast_fg(colors.accent)
+                            } else {
+                                icon_fg
+                            };
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::SKIP_BACK,
+                                FontId::proportional(15.0),
+                                col,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.options.rewind_on_stop = !self.options.rewind_on_stop;
+                        self.options.save();
                     }
                 });
             });
-        });
 
-        // Compact Studio Toolbar with Contrast-Aware Phosphor Icons
-        egui::TopBottomPanel::top("rabit_toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(icon_btn_text(icon::FOLDER_OPEN, "Open", icon_fg, text_fg, 12.5)).clicked() {
-                    self.open_tbt_dialog();
-                }
-                if ui.button(icon_btn_text(icon::FLOPPY_DISK, "Save", icon_fg, text_fg, 12.5)).clicked() {
-                    self.save_tbt(false);
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        !self.editor.undo_stack.is_empty(),
-                        egui::Button::new(icon_btn_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo", icon_fg, text_fg, 12.5)),
-                    )
-                    .clicked()
-                {
-                    self.editor.undo();
-                }
-                if ui
-                    .add_enabled(
-                        !self.editor.redo_stack.is_empty(),
-                        egui::Button::new(icon_btn_text(icon::ARROW_CLOCKWISE, "Redo", icon_fg, text_fg, 12.5)),
-                    )
-                    .clicked()
-                {
-                    self.editor.redo();
-                }
-                if ui
-                    .button(icon_btn_text(icon::SCISSORS, "Cut", icon_fg, text_fg, 12.5))
-                    .on_hover_text("Cut (Ctrl+X)")
-                    .clicked()
-                {
-                    self.editor.copy(true);
-                }
-                if ui
-                    .button(icon_btn_text(icon::COPY, "Copy", icon_fg, text_fg, 12.5))
-                    .on_hover_text("Copy (Ctrl+C)")
-                    .clicked()
-                {
-                    self.editor.copy(false);
-                }
-                if ui
-                    .button(icon_btn_text(icon::CLIPBOARD, "Paste", icon_fg, text_fg, 12.5))
-                    .on_hover_text("Paste (Ctrl+V)")
-                    .clicked()
-                {
-                    self.editor.paste();
-                }
-                if ui
-                    .button(icon_btn_text(icon::PLUS, "Dup Bar", icon_fg, text_fg, 12.5))
-                    .on_hover_text("Duplicate current bar (Ctrl+D)")
-                    .clicked()
-                {
-                    self.editor.duplicate_current_bar();
-                }
-                if ui
-                    .button(icon_btn_text(icon::MUSIC_NOTES, "Chord / Scale", icon_fg, text_fg, 12.5))
-                    .clicked()
-                {
-                    self.dialog = ActiveDialog::ChordScaleHelper {
-                        tab: HelperTab::Chord,
-                        root_fret: 0,
-                        chord_idx: 0,
-                        scale_idx: 2,
-                        start_visual_str: self.editor.cursor.visual_string.max(0) as usize,
-                        step_spaces: 2,
-                    };
-                }
-                ui.separator();
+        // Bottom Status Bar (Note at cursor on left; Zoom controls aligned bottom-right)
+        egui::TopBottomPanel::bottom("rabit_status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_chrome)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let plain = self
+                        .editor
+                        .current_track()
+                        .map_or(0, |t| t.track_space_to_plain(self.editor.cursor.space_idx));
+                    let bar = self.editor.song.bar_number_for_plain(plain);
 
-                // Transport
-                let play_btn = egui::Button::new(icon_btn_text(
-                    icon::PLAY,
-                    "Track (F5)",
-                    if playback.is_playing { accent_fg } else { icon_fg },
-                    if playback.is_playing { accent_fg } else { text_fg },
-                    12.5,
-                ));
-                let play_all_btn = egui::Button::new(icon_btn_text(
-                    icon::PLAY,
-                    "All (F6)",
-                    if playback.is_playing { accent_fg } else { icon_fg },
-                    if playback.is_playing { accent_fg } else { text_fg },
-                    12.5,
-                ));
-                if ui
-                    .add(if playback.is_playing { play_btn.fill(accent_c) } else { play_btn })
-                    .clicked()
-                {
-                    self.start_play(true);
-                }
-                if ui
-                    .add(if playback.is_playing { play_all_btn.fill(accent_c) } else { play_all_btn })
-                    .clicked()
-                {
-                    self.start_play(false);
-                }
-                if ui
-                    .add_enabled(
-                        playback.is_playing,
-                        egui::Button::new(icon_btn_text(icon::STOP, "Stop (F8)", icon_fg, text_fg, 12.5)),
-                    )
-                    .clicked()
-                {
-                    self.midi.stop();
-                }
-                ui.separator();
+                    ui.label(format!(
+                        "Track {}  |  Bar {}",
+                        self.editor.cursor.track_idx + 1,
+                        bar,
+                    ));
+                    ui.separator();
 
-                if ui
-                    .button(icon_btn_text(
-                        icon::METRONOME,
-                        &format!("{} BPM", self.editor.song.initial_tempo),
-                        icon_fg,
-                        text_fg,
-                        12.5,
-                    ))
-                    .clicked()
-                {
-                    self.dialog = ActiveDialog::Tempo {
-                        bpm: self.editor.song.initial_tempo.clamp(30, 500),
-                        apply_initial: true,
-                        last_tap: None,
-                        tap_intervals: Vec::new(),
-                    };
-                }
-                if ui
-                    .button(icon_btn_text(icon::SLIDERS_HORIZONTAL, "Track Props", icon_fg, text_fg, 12.5))
-                    .clicked()
-                {
-                    self.open_track_properties(self.editor.cursor.track_idx);
-                }
-                if ui
-                    .button(icon_btn_text(icon::FADERS, "Track FX (F)", icon_fg, text_fg, 12.5))
-                    .clicked()
-                {
-                    self.open_track_effects(false);
-                }
-                if ui
-                    .button(icon_btn_text(icon::PALETTE, "Themes & Options", icon_fg, text_fg, 12.5))
-                    .clicked()
-                {
-                    self.dialog = ActiveDialog::Options {
-                        tab: OptionsTab::Colors,
-                        draft: self.options.clone(),
-                        new_theme_name: String::new(),
-                    };
-                }
-                ui.separator();
-
-                // Quick Play-While-Editing Mode
-                egui::ComboBox::from_id_salt("pwe_combo")
-                    .selected_text(match self.editor.play_while_editing {
-                        PlayWhileEditingMode::Off => "Preview: Off",
-                        PlayWhileEditingMode::CurrentTrack => "Preview: Track",
-                        PlayWhileEditingMode::AllTracks => "Preview: All",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.editor.play_while_editing,
-                            PlayWhileEditingMode::Off,
-                            "Preview: Off",
-                        );
-                        ui.selectable_value(
-                            &mut self.editor.play_while_editing,
-                            PlayWhileEditingMode::CurrentTrack,
-                            "Preview: Current Track",
-                        );
-                        ui.selectable_value(
-                            &mut self.editor.play_while_editing,
-                            PlayWhileEditingMode::AllTracks,
-                            "Preview: All Tracks",
-                        );
-                    });
-
-                // Zoom Controls
-                if ui
-                    .small_button(icon_btn_text(icon::MAGNIFYING_GLASS_MINUS, "", icon_fg, text_fg, 12.0))
-                    .on_hover_text("Zoom Out (Ctrl+-)")
-                    .clicked()
-                {
-                    self.adjust_zoom(self.options.zoom - 0.1);
-                }
-                ui.label(format!("{}%", (self.options.zoom * 100.0).round() as i32));
-                if ui
-                    .small_button(icon_btn_text(icon::MAGNIFYING_GLASS_PLUS, "", icon_fg, text_fg, 12.0))
-                    .on_hover_text("Zoom In (Ctrl++)")
-                    .clicked()
-                {
-                    self.adjust_zoom(self.options.zoom + 0.1);
-                }
-            });
-
-            // Quick String Effect Ribbon
-            ui.horizontal_wrapped(|ui| {
-                ui.small("String Effects:");
-                for eff in STRING_EFFECTS {
-                    let active = self
+                    let note_readout = self
                         .editor
                         .current_track()
                         .and_then(|tr| {
                             if self.editor.cursor.visual_string >= 0
                                 && self.editor.cursor.visual_string < tr.string_count as isize
                             {
-                                let ls = EditorState::visual_to_logical(tr, self.editor.cursor.visual_string);
-                                Some(tr.spaces[self.editor.cursor.space_idx].effects[ls] == eff.code)
+                                let ls = EditorState::visual_to_logical(
+                                    tr,
+                                    self.editor.cursor.visual_string,
+                                );
+                                tr.format_cell_note_label(self.editor.cursor.space_idx, ls)
                             } else {
                                 None
                             }
                         })
-                        .unwrap_or(false);
-                    if ui
-                        .selectable_label(active, eff.symbol.to_string())
-                        .on_hover_text(eff.label)
-                        .clicked()
-                    {
-                        self.editor.toggle_string_effect(eff.code);
-                    }
-                }
-                ui.separator();
-                if ui.small_button("x Mute").clicked() {
-                    self.editor.enter_muted_or_stopped(MUTED_STRING);
-                }
-                if ui.small_button("* Stop").clicked() {
-                    self.editor.enter_muted_or_stopped(STOPPED_STRING);
-                }
-                if ui.small_button("| Bar").clicked() {
-                    self.editor.toggle_barline_at_cursor();
-                }
-                if ui.small_button("|| Break").clicked() {
-                    self.editor.toggle_staff_break();
-                }
-            });
-        });
+                        .unwrap_or_else(|| "—".to_string());
 
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("rabit_status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let plain = self
-                    .editor
-                    .current_track()
-                    .map_or(0, |t| t.track_space_to_plain(self.editor.cursor.space_idx));
-                let bar = self.editor.song.bar_number_for_plain(plain);
-                ui.label(format!(
-                    "Track {}  |  Bar {}  |  Space {}  |  Zoom {}%",
-                    self.editor.cursor.track_idx + 1,
-                    bar,
-                    self.editor.cursor.space_idx + 1,
-                    (self.options.zoom * 100.0).round() as i32
-                ));
-                ui.separator();
-                let midi_lbl = if self.midi.is_connected() {
-                    format!("MIDI: {}", self.midi.connected_port_name())
-                } else {
-                    "MIDI: Disconnected".to_string()
-                };
-                ui.label(midi_lbl);
-                if playback.is_playing {
-                    ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(56, 217, 192),
-                        format!(
-                            "PLAYING Bar {} @ {} BPM",
-                            playback.current_bar, playback.current_bpm
-                        ),
-                    );
-                }
-                if let Some(msg) = &self.editor.status_notice {
-                    ui.separator();
-                    ui.weak(msg);
-                }
+                    egui::Frame::new()
+                        .fill(surface)
+                        .stroke(Stroke::new(1.0_f32, border_c))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(8, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(note_readout)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(text_fg),
+                            );
+                        });
+
+                    if playback.is_playing {
+                        ui.separator();
+                        ui.colored_label(
+                            Color32::from_rgb(56, 217, 192),
+                            format!(
+                                "PLAYING Bar {} @ {} BPM",
+                                playback.current_bar, playback.current_bpm
+                            ),
+                        );
+                    }
+                    if let Some(msg) = &self.editor.status_notice {
+                        ui.separator();
+                        ui.weak(msg);
+                    }
+
+                    // Bottom-Right Zoom Controls
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .small_button(icon_menu_text(
+                                icon::MAGNIFYING_GLASS_PLUS,
+                                "",
+                                icon_fg,
+                                text_fg,
+                                12.0,
+                            ))
+                            .on_hover_text("Zoom In (Ctrl++)")
+                            .clicked()
+                        {
+                            self.adjust_zoom(self.options.zoom + 0.1);
+                        }
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{}%",
+                                        (self.options.zoom * 100.0).round() as i32
+                                    ))
+                                    .size(11.5)
+                                    .color(text_fg),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Click to reset zoom to 100%")
+                            .clicked()
+                        {
+                            self.adjust_zoom(1.0);
+                        }
+                        if ui
+                            .small_button(icon_menu_text(
+                                icon::MAGNIFYING_GLASS_MINUS,
+                                "",
+                                icon_fg,
+                                text_fg,
+                                12.0,
+                            ))
+                            .on_hover_text("Zoom Out (Ctrl+-)")
+                            .clicked()
+                        {
+                            self.adjust_zoom(self.options.zoom - 0.1);
+                        }
+                    });
+                });
             });
-        });
 
         // Main Central Tablature Canvas
         egui::CentralPanel::default()
@@ -1011,6 +1637,11 @@ impl eframe::App for RabitApp {
                     CanvasAction::OpenTrackProperties(ti) => {
                         self.open_track_properties(ti);
                     }
+                    CanvasAction::OpenAddTrack => {
+                        self.dialog = ActiveDialog::AddTrack {
+                            kind: InstrumentKind::Guitar6,
+                        };
+                    }
                 }
             });
 
@@ -1023,6 +1654,20 @@ impl eframe::App for RabitApp {
             &mut self.midi,
             &mut self.scroll,
         );
+
+        // Crisp 1px outer frame around borderless window when not maximized
+        if !is_maximized {
+            let fg_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("rabit_outer_border"),
+            ));
+            fg_painter.rect_stroke(
+                ctx.screen_rect(),
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, border_c),
+                StrokeKind::Inside,
+            );
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1031,11 +1676,135 @@ impl eframe::App for RabitApp {
     }
 }
 
-fn icon_btn_text(
+fn handle_borderless_window_resize(ctx: &Context, is_maximized: bool) {
+    if is_maximized {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let edge = 5.0;
+    let left = pos.x <= screen.left() + edge;
+    let right = pos.x >= screen.right() - edge;
+    let top = pos.y <= screen.top() + edge;
+    let bottom = pos.y >= screen.bottom() - edge;
+
+    let dir = match (left, right, top, bottom) {
+        (true, false, true, false) => Some((
+            egui::viewport::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNorthWest,
+        )),
+        (false, true, true, false) => Some((
+            egui::viewport::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNorthEast,
+        )),
+        (true, false, false, true) => Some((
+            egui::viewport::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeSouthWest,
+        )),
+        (false, true, false, true) => Some((
+            egui::viewport::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeSouthEast,
+        )),
+        (true, false, false, false) => Some((
+            egui::viewport::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (false, true, false, false) => Some((
+            egui::viewport::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (false, false, true, false) => Some((
+            egui::viewport::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        (false, false, false, true) => Some((
+            egui::viewport::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_icon_btn(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    enabled: bool,
+    active: bool,
+    surface: Color32,
+    active_fill: Color32,
+    active_stroke: Color32,
+    tooltip: &str,
+    paint_glyph: impl FnOnce(&egui::Painter, Rect, bool),
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let fill = if !enabled {
+        Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), 140)
+    } else if active {
+        active_fill
+    } else if resp.is_pointer_button_down_on() {
+        active_fill
+    } else if resp.hovered() {
+        Color32::from_rgb(
+            surface.r().saturating_add(18),
+            surface.g().saturating_add(18),
+            surface.b().saturating_add(18),
+        )
+    } else {
+        surface
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    if active && enabled {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, active_stroke),
+            StrokeKind::Inside,
+        );
+    }
+    paint_glyph(ui.painter(), rect, enabled);
+    resp.on_hover_text(tooltip)
+}
+
+fn paint_duotone_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    glyph: &str,
+    size: f32,
+    tint: Color32,
+    is_folder: bool,
+) {
+    let fill_color = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 64);
+    let fill_rect = if is_folder {
+        Rect::from_center_size(Pos2::new(center.x, center.y + 1.5), Vec2::new(10.5, 7.0))
+    } else {
+        Rect::from_center_size(center, Vec2::new(9.5, 9.5))
+    };
+    painter.rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(size),
+        tint,
+    );
+}
+
+fn icon_menu_text(
     glyph: &str,
     label: &str,
-    icon_color: egui::Color32,
-    text_color: egui::Color32,
+    icon_color: Color32,
+    text_color: Color32,
     size: f32,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -1043,7 +1812,7 @@ fn icon_btn_text(
         glyph,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::proportional(size + 1.0),
+            font_id: FontId::proportional(size + 1.0),
             color: icon_color,
             ..Default::default()
         },
@@ -1053,7 +1822,7 @@ fn icon_btn_text(
             &format!(" {label}"),
             0.0,
             egui::TextFormat {
-                font_id: egui::FontId::proportional(size),
+                font_id: FontId::proportional(size),
                 color: text_color,
                 ..Default::default()
             },
