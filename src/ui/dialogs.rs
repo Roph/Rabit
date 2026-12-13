@@ -710,6 +710,11 @@ pub fn render_active_dialog(
                             ui.checkbox(&mut draft.display_moving_bar_during_playback, "Display moving playhead bar during playback");
                             ui.checkbox(&mut draft.rewind_on_stop, "Rewind cursor when stopping playback");
                             ui.checkbox(&mut draft.enable_bank_selection, "Send MIDI Bank Select (CC0)");
+                            ui.separator();
+                            ui.checkbox(
+                                &mut draft.debug,
+                                "Debug mode: dump .tbt binary diagnostics to debug/ on Open & Save",
+                            );
                         }
                         OptionsTab::Colors => {
                             ui.horizontal(|ui| {
@@ -795,7 +800,13 @@ pub fn render_active_dialog(
                         OptionsTab::Fonts => {
                             ui.add(egui::Slider::new(&mut draft.fonts.normal_size, 9.0..=20.0).text("Normal Tab Font Size"));
                             ui.add(egui::Slider::new(&mut draft.fonts.small_size, 8.0..=16.0).text("Small / Ruler / Effect Font Size"));
-                            ui.add(egui::Slider::new(&mut draft.zoom, 0.6..=2.2).text("Editor Zoom (Ctrl++ / Ctrl+- / Ctrl+Wheel)"));
+                            ui.add(
+                                egui::Slider::new(&mut draft.zoom, 0.60..=2.20)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32))
+                                    .text("Editor Zoom (5% steps, 60%–220%)"),
+                            );
+                            draft.zoom = AppOptions::quantize_zoom(draft.zoom);
                         }
                         OptionsTab::Play => {
                             let ports = MidiEngine::list_outputs();

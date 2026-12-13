@@ -7,6 +7,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 
 const HAS_ALTERNATE_TIME_REGIONS_MASK: u8 = 0b0001_0000;
@@ -438,6 +439,9 @@ pub fn parse_tbt_file(data: &[u8]) -> Result<Song, String> {
             sp += inc;
         }
         plain_space_count = sp;
+        if plain_space_count > 0 {
+            bar_lines.entry(plain_space_count).or_default();
+        }
     } else {
         let target_sq = if ver == 0x6f { space_count_hdr } else { 4000 };
         let expanded = read_delta_list_expanded(&mut br, target_sq, 0)?;
@@ -653,11 +657,10 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
     let mut bar_positions: BTreeSet<usize> = BTreeSet::new();
     bar_positions.insert(0);
     for &k in song.bar_lines.keys() {
-        if k <= song.plain_space_count {
+        if k < song.plain_space_count {
             bar_positions.insert(k);
         }
     }
-    bar_positions.insert(song.plain_space_count);
     let sorted_bars: Vec<usize> = bar_positions.into_iter().collect();
     let bar_count = sorted_bars.len() as u16;
 
@@ -735,7 +738,10 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     for idx in 0..sorted_bars.len() {
         let pos = sorted_bars[idx];
-        let next_pos = sorted_bars.get(idx + 1).copied().unwrap_or(pos);
+        let next_pos = sorted_bars
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(song.plain_space_count);
         let inc = (next_pos.saturating_sub(pos)) as u32;
         let bl = song.bar_lines.get(&pos).copied().unwrap_or_default();
         let mut c = 0u8;
@@ -833,6 +839,534 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
     out[0x3C..0x40].copy_from_slice(&crc32_hdr.to_le_bytes());
 
     Ok(out)
+}
+
+fn append_hex_block(out: &mut String, bytes: &[u8], base_offset: usize, max_bytes: usize) {
+    let shown = bytes.len().min(max_bytes);
+    for row_start in (0..shown).step_by(16) {
+        let row_end = (row_start + 16).min(shown);
+        let _ = write!(out, "  {:04X}: ", base_offset + row_start);
+        for i in 0..16 {
+            if row_start + i < row_end {
+                let _ = write!(out, "{:02X} ", bytes[row_start + i]);
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for &b in &bytes[row_start..row_end] {
+            let ch = if (32..=126).contains(&b) { b as char } else { '.' };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    if bytes.len() > shown {
+        let _ = writeln!(out, "  ... ({} more bytes omitted)", bytes.len() - shown);
+    }
+}
+
+fn inspect_delta_list_for_debug(
+    r: &mut Cursor<'_>,
+    target_units: usize,
+    out: &mut String,
+    label: &str,
+) {
+    let start_pos = r.pos;
+    let mut acc = Vec::new();
+    let mut unit_count = 0usize;
+    let mut scan_pos = 0usize;
+    let mut chunk_summaries = Vec::new();
+
+    while unit_count < target_units && r.remaining() >= 2 {
+        let pair_count = match r.read_u16_le() {
+            Ok(p) => p as usize,
+            Err(e) => {
+                let _ = writeln!(out, "  {label}: error reading pair_count: {e}");
+                return;
+            }
+        };
+        let chunk_byte_len = pair_count.saturating_mul(2);
+        let chunk = match r.read_bytes(chunk_byte_len) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(
+                    out,
+                    "  {label}: error reading chunk (pair_count={pair_count}): {e}"
+                );
+                return;
+            }
+        };
+        let mut preview = String::new();
+        for &b in chunk.iter().take(24) {
+            let _ = write!(preview, "{b:02X} ");
+        }
+        if chunk.len() > 24 {
+            preview.push_str("...");
+        }
+        chunk_summaries.push(format!(
+            "pair_count={pair_count} ({chunk_byte_len} bytes) [{preview}]"
+        ));
+        acc.extend_from_slice(chunk);
+
+        while scan_pos < acc.len() {
+            if acc[scan_pos] != 0 {
+                if scan_pos + 2 > acc.len() {
+                    break;
+                }
+                unit_count = unit_count.saturating_add(acc[scan_pos] as usize);
+                scan_pos += 2;
+            } else {
+                if scan_pos + 4 > acc.len() {
+                    break;
+                }
+                let inc = u16::from_le_bytes([acc[scan_pos + 1], acc[scan_pos + 2]]) as usize;
+                unit_count = unit_count.saturating_add(inc);
+                scan_pos += 4;
+            }
+        }
+    }
+
+    let mut non_zero_records = Vec::new();
+    let mut unit = 0usize;
+    let mut i = 0usize;
+    while i < acc.len() {
+        if acc[i] != 0 {
+            if i + 2 > acc.len() {
+                break;
+            }
+            let inc = acc[i] as usize;
+            let val = acc[i + 1];
+            i += 2;
+            if val != 0 && non_zero_records.len() < 16 {
+                non_zero_records.push(format!("@{unit} (+{inc}) = 0x{val:02X}"));
+            }
+            unit = unit.saturating_add(inc);
+        } else {
+            if i + 4 > acc.len() {
+                break;
+            }
+            let inc = u16::from_le_bytes([acc[i + 1], acc[i + 2]]) as usize;
+            let val = acc[i + 3];
+            i += 4;
+            if val != 0 && non_zero_records.len() < 16 {
+                non_zero_records.push(format!("@{unit} (+{inc}) = 0x{val:02X}"));
+            }
+            unit = unit.saturating_add(inc);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "  {label}: body[{}..{}] ({} bytes), target_units={}, decoded_units={}, chunks={}",
+        start_pos,
+        r.pos,
+        r.pos.saturating_sub(start_pos),
+        target_units,
+        unit_count,
+        chunk_summaries.len()
+    );
+    for (ci, cs) in chunk_summaries.iter().take(6).enumerate() {
+        let _ = writeln!(out, "    chunk[{ci}]: {cs}");
+    }
+    if chunk_summaries.len() > 6 {
+        let _ = writeln!(
+            out,
+            "    ... ({} more chunks)",
+            chunk_summaries.len() - 6
+        );
+    }
+    if !non_zero_records.is_empty() {
+        let _ = writeln!(
+            out,
+            "    sample non-zero entries: {}",
+            non_zero_records.join(", ")
+        );
+    }
+}
+
+/// Generates a full forensic binary diagnostic report for any `.tbt` buffer (opened or saved).
+pub fn dump_tbt_debug_report(data: &[u8], source_label: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== RABIT .TBT BINARY DIAGNOSTIC REPORT ===");
+    let _ = writeln!(out, "Source: {source_label}");
+    let _ = writeln!(out, "File Size: {} bytes", data.len());
+    out.push('\n');
+
+    if data.len() < 64 {
+        let _ = writeln!(out, "ERROR: File shorter than 64-byte header ({} bytes)", data.len());
+        append_hex_block(&mut out, data, 0, data.len());
+        return out;
+    }
+
+    let _ = writeln!(out, "--- RAW HEADER (0x00..0x3F) ---");
+    append_hex_block(&mut out, &data[..64], 0, 64);
+
+    let ver = data[0x03];
+    let tempo1 = data[0x04];
+    let track_count = data[0x05] as usize;
+    let ver_str_len = data[0x06] as usize;
+    let feature_bitfield = data[0x0B];
+    let bar_count_hdr = u16::from_le_bytes([data[0x28], data[0x29]]) as usize;
+    let space_count_hdr = u16::from_le_bytes([data[0x2A], data[0x2B]]) as usize;
+    let last_non_empty = u16::from_le_bytes([data[0x2C], data[0x2D]]);
+    let tempo2 = u16::from_le_bytes([data[0x2E], data[0x2F]]);
+    let compressed_meta_len =
+        u32::from_le_bytes([data[0x30], data[0x31], data[0x32], data[0x33]]) as usize;
+    let crc32_body = u32::from_le_bytes([data[0x34], data[0x35], data[0x36], data[0x37]]);
+    let total_byte_count =
+        u32::from_le_bytes([data[0x38], data[0x39], data[0x3A], data[0x3B]]) as usize;
+    let crc32_hdr = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]);
+
+    let file_slice = if ver >= 0x68 && total_byte_count >= 64 && total_byte_count <= data.len() {
+        &data[..total_byte_count]
+    } else {
+        data
+    };
+    let actual_hdr_crc = crc32_ieee(&file_slice[..60]);
+    let actual_body_crc = crc32_ieee(&file_slice[64..]);
+
+    let _ = writeln!(out, "\n--- DECODED HEADER FIELDS ---");
+    let _ = writeln!(out, "0x00..0x03 magic: {:?}", &data[0..3]);
+    let _ = writeln!(out, "0x03 version: 0x{ver:02X} ({ver})");
+    let _ = writeln!(out, "0x04 tempo1: {tempo1}");
+    let _ = writeln!(out, "0x05 track_count: {track_count}");
+    let _ = writeln!(
+        out,
+        "0x06..0x0A ver_str_raw: {:02X?} (len_byte={ver_str_len}, text={:?})",
+        &data[0x06..0x0B],
+        decode_ascii(&data[0x07..0x07 + ver_str_len.min(4)])
+    );
+    let _ = writeln!(
+        out,
+        "0x0B feature_bitfield: 0x{feature_bitfield:02X} (0b{feature_bitfield:08b})"
+    );
+    let _ = write!(out, "0x0C..0x27 extra_header_bytes:");
+    for b in &data[0x0C..0x28] {
+        let _ = write!(out, " {b:02X}");
+    }
+    out.push('\n');
+    let _ = writeln!(out, "0x28..0x2A bar_count_hdr: {bar_count_hdr}");
+    let _ = writeln!(out, "0x2A..0x2C space_count_hdr: {space_count_hdr}");
+    let _ = writeln!(
+        out,
+        "0x2C..0x2E last_non_empty: {last_non_empty} (0x{last_non_empty:04X})"
+    );
+    let _ = writeln!(out, "0x2E..0x30 tempo2: {tempo2}");
+    let _ = writeln!(out, "0x30..0x34 compressed_meta_len: {compressed_meta_len}");
+    let _ = writeln!(
+        out,
+        "0x34..0x38 crc32_body: stored=0x{crc32_body:08X} actual=0x{actual_body_crc:08X} match={}",
+        crc32_body == actual_body_crc
+    );
+    let _ = writeln!(
+        out,
+        "0x38..0x3C total_byte_count: header={total_byte_count} actual_len={}",
+        data.len()
+    );
+    let _ = writeln!(
+        out,
+        "0x3C..0x40 crc32_hdr: stored=0x{crc32_hdr:08X} actual=0x{actual_hdr_crc:08X} match={}",
+        crc32_hdr == actual_hdr_crc
+    );
+
+    let (meta_buf_owned, body_offset) = if ver >= 0x6e {
+        let meta_end = 64usize.saturating_add(compressed_meta_len).min(file_slice.len());
+        let comp_slice = &file_slice[64..meta_end];
+        let _ = writeln!(
+            out,
+            "\n--- COMPRESSED METADATA (file[64..{meta_end}], {} bytes) ---",
+            comp_slice.len()
+        );
+        append_hex_block(&mut out, comp_slice, 64, 64);
+        match inflate_zlib(comp_slice, "metadata") {
+            Ok(v) => (v, meta_end),
+            Err(e) => {
+                let _ = writeln!(out, "METADATA INFLATE ERROR: {e}");
+                return out;
+            }
+        }
+    } else {
+        (file_slice[64..].to_vec(), 64usize)
+    };
+
+    let _ = writeln!(
+        out,
+        "\n--- DECOMPRESSED METADATA ({} bytes) ---",
+        meta_buf_owned.len()
+    );
+    append_hex_block(&mut out, &meta_buf_owned, 0, 2048);
+
+    let mut mr = Cursor::new(&meta_buf_owned, "metadata");
+    let mut space_counts = Vec::new();
+    let meta_parse_res: Result<(), String> = (|| {
+        space_counts = if ver >= 0x70 {
+            let raw = mr.read_bytes(4 * track_count)?;
+            (0..track_count)
+                .map(|i| {
+                    u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]])
+                        as usize
+                })
+                .collect()
+        } else if ver == 0x6f {
+            vec![space_count_hdr; track_count]
+        } else {
+            vec![4000usize; track_count]
+        };
+        let _ = writeln!(out, "meta.space_counts: {space_counts:?}");
+        let sc = mr.read_bytes(track_count)?.to_vec();
+        let cg = mr.read_bytes(track_count)?.to_vec();
+        let mg = mr.read_bytes(track_count)?.to_vec();
+        let vol = mr.read_bytes(track_count)?.to_vec();
+        let _ = writeln!(out, "meta.string_count: {sc:?}");
+        let _ = writeln!(out, "meta.clean_guitar: {cg:?}");
+        let _ = writeln!(out, "meta.muted_guitar: {mg:?}");
+        let _ = writeln!(out, "meta.volume: {vol:?}");
+        if ver >= 0x71 {
+            let m = mr.read_bytes(track_count)?.to_vec();
+            let pb_raw = mr.read_bytes(2 * track_count)?;
+            let pb: Vec<i16> = (0..track_count)
+                .map(|i| i16::from_le_bytes([pb_raw[i * 2], pb_raw[i * 2 + 1]]))
+                .collect();
+            let _ = writeln!(out, "meta.modulation: {m:?}");
+            let _ = writeln!(out, "meta.pitch_bend: {pb:?}");
+        }
+        if ver >= 0x6e {
+            let trn: Vec<i8> = mr.read_bytes(track_count)?.iter().map(|&b| b as i8).collect();
+            let bnk = mr.read_bytes(track_count)?.to_vec();
+            let rev = mr.read_bytes(track_count)?.to_vec();
+            let cho = mr.read_bytes(track_count)?.to_vec();
+            let _ = writeln!(out, "meta.transpose: {trn:?}");
+            let _ = writeln!(out, "meta.midi_bank: {bnk:?}");
+            let _ = writeln!(out, "meta.reverb: {rev:?}");
+            let _ = writeln!(out, "meta.chorus: {cho:?}");
+        }
+        if ver >= 0x6b {
+            let pan = mr.read_bytes(track_count)?.to_vec();
+            let hn = mr.read_bytes(track_count)?.to_vec();
+            let _ = writeln!(out, "meta.pan: {pan:?}");
+            let _ = writeln!(out, "meta.highest_note: {hn:?}");
+        }
+        if ver >= 0x6a {
+            let dm = mr.read_bytes(track_count)?.to_vec();
+            let mc: Vec<i8> = mr.read_bytes(track_count)?.iter().map(|&b| b as i8).collect();
+            let _ = writeln!(out, "meta.disp_midi: {dm:?}");
+            let _ = writeln!(out, "meta.midi_chan: {mc:?}");
+        }
+        let tl = mr.read_bytes(track_count)?.to_vec();
+        let bl = mr.read_bytes(track_count)?.to_vec();
+        let _ = writeln!(out, "meta.top_line_text: {tl:?}");
+        let _ = writeln!(out, "meta.bottom_line_text: {bl:?}");
+        let tuning_slots = if ver >= 0x6b { 8usize } else { 6usize };
+        let tun_raw = mr.read_bytes(tuning_slots * track_count)?;
+        let tun_signed: Vec<i8> = tun_raw.iter().map(|&b| b as i8).collect();
+        let _ = writeln!(out, "meta.tuning ({tuning_slots} slots/trk): {tun_signed:?}");
+        let dr = mr.read_bytes(track_count)?.to_vec();
+        let _ = writeln!(out, "meta.is_drum: {dr:?}");
+        if ver >= 0x6e {
+            let title = mr.read_pascal2()?;
+            let artist = mr.read_pascal2()?;
+            let album = mr.read_pascal2()?;
+            let trans = mr.read_pascal2()?;
+            let comment = mr.read_pascal2()?;
+            let _ = writeln!(
+                out,
+                "meta.strings: title={title:?} artist={artist:?} album={album:?} by={trans:?} comment_len={}",
+                comment.len()
+            );
+        } else {
+            let title = mr.read_pascal1()?;
+            let artist = mr.read_pascal1()?;
+            let comment = mr.read_pascal1()?;
+            let _ = writeln!(
+                out,
+                "meta.strings: title={title:?} artist={artist:?} comment_len={}",
+                comment.len()
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = meta_parse_res {
+        let _ = writeln!(out, "METADATA PARSE ERROR: {e}");
+    }
+    let _ = writeln!(
+        out,
+        "meta.cursor_pos: {} / {} (trailing_unread={})",
+        mr.pos,
+        meta_buf_owned.len(),
+        mr.remaining()
+    );
+    if ver >= 0x6e && mr.remaining() > 0 {
+        let _ = writeln!(out, "METADATA TRAILING BYTES:");
+        append_hex_block(&mut out, &meta_buf_owned[mr.pos..], mr.pos, 512);
+    }
+
+    let actual_body_offset = if ver < 0x6e {
+        body_offset + mr.pos
+    } else {
+        body_offset
+    };
+    let comp_body = &file_slice[actual_body_offset..];
+    let _ = writeln!(
+        out,
+        "\n--- COMPRESSED BODY (file[{actual_body_offset}..{}], {} bytes) ---",
+        file_slice.len(),
+        comp_body.len()
+    );
+    append_hex_block(&mut out, comp_body, actual_body_offset, 64);
+
+    let body_bytes = if ver >= 0x6e {
+        match inflate_zlib(comp_body, "body") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(out, "BODY INFLATE ERROR: {e}");
+                return out;
+            }
+        }
+    } else {
+        comp_body.to_vec()
+    };
+
+    let _ = writeln!(
+        out,
+        "\n--- DECOMPRESSED BODY ({} bytes) ---",
+        body_bytes.len()
+    );
+    append_hex_block(&mut out, &body_bytes, 0, 256);
+
+    let mut br = Cursor::new(&body_bytes, "body");
+    if ver >= 0x70 {
+        let _ = writeln!(
+            out,
+            "\n[Body Section 1: Bar Lines] (bar_count_hdr={bar_count_hdr}, body_pos={})",
+            br.pos
+        );
+        match br.read_bytes(bar_count_hdr.saturating_mul(6)) {
+            Ok(bar_bytes) => {
+                let mut sp = 0usize;
+                let mut total_inc = 0usize;
+                for (idx, rec) in bar_bytes.chunks_exact(6).enumerate() {
+                    let inc = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
+                    let c = rec[4];
+                    let v = rec[5];
+                    if idx < 40 || idx + 10 >= bar_count_hdr {
+                        let _ = writeln!(
+                            out,
+                            "  bar[{idx:3}]: sp={sp:4} inc={inc:3} c=0x{c:02X} v={v:2} raw={:02X?}",
+                            rec
+                        );
+                    } else if idx == 40 {
+                        let _ = writeln!(out, "  ... ({} bars omitted) ...", bar_count_hdr - 50);
+                    }
+                    sp = sp.saturating_add(inc);
+                    total_inc = total_inc.saturating_add(inc);
+                }
+                let _ = writeln!(
+                    out,
+                    "  bars_summary: sum_inc={total_inc}, header.space_count_hdr={space_count_hdr}, end_pos={}",
+                    br.pos
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(out, "  BAR LINES ERROR: {e}");
+                return out;
+            }
+        }
+    } else {
+        let target_sq = if ver == 0x6f { space_count_hdr } else { 4000 };
+        let _ = writeln!(out, "\n[Body Section 1: Legacy Bar Lines DeltaList]");
+        inspect_delta_list_for_debug(&mut br, target_sq, &mut out, "legacy_bars");
+    }
+
+    let strings_per_track = if ver >= 0x6b { 8usize } else { 6usize };
+    let slots_per_space = strings_per_track * 2 + 4;
+    let _ = writeln!(
+        out,
+        "\n[Body Section 2: Track Notes/Effects] (strings_per_track={strings_per_track}, slots_per_space={slots_per_space})"
+    );
+    for (ti, &sp_count) in space_counts.iter().enumerate() {
+        inspect_delta_list_for_debug(
+            &mut br,
+            sp_count.saturating_mul(slots_per_space),
+            &mut out,
+            &format!("track[{ti}].notes"),
+        );
+    }
+
+    let has_atr = ver >= 0x70 && (feature_bitfield & HAS_ALTERNATE_TIME_REGIONS_MASK) != 0;
+    let _ = writeln!(out, "\n[Body Section 3: ATR] (has_atr={has_atr})");
+    if has_atr {
+        for (ti, &sp_count) in space_counts.iter().enumerate() {
+            inspect_delta_list_for_debug(
+                &mut br,
+                sp_count.saturating_mul(2),
+                &mut out,
+                &format!("track[{ti}].atr"),
+            );
+        }
+    }
+
+    if ver >= 0x71 {
+        let _ = writeln!(out, "\n[Body Section 4: Track Effect Changes]");
+        for ti in 0..track_count {
+            if br.remaining() < 4 {
+                let _ = writeln!(
+                    out,
+                    "  track[{ti}].fx: EOF before 4-byte chunk_len ({} bytes left)",
+                    br.remaining()
+                );
+                break;
+            }
+            let pos0 = br.pos;
+            let chunk_len = br.read_u32_le().unwrap_or(0) as usize;
+            match br.read_bytes(chunk_len) {
+                Ok(chunk_bytes) => {
+                    let _ = writeln!(
+                        out,
+                        "  track[{ti}].fx: body[{pos0}..{}], chunk_len={chunk_len} ({} records, rem={})",
+                        br.pos,
+                        chunk_bytes.len() / 8,
+                        chunk_bytes.len() % 8
+                    );
+                    if !chunk_bytes.is_empty() {
+                        append_hex_block(&mut out, chunk_bytes, pos0 + 4, 256);
+                        let mut cur_sp = 0usize;
+                        for (ri, rec) in chunk_bytes.chunks_exact(8).take(24).enumerate() {
+                            let inc = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+                            let eid = u16::from_le_bytes([rec[2], rec[3]]);
+                            let unk = u16::from_le_bytes([rec[4], rec[5]]);
+                            let val = u16::from_le_bytes([rec[6], rec[7]]);
+                            cur_sp = cur_sp.saturating_add(inc);
+                            let _ = writeln!(
+                                out,
+                                "    fx[{ri}]: sp={cur_sp} (+{inc}) id=0x{eid:04X} unk=0x{unk:04X} val={val} (0x{val:04X})"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "  track[{ti}].fx ERROR: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n--- BODY END SUMMARY ---\nbody.cursor_pos: {} / {} (trailing_unread={})",
+        br.pos,
+        body_bytes.len(),
+        br.remaining()
+    );
+    if br.remaining() > 0 {
+        let _ = writeln!(out, "UNREAD TRAILING BODY BYTES:");
+        append_hex_block(&mut out, &body_bytes[br.pos..], br.pos, 1024);
+    }
+
+    out
 }
 
 fn write_vlq(out: &mut Vec<u8>, mut v: u32) {

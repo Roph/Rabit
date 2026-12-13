@@ -7,7 +7,7 @@ use crate::model::{
     string_effect_from_char, track_fx, tuning_presets_for, InstrumentKind, MUTED_STRING,
     STOPPED_STRING,
 };
-use crate::tbt::{export_ascii_text, parse_tbt_file, write_tbt_file};
+use crate::tbt::{dump_tbt_debug_report, export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
 use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
@@ -53,9 +53,30 @@ impl RabitApp {
         if let Some(arg_path) = std::env::args().nth(1) {
             let p = PathBuf::from(arg_path);
             if let Ok(bytes) = std::fs::read(&p) {
+                let mut dbg_msg: Option<String> = None;
+                if options.debug {
+                    let stem = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "startup".to_string());
+                    let report = dump_tbt_debug_report(&bytes, &p.display().to_string());
+                    if let Some(dp) = AppOptions::write_debug_report("open", &stem, &report) {
+                        dbg_msg = Some(format!("Debug dump: {}", dp.display()));
+                    }
+                }
                 match parse_tbt_file(&bytes) {
-                    Ok(song) => editor.load_song(song, Some(p)),
-                    Err(e) => editor.status_notice = Some(e),
+                    Ok(song) => {
+                        editor.load_song(song, Some(p));
+                        if let Some(dm) = dbg_msg {
+                            editor.status_notice = Some(dm);
+                        }
+                    }
+                    Err(e) => {
+                        editor.status_notice = Some(match dbg_msg {
+                            Some(dm) => format!("{e} ({dm})"),
+                            None => e,
+                        });
+                    }
                 }
             }
         }
@@ -104,20 +125,40 @@ impl RabitApp {
             .pick_file()
         {
             match std::fs::read(&path) {
-                Ok(bytes) => match parse_tbt_file(&bytes) {
-                    Ok(song) => {
-                        self.stop_playback_now(false);
-                        self.editor.load_song(song, Some(path.clone()));
-                        self.editor.status_notice = Some(format!(
-                            "Opened {}",
-                            path.file_name()
+                Ok(bytes) => {
+                    let dbg_path = if self.options.debug {
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "opened".to_string());
+                        let report = dump_tbt_debug_report(&bytes, &path.display().to_string());
+                        AppOptions::write_debug_report("open", &stem, &report)
+                    } else {
+                        None
+                    };
+
+                    match parse_tbt_file(&bytes) {
+                        Ok(song) => {
+                            self.stop_playback_now(false);
+                            self.editor.load_song(song, Some(path.clone()));
+                            let name = path
+                                .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string())
-                        ));
-                        self.scroll.scroll_to_cursor = true;
+                                .unwrap_or_else(|| path.display().to_string());
+                            self.editor.status_notice = Some(match dbg_path {
+                                Some(dp) => format!("Opened {name} | Debug: {}", dp.display()),
+                                None => format!("Opened {name}"),
+                            });
+                            self.scroll.scroll_to_cursor = true;
+                        }
+                        Err(e) => {
+                            self.editor.status_notice = Some(match dbg_path {
+                                Some(dp) => format!("{e} | Debug: {}", dp.display()),
+                                None => e,
+                            });
+                        }
                     }
-                    Err(e) => self.editor.status_notice = Some(e),
-                },
+                }
                 Err(e) => self.editor.status_notice = Some(format!("Read error: {e}")),
             }
         }
@@ -144,19 +185,33 @@ impl RabitApp {
 
         let Some(path) = target else { return };
         match write_tbt_file(&self.editor.song) {
-            Ok(bytes) => match std::fs::write(&path, bytes) {
-                Ok(_) => {
-                    self.editor.file_path = Some(path.clone());
-                    self.editor.dirty = false;
-                    self.editor.status_notice = Some(format!(
-                        "Saved {}",
-                        path.file_name()
+            Ok(bytes) => {
+                let dbg_path = if self.options.debug {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "saved".to_string());
+                    let report = dump_tbt_debug_report(&bytes, &path.display().to_string());
+                    AppOptions::write_debug_report("save", &stem, &report)
+                } else {
+                    None
+                };
+                match std::fs::write(&path, bytes) {
+                    Ok(_) => {
+                        self.editor.file_path = Some(path.clone());
+                        self.editor.dirty = false;
+                        let name = path
+                            .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
-                    ));
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.editor.status_notice = Some(match dbg_path {
+                            Some(dp) => format!("Saved {name} | Debug: {}", dp.display()),
+                            None => format!("Saved {name}"),
+                        });
+                    }
+                    Err(e) => self.editor.status_notice = Some(format!("Write error: {e}")),
                 }
-                Err(e) => self.editor.status_notice = Some(format!("Write error: {e}")),
-            },
+            }
             Err(e) => self.editor.status_notice = Some(e),
         }
     }
@@ -276,8 +331,16 @@ impl RabitApp {
         self.options.save();
     }
 
-    fn adjust_zoom(&mut self, new_zoom: f32) {
-        self.options.zoom = new_zoom.clamp(0.6, 2.2);
+    fn set_zoom_pct(&mut self, pct: i32) {
+        let snapped = (((pct + 2) / 5) * 5).clamp(60, 220);
+        self.options.zoom = snapped as f32 / 100.0;
+    }
+
+    fn step_zoom(&mut self, steps_5pct: i32) {
+        let cur_pct = (self.options.zoom * 100.0).round() as i32;
+        let cur_snapped = (((cur_pct + 2) / 5) * 5).clamp(60, 220);
+        let next_pct = (cur_snapped + steps_5pct * 5).clamp(60, 220);
+        self.options.zoom = next_pct as f32 / 100.0;
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
@@ -293,8 +356,10 @@ impl RabitApp {
         }
 
         let zoom_delta = ctx.input(|i| i.zoom_delta());
-        if (zoom_delta - 1.0).abs() > 0.001 {
-            self.adjust_zoom(self.options.zoom * zoom_delta);
+        if zoom_delta > 1.001 {
+            self.step_zoom(1);
+        } else if zoom_delta < 0.999 {
+            self.step_zoom(-1);
         }
 
         let events = ctx.input(|i| i.events.clone());
@@ -318,15 +383,15 @@ impl RabitApp {
 
         if ctrl {
             if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
-                self.adjust_zoom(self.options.zoom + 0.1);
+                self.step_zoom(1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Minus)) {
-                self.adjust_zoom(self.options.zoom - 0.1);
+                self.step_zoom(-1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Num0)) {
-                self.adjust_zoom(1.0);
+                self.set_zoom_pct(100);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::N)) {
@@ -747,15 +812,15 @@ impl RabitApp {
 
         ui.menu_button("View", |ui| {
             if ui.button("Zoom In (Ctrl++)").clicked() {
-                self.adjust_zoom(self.options.zoom + 0.1);
+                self.step_zoom(1);
                 ui.close_menu();
             }
             if ui.button("Zoom Out (Ctrl+-)").clicked() {
-                self.adjust_zoom(self.options.zoom - 0.1);
+                self.step_zoom(-1);
                 ui.close_menu();
             }
             if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
-                self.adjust_zoom(1.0);
+                self.set_zoom_pct(100);
                 ui.close_menu();
             }
             ui.separator();
@@ -845,138 +910,185 @@ impl eframe::App for RabitApp {
         let disabled_fg = Color32::from_rgba_unmultiplied(icon_fg.r(), icon_fg.g(), icon_fg.b(), 72);
 
         // Custom Integrated Windows Title Bar + Menu Bar (Photocraft style)
+        let bar_h = 34.0_f32;
         egui::TopBottomPanel::top("rabit_title_bar")
-            .exact_height(30.0)
+            .exact_height(bar_h)
             .frame(
                 egui::Frame::new()
                     .fill(bg_chrome)
                     .stroke(Stroke::new(1.0_f32, border_c))
-                    .inner_margin(egui::Margin {
-                        left: 8,
-                        right: 2,
-                        top: 2,
-                        bottom: 2,
-                    }),
+                    .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
-                let mut menus_right_x = bar_rect.left() + 8.0;
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if let Some(tex) = &self.logo_tex {
-                        ui.image((tex.id(), Vec2::new(18.0, 18.0)));
-                    }
-                    ui.label(
-                        egui::RichText::new("Rabit")
-                            .strong()
-                            .size(13.0)
-                            .color(title_fg),
-                    );
-                    ui.add_space(4.0);
-                    ui.scope(|ui| {
-                        ui.visuals_mut().button_frame = false;
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        self.render_menus(ui, ctx, icon_fg, text_fg);
-                        menus_right_x = ui.cursor().min.x;
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(bar_rect.width(), bar_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(10.0);
 
-                        // Close button
-                        let (close_r, close_resp) =
-                            ui.allocate_exact_size(Vec2::new(38.0, 26.0), Sense::click());
-                        if close_resp.hovered() {
-                            ui.painter().rect_filled(
-                                close_r,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(0xDC, 0x26, 0x26),
-                            );
-                        }
-                        ui.painter().text(
-                            close_r.center(),
-                            Align2::CENTER_CENTER,
-                            icon::X,
-                            FontId::proportional(13.0),
-                            if close_resp.hovered() { Color32::WHITE } else { title_fg },
-                        );
-                        if close_resp.on_hover_text("Close").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-
-                        // Maximize / Restore button
-                        let (max_r, max_resp) =
-                            ui.allocate_exact_size(Vec2::new(36.0, 26.0), Sense::click());
-                        if max_resp.hovered() {
-                            ui.painter().rect_filled(max_r, CornerRadius::ZERO, surface);
-                        }
-                        ui.painter().text(
-                            max_r.center(),
-                            Align2::CENTER_CENTER,
-                            if is_maximized { icon::COPY } else { icon::SQUARE },
-                            FontId::proportional(12.5),
+                        // Inert, draggable / double-click brand block (logo + bold larger "Rabit")
+                        let brand_font = FontId::proportional(15.5);
+                        let brand_galley = ui.painter().layout_no_wrap(
+                            "Rabit".to_string(),
+                            brand_font,
                             title_fg,
                         );
-                        if max_resp
-                            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
-                            .clicked()
-                        {
+                        let logo_size = if self.logo_tex.is_some() { 20.0 } else { 0.0 };
+                        let logo_gap = if self.logo_tex.is_some() { 7.0 } else { 0.0 };
+                        let brand_w = logo_size + logo_gap + brand_galley.size().x + 12.0;
+                        let (brand_r, brand_resp) = ui
+                            .allocate_exact_size(Vec2::new(brand_w, bar_h), Sense::click_and_drag());
+                        if brand_resp.double_clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                        }
-
-                        // Minimize button
-                        let (min_r, min_resp) =
-                            ui.allocate_exact_size(Vec2::new(36.0, 26.0), Sense::click());
-                        if min_resp.hovered() {
-                            ui.painter().rect_filled(min_r, CornerRadius::ZERO, surface);
-                        }
-                        ui.painter().text(
-                            min_r.center(),
-                            Align2::CENTER_CENTER,
-                            icon::MINUS,
-                            FontId::proportional(13.0),
-                            title_fg,
-                        );
-                        if min_resp.on_hover_text("Minimize").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-
-                        // Draggable / Double-click title strip spanning the remaining middle gap
-                        let controls_left_x = ui.cursor().max.x;
-                        let drag_w = (controls_left_x - menus_right_x).max(0.0);
-                        let (drag_r, drag_resp) =
-                            ui.allocate_exact_size(Vec2::new(drag_w, 26.0), Sense::click_and_drag());
-                        if drag_resp.double_clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                        } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        } else if brand_resp.drag_started_by(egui::PointerButton::Primary) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
 
-                        // Centered document filename that gracefully joins right of Help when narrow
-                        if drag_r.width() > 24.0 {
-                            let galley = ui.painter().layout_no_wrap(
-                                doc_name.clone(),
-                                FontId::proportional(12.5),
-                                title_muted,
+                        let mut x_cur = brand_r.left();
+                        if let Some(tex) = &self.logo_tex {
+                            let img_rect = Rect::from_center_size(
+                                Pos2::new(x_cur + logo_size * 0.5, bar_rect.center().y),
+                                Vec2::splat(logo_size),
                             );
-                            let ideal_x = bar_rect.center().x - galley.size().x * 0.5;
-                            let min_x = menus_right_x + 16.0;
-                            let max_right = controls_left_x - 10.0;
-                            let draw_x = ideal_x.max(min_x);
-                            let draw_y = bar_rect.center().y - galley.size().y * 0.5;
-                            if draw_x < max_right {
-                                let clip = Rect::from_min_max(
-                                    Pos2::new(min_x - 2.0, bar_rect.top()),
-                                    Pos2::new(max_right, bar_rect.bottom()),
-                                );
-                                ui.painter()
-                                    .with_clip_rect(clip)
-                                    .galley(Pos2::new(draw_x, draw_y), galley, title_muted);
-                            }
+                            ui.painter().image(
+                                tex.id(),
+                                img_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            x_cur += logo_size + logo_gap;
                         }
-                    });
-                });
+                        let text_pos =
+                            Pos2::new(x_cur, bar_rect.center().y - brand_galley.size().y * 0.5);
+                        ui.painter()
+                            .galley(text_pos, brand_galley.clone(), title_fg);
+                        ui.painter().galley(
+                            Pos2::new(text_pos.x + 0.45, text_pos.y),
+                            brand_galley,
+                            title_fg,
+                        );
+
+                        // Top-level menus (vertically centered with comfortable horizontal padding)
+                        let menu_scope = ui.scope(|ui| {
+                            ui.visuals_mut().button_frame = false;
+                            ui.style_mut().text_styles.insert(
+                                egui::TextStyle::Button,
+                                FontId::proportional(13.5),
+                            );
+                            ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            self.render_menus(ui, ctx, icon_fg, text_fg);
+                        });
+                        let menus_right_x = menu_scope.response.rect.right();
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+
+                            // Close button
+                            let (close_r, close_resp) =
+                                ui.allocate_exact_size(Vec2::new(40.0, bar_h), Sense::click());
+                            if close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_r,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgb(0xDC, 0x26, 0x26),
+                                );
+                            }
+                            ui.painter().text(
+                                close_r.center(),
+                                Align2::CENTER_CENTER,
+                                icon::X,
+                                FontId::proportional(13.0),
+                                if close_resp.hovered() { Color32::WHITE } else { title_fg },
+                            );
+                            if close_resp.on_hover_text("Close").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+
+                            // Maximize / Restore button
+                            let (max_r, max_resp) =
+                                ui.allocate_exact_size(Vec2::new(38.0, bar_h), Sense::click());
+                            if max_resp.hovered() {
+                                ui.painter().rect_filled(max_r, CornerRadius::ZERO, surface);
+                            }
+                            ui.painter().text(
+                                max_r.center(),
+                                Align2::CENTER_CENTER,
+                                if is_maximized { icon::COPY } else { icon::SQUARE },
+                                FontId::proportional(12.5),
+                                title_fg,
+                            );
+                            if max_resp
+                                .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !is_maximized,
+                                ));
+                            }
+
+                            // Minimize button
+                            let (min_r, min_resp) =
+                                ui.allocate_exact_size(Vec2::new(38.0, bar_h), Sense::click());
+                            if min_resp.hovered() {
+                                ui.painter().rect_filled(min_r, CornerRadius::ZERO, surface);
+                            }
+                            ui.painter().text(
+                                min_r.center(),
+                                Align2::CENTER_CENTER,
+                                icon::MINUS,
+                                FontId::proportional(13.0),
+                                title_fg,
+                            );
+                            if min_resp.on_hover_text("Minimize").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+
+                            // Draggable / Double-click title strip spanning the remaining middle gap
+                            let controls_left_x = ui.cursor().max.x;
+                            let drag_w = (controls_left_x - menus_right_x).max(0.0);
+                            let (drag_r, drag_resp) = ui.allocate_exact_size(
+                                Vec2::new(drag_w, bar_h),
+                                Sense::click_and_drag(),
+                            );
+                            if drag_resp.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !is_maximized,
+                                ));
+                            } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+
+                            // Centered document filename that gracefully joins right of Help when narrow
+                            if drag_r.width() > 24.0 {
+                                let galley = ui.painter().layout_no_wrap(
+                                    doc_name.clone(),
+                                    FontId::proportional(12.5),
+                                    title_muted,
+                                );
+                                let ideal_x = bar_rect.center().x - galley.size().x * 0.5;
+                                let min_x = menus_right_x + 14.0;
+                                let max_right = controls_left_x - 10.0;
+                                let draw_x = ideal_x.max(min_x);
+                                let draw_y = bar_rect.center().y - galley.size().y * 0.5;
+                                if draw_x < max_right {
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(min_x - 2.0, bar_rect.top()),
+                                        Pos2::new(max_right, bar_rect.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(clip).galley(
+                                        Pos2::new(draw_x, draw_y),
+                                        galley,
+                                        title_muted,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                );
             });
 
         // Compact Icon-Only Studio Toolbar
@@ -1570,10 +1682,10 @@ impl eframe::App for RabitApp {
                                 text_fg,
                                 12.0,
                             ))
-                            .on_hover_text("Zoom In (Ctrl++)")
+                            .on_hover_text("Zoom In (+5%)")
                             .clicked()
                         {
-                            self.adjust_zoom(self.options.zoom + 0.1);
+                            self.step_zoom(1);
                         }
                         if ui
                             .add(
@@ -1590,7 +1702,7 @@ impl eframe::App for RabitApp {
                             .on_hover_text("Click to reset zoom to 100%")
                             .clicked()
                         {
-                            self.adjust_zoom(1.0);
+                            self.set_zoom_pct(100);
                         }
                         if ui
                             .small_button(icon_menu_text(
@@ -1600,10 +1712,10 @@ impl eframe::App for RabitApp {
                                 text_fg,
                                 12.0,
                             ))
-                            .on_hover_text("Zoom Out (Ctrl+-)")
+                            .on_hover_text("Zoom Out (-5%)")
                             .clicked()
                         {
-                            self.adjust_zoom(self.options.zoom - 0.1);
+                            self.step_zoom(-1);
                         }
                     });
                 });

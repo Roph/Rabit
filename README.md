@@ -1,4 +1,4 @@
-# Rabit v0.3
+# Rabit v0.4
 
 Modern native Windows guitar tablature editor and MIDI player built in Rust with `egui`/`eframe` and `egui-phosphor`, maintaining full `.tbt` (TabIt) read/write and MIDI parity while adding modern editing ergonomics.
 
@@ -12,7 +12,7 @@ rabit/
 ├── src/
 │   ├── main.rs        # Borderless native window entry point, app_id, & embedded icon loader
 │   ├── model.rs       # Song, Track, BarLine, ATR fractional positions, Note formatting, Presets
-│   ├── tbt.rs         # Full .tbt binary reader (0x68..0x72), v0x72 writer, SMF MIDI & TXT export
+│   ├── tbt.rs         # Full .tbt binary reader/writer, debug dumper, SMF MIDI & TXT export
 │   ├── midi.rs        # Threaded midir playback with fractional ATR timing & mid-song effects catch-up
 │   ├── theme.rs       # Themes (%APPDATA%\rabit\themes\*.json), tunings (\tuning\*.json), options
 │   ├── editor.rs      # Multi-level Undo/Redo, drag selection, ATR resizing, bar dup, chords/scales
@@ -25,7 +25,7 @@ rabit/
 ```
 
 User data is stored in `%APPDATA%\rabit\`:
-- `options.json` — general editor & MIDI settings
+- `options.json` — general editor & MIDI settings (set `"debug": true` to dump `.tbt` binary diagnostics to `debug\` on Open & Save)
 - `themes\*.json` — individual shareable color theme files
 - `tuning\*.json` — saved custom & default tuning presets per instrument kind
 

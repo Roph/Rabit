@@ -118,6 +118,8 @@ pub struct AppOptions {
     pub active_theme_name: String,
     #[serde(default)]
     pub fonts: FontSettings,
+    #[serde(default)]
+    pub debug: bool,
 
     /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
     #[serde(skip)]
@@ -227,6 +229,7 @@ impl Default for AppOptions {
             zoom: 1.0,
             active_theme_name: "rSynth Dark".to_string(),
             fonts: FontSettings::default(),
+            debug: false,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
         }
@@ -281,6 +284,44 @@ impl AppOptions {
         Self::app_data_dir().map(|d| d.join("tuning"))
     }
 
+    pub fn quantize_zoom(z: f32) -> f32 {
+        let pct = (z * 100.0).round() as i32;
+        let snapped = (((pct + 2) / 5) * 5).clamp(60, 220);
+        snapped as f32 / 100.0
+    }
+
+    pub fn write_debug_report(action: &str, stem: &str, contents: &str) -> Option<PathBuf> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+        let mut candidates = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("debug"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("debug"));
+            }
+        }
+        if let Some(app_dir) = Self::app_data_dir() {
+            candidates.push(app_dir.join("debug"));
+        }
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let safe_stem = sanitize_filename(stem);
+        let file_name = format!("{seq:03}_{action}_{safe_stem}.txt");
+
+        for dir in candidates {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let path = dir.join(&file_name);
+                if std::fs::write(&path, contents.as_bytes()).is_ok() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
     pub fn load() -> Self {
         let mut opts = if let Some(path) = Self::config_path() {
             std::fs::read_to_string(&path)
@@ -291,7 +332,7 @@ impl AppOptions {
             Self::default()
         };
 
-        opts.zoom = opts.zoom.clamp(0.6, 2.2);
+        opts.zoom = Self::quantize_zoom(opts.zoom);
         opts.themes = Self::load_themes_from_disk();
         opts.user_tunings = Self::load_user_tunings_from_disk();
 
