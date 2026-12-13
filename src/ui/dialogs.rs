@@ -1,5 +1,5 @@
 use crate::editor::EditorState;
-use crate::midi::MidiEngine;
+use crate::midi::{probe_rsynth_pipe, MidiEngine, RSYNTH_PIPE_PORT_NAME};
 use crate::model::{
     track_fx, tuning_presets_for, InstrumentKind, Metadata, Track, TrackEffectChange,
     CHORD_TEMPLATES, GM_DRUM_KEYS, GM_INSTRUMENTS, SCALE_TEMPLATES,
@@ -19,6 +19,27 @@ pub enum TrackPropTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerChoice {
+    PitchBend,
+    Modulation,
+    Pan,
+    Reverb,
+    Chorus,
+}
+
+impl ControllerChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PitchBend => "Pitch Bend",
+            Self::Modulation => "Modulation",
+            Self::Pan => "Pan",
+            Self::Reverb => "Reverb",
+            Self::Chorus => "Chorus",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionsTab {
     Misc,
     Colors,
@@ -32,15 +53,24 @@ pub enum HelperTab {
     Scale,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitDialogDecision {
+    None,
+    SaveAndExit,
+    DiscardAndExit,
+}
+
 #[derive(Clone, Debug)]
 pub enum ActiveDialog {
     None,
     TitleComments(Metadata),
     TrackProperties {
         track_idx: usize,
+        is_new_track: bool,
         tab: TrackPropTab,
         draft: Track,
         selected_preset: String,
+        selected_controller: ControllerChoice,
         save_as_open: bool,
         save_as_name: String,
     },
@@ -71,9 +101,6 @@ pub enum ActiveDialog {
         spaces_per_bar: usize,
         num_bars: usize,
         tempo: u16,
-    },
-    AddTrack {
-        kind: InstrumentKind,
     },
     MoveTracks,
     AddBars {
@@ -116,6 +143,9 @@ pub enum ActiveDialog {
     },
     TimeAtCursor,
     HelpShortcuts,
+    ConfirmExit {
+        doc_name: String,
+    },
 }
 
 impl Default for ActiveDialog {
@@ -131,8 +161,9 @@ pub fn render_active_dialog(
     options: &mut AppOptions,
     midi: &mut MidiEngine,
     scroll: &mut CanvasScrollState,
-) {
+) -> ExitDialogDecision {
     let mut close = false;
+    let mut exit_decision = ExitDialogDecision::None;
 
     match dlg {
         ActiveDialog::None => {}
@@ -174,17 +205,24 @@ pub fn render_active_dialog(
         }
         ActiveDialog::TrackProperties {
             track_idx,
+            is_new_track,
             tab,
             draft,
             selected_preset,
+            selected_controller,
             save_as_open,
             save_as_name,
         } => {
             let ti = *track_idx;
-            egui::Window::new(format!("Track {} Properties", ti + 1))
+            let title = if *is_new_track {
+                format!("Add Track {}", ti + 1)
+            } else {
+                format!("Track {} Properties", ti + 1)
+            };
+            egui::Window::new(title)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(500.0)
+                .default_width(470.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(tab, TrackPropTab::Main, "Main");
@@ -195,64 +233,60 @@ pub fn render_active_dialog(
 
                     match tab {
                         TrackPropTab::Main => {
-                            egui::Grid::new("tp_main").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                                ui.label("Instrument Kind:");
-                                egui::ComboBox::from_id_salt("tp_kind")
-                                    .selected_text(draft.instrument_kind.label())
-                                    .show_ui(ui, |ui| {
-                                        for k in [
-                                            InstrumentKind::Bass4,
-                                            InstrumentKind::Bass5,
-                                            InstrumentKind::Banjo5,
-                                            InstrumentKind::Guitar6,
-                                            InstrumentKind::Drums6,
-                                            InstrumentKind::Guitar7,
-                                        ] {
-                                            if ui.selectable_value(&mut draft.instrument_kind, k, k.label()).changed() {
-                                                draft.string_count = k.string_count();
-                                                draft.is_drum = k.is_drum();
-                                                draft.tuning = options.default_tuning_for(k);
-                                                *selected_preset = "(Standard)".to_string();
-                                                if draft.is_drum {
-                                                    draft.highest_note = 99;
-                                                    draft.display_midi_notes = true;
-                                                }
+                            ui.add_space(4.0);
+                            ui.strong("Instrument");
+                            ui.separator();
+                            ui.columns(2, |cols| {
+                                let pairs = [
+                                    [
+                                        InstrumentKind::Bass4,
+                                        InstrumentKind::Bass5,
+                                        InstrumentKind::Banjo5,
+                                    ],
+                                    [
+                                        InstrumentKind::Guitar6,
+                                        InstrumentKind::Drums6,
+                                        InstrumentKind::Guitar7,
+                                    ],
+                                ];
+                                for (col_idx, group) in pairs.iter().enumerate() {
+                                    for &k in group {
+                                        if cols[col_idx]
+                                            .radio_value(&mut draft.instrument_kind, k, k.label())
+                                            .changed()
+                                        {
+                                            let was_drum = draft.is_drum;
+                                            draft.string_count = k.string_count();
+                                            draft.is_drum = k.is_drum();
+                                            draft.tuning = options.default_tuning_for(k);
+                                            *selected_preset = "(Standard)".to_string();
+                                            if *is_new_track || was_drum != draft.is_drum {
+                                                let def_prog = k.default_program();
+                                                draft.clean_program = def_prog;
+                                                draft.muted_program = def_prog;
+                                                draft.midi_channel_cfg =
+                                                    if draft.is_drum { 9 } else { -1 };
+                                                draft.highest_note =
+                                                    if draft.is_drum { 99 } else { 24 };
+                                                draft.display_midi_notes = draft.is_drum;
                                             }
                                         }
-                                    });
-                                ui.end_row();
+                                    }
+                                }
+                            });
 
-                                ui.label("Highest Fret / Note:");
+                            ui.add_space(8.0);
+                            ui.strong("Text Lines");
+                            ui.separator();
+                            ui.checkbox(&mut draft.show_top_line_text, "Text Line on Top");
+                            ui.checkbox(&mut draft.show_bottom_line_text, "Text Line on Bottom");
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Highest number that may be entered:");
                                 ui.add(egui::DragValue::new(&mut draft.highest_note).range(1..=99));
-                                ui.end_row();
-
-                                ui.label("Volume (Velocity 0..127):");
-                                ui.add(egui::Slider::new(&mut draft.volume, 0..=127));
-                                ui.end_row();
-
-                                ui.label("Pan (0 L .. 64 C .. 127 R):");
-                                ui.add(egui::Slider::new(&mut draft.pan, 0..=127));
-                                ui.end_row();
-
-                                ui.label("Reverb (0..127):");
-                                ui.add(egui::Slider::new(&mut draft.reverb, 0..=127));
-                                ui.end_row();
-
-                                ui.label("Chorus (0..127):");
-                                ui.add(egui::Slider::new(&mut draft.chorus, 0..=127));
-                                ui.end_row();
-
-                                ui.label("Modulation (0..127):");
-                                ui.add(egui::Slider::new(&mut draft.modulation, 0..=127));
-                                ui.end_row();
-
-                                ui.label("Pitch Bend (cents):");
-                                ui.add(egui::Slider::new(&mut draft.pitch_bend, -2400..=2400));
-                                ui.end_row();
                             });
                             ui.add_space(4.0);
-                            ui.checkbox(&mut draft.show_top_line_text, "Display Top Text Line");
-                            ui.checkbox(&mut draft.show_bottom_line_text, "Display Bottom Text Line");
                         }
                         TrackPropTab::Tuning => {
                             let builtin_presets = tuning_presets_for(draft.instrument_kind);
@@ -421,58 +455,199 @@ pub fn render_active_dialog(
                             });
                         }
                         TrackPropTab::Playback => {
-                            egui::Grid::new("tp_pb").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                                ui.label("Clean Instrument:");
-                                let clean_name = GM_INSTRUMENTS.get(draft.clean_program as usize).copied().unwrap_or("Program");
-                                egui::ComboBox::from_id_salt("tp_clean_prog")
-                                    .selected_text(format!("{}: {}", draft.clean_program, clean_name))
-                                    .show_ui(ui, |ui| {
-                                        for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
-                                            ui.selectable_value(&mut draft.clean_program, idx as u8, format!("{idx}: {name}"));
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label("Muted Instrument:");
-                                let muted_name = GM_INSTRUMENTS.get(draft.muted_program as usize).copied().unwrap_or("Program");
-                                egui::ComboBox::from_id_salt("tp_muted_prog")
-                                    .selected_text(format!("{}: {}", draft.muted_program, muted_name))
-                                    .show_ui(ui, |ui| {
-                                        for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
-                                            ui.selectable_value(&mut draft.muted_program, idx as u8, format!("{idx}: {name}"));
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label("MIDI Bank (CC0):");
-                                ui.add(egui::DragValue::new(&mut draft.midi_bank).range(0..=127));
-                                ui.end_row();
-
-                                ui.label("MIDI Channel:");
-                                let ch_lbl = if draft.midi_channel_cfg < 0 {
-                                    "Auto".to_string()
+                            let auto_ch = {
+                                let mut temp_song = editor.song.clone();
+                                let mut temp_tr = draft.clone();
+                                temp_tr.midi_channel_cfg = -1;
+                                if *is_new_track {
+                                    temp_song.tracks.push(temp_tr);
+                                    let map = temp_song.compute_midi_channel_map();
+                                    map.last().copied().unwrap_or(0) + 1
+                                } else if ti < temp_song.tracks.len() {
+                                    temp_song.tracks[ti] = temp_tr;
+                                    let map = temp_song.compute_midi_channel_map();
+                                    map.get(ti).copied().unwrap_or(0) + 1
                                 } else {
-                                    format!("Channel {}", draft.midi_channel_cfg + 1)
-                                };
-                                egui::ComboBox::from_id_salt("tp_midi_ch")
-                                    .selected_text(ch_lbl)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut draft.midi_channel_cfg, -1, "Auto");
-                                        for ch in 0..16i8 {
-                                            ui.selectable_value(&mut draft.midi_channel_cfg, ch, format!("Channel {}", ch + 1));
+                                    1
+                                }
+                            };
+                            let auto_label = format!("Automatically assign - {auto_ch}");
+
+                            egui::Grid::new("tp_pb")
+                                .num_columns(2)
+                                .spacing([14.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Instrument");
+                                    let clean_name = GM_INSTRUMENTS
+                                        .get(draft.clean_program as usize)
+                                        .copied()
+                                        .unwrap_or("Program");
+                                    egui::ComboBox::from_id_salt("tp_clean_prog")
+                                        .width(280.0)
+                                        .selected_text(format!(
+                                            "{}: {}",
+                                            draft.clean_program, clean_name
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut draft.clean_program,
+                                                        idx as u8,
+                                                        format!("{idx}: {name}"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    draft.muted_program = draft.clean_program;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("Bank");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut draft.midi_bank).range(0..=127));
+                                        if draft.midi_bank == 0 {
+                                            ui.weak("(Default)");
                                         }
                                     });
-                                ui.end_row();
-                            });
-                            ui.add_space(4.0);
-                            ui.checkbox(&mut draft.dont_let_ring, "Don't Let Ring (cut all strings on new event)");
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    let mut let_notes_ring = !draft.dont_let_ring;
+                                    if ui.checkbox(&mut let_notes_ring, "Let Notes Ring").changed() {
+                                        draft.dont_let_ring = !let_notes_ring;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Volume");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut draft.volume, 0..=127)
+                                                .show_value(false),
+                                        );
+                                        ui.add(egui::DragValue::new(&mut draft.volume).range(0..=127));
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Controllers");
+                                    ui.vertical(|ui| {
+                                        egui::ComboBox::from_id_salt("tp_ctrl_sel")
+                                            .width(180.0)
+                                            .selected_text(selected_controller.label())
+                                            .show_ui(ui, |ui| {
+                                                for c in [
+                                                    ControllerChoice::PitchBend,
+                                                    ControllerChoice::Modulation,
+                                                    ControllerChoice::Pan,
+                                                    ControllerChoice::Reverb,
+                                                    ControllerChoice::Chorus,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        selected_controller,
+                                                        c,
+                                                        c.label(),
+                                                    );
+                                                }
+                                            });
+                                        ui.horizontal(|ui| match selected_controller {
+                                            ControllerChoice::PitchBend => {
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut draft.pitch_bend,
+                                                        -2400..=2400,
+                                                    )
+                                                    .show_value(false),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut draft.pitch_bend)
+                                                        .range(-2400..=2400),
+                                                );
+                                                ui.weak("cents");
+                                            }
+                                            ControllerChoice::Modulation => {
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut draft.modulation,
+                                                        0..=127,
+                                                    )
+                                                    .show_value(false),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut draft.modulation)
+                                                        .range(0..=127),
+                                                );
+                                            }
+                                            ControllerChoice::Pan => {
+                                                ui.add(
+                                                    egui::Slider::new(&mut draft.pan, 0..=127)
+                                                        .show_value(false),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut draft.pan)
+                                                        .range(0..=127),
+                                                );
+                                                ui.weak("(64 C)");
+                                            }
+                                            ControllerChoice::Reverb => {
+                                                ui.add(
+                                                    egui::Slider::new(&mut draft.reverb, 0..=127)
+                                                        .show_value(false),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut draft.reverb)
+                                                        .range(0..=127),
+                                                );
+                                            }
+                                            ControllerChoice::Chorus => {
+                                                ui.add(
+                                                    egui::Slider::new(&mut draft.chorus, 0..=127)
+                                                        .show_value(false),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut draft.chorus)
+                                                        .range(0..=127),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Channel");
+                                    let ch_lbl = if draft.midi_channel_cfg < 0 {
+                                        auto_label.clone()
+                                    } else {
+                                        format!("Channel {}", draft.midi_channel_cfg + 1)
+                                    };
+                                    egui::ComboBox::from_id_salt("tp_midi_ch")
+                                        .width(210.0)
+                                        .selected_text(ch_lbl)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut draft.midi_channel_cfg,
+                                                -1,
+                                                &auto_label,
+                                            );
+                                            for ch in 0..16i8 {
+                                                ui.selectable_value(
+                                                    &mut draft.midi_channel_cfg,
+                                                    ch,
+                                                    format!("Channel {}", ch + 1),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                });
                         }
                     }
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Apply & OK").clicked() {
-                            if ti < editor.song.tracks.len() {
+                        if ui.button("OK").clicked() {
+                            if *is_new_track {
+                                editor.insert_configured_track(draft.clone());
+                                scroll.scroll_to_cursor = true;
+                            } else if ti < editor.song.tracks.len() {
                                 editor.push_undo();
                                 editor.song.tracks[ti] = draft.clone();
                                 editor.clamp_cursor();
@@ -810,6 +985,7 @@ pub fn render_active_dialog(
                         }
                         OptionsTab::Play => {
                             let ports = MidiEngine::list_outputs();
+                            let direct_link_live = probe_rsynth_pipe();
                             ui.horizontal(|ui| {
                                 ui.label("MIDI Output Device:");
                                 let sel_lbl = if draft.preferred_midi_port.is_empty() {
@@ -820,26 +996,73 @@ pub fn render_active_dialog(
                                 egui::ComboBox::from_id_salt("opt_midi_port")
                                     .selected_text(sel_lbl)
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut draft.preferred_midi_port, String::new(), "(Auto)");
+                                        ui.selectable_value(
+                                            &mut draft.preferred_midi_port,
+                                            String::new(),
+                                            "(Auto — Default Windows Synth)",
+                                        );
                                         for p in &ports {
-                                            ui.selectable_value(&mut draft.preferred_midi_port, p.name.clone(), &p.name);
+                                            ui.selectable_value(
+                                                &mut draft.preferred_midi_port,
+                                                p.name.clone(),
+                                                &p.name,
+                                            );
                                         }
                                     });
                             });
-                            if ui.button("Connect / Test MIDI Port").clicked() {
-                                match midi.open_port(&draft.preferred_midi_port) {
-                                    Ok(name) => editor.status_notice = Some(format!("Connected MIDI: {name}")),
-                                    Err(e) => editor.status_notice = Some(e),
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Connect / Test MIDI Port").clicked() {
+                                    match midi.open_port(&draft.preferred_midi_port) {
+                                        Ok(name) => {
+                                            editor.status_notice =
+                                                Some(format!("Connected MIDI: {name}"))
+                                        }
+                                        Err(e) => editor.status_notice = Some(e),
+                                    }
                                 }
+                                if ui.button("Probe / Refresh Devices").clicked() {
+                                    editor.status_notice = Some(if probe_rsynth_pipe() {
+                                        "Detected rSynth (Direct Link) named pipe.".to_string()
+                                    } else {
+                                        "Refreshed MIDI devices (rSynth pipe not detected)."
+                                            .to_string()
+                                    });
+                                }
+                            });
+                            if direct_link_live {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(56, 217, 192),
+                                    "rSynth (Direct Link) detected at \\\\.\\pipe\\rsynth-midi",
+                                );
+                            } else if draft.preferred_midi_port == RSYNTH_PIPE_PORT_NAME {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(245, 158, 11),
+                                    "rSynth (Direct Link) selected — launch rSynth to connect.",
+                                );
+                            } else {
+                                ui.weak(
+                                    "Start rSynth to automatically enable \"rSynth (Direct Link)\" without virtual MIDI cables.",
+                                );
                             }
                             ui.separator();
-                            ui.add(egui::Slider::new(&mut draft.metronome_volume, 0..=127).text("Metronome Volume (0 = Off)"));
-                            ui.checkbox(&mut draft.accent_first_beat, "Accent first beat of each bar");
+                            ui.add(
+                                egui::Slider::new(&mut draft.metronome_volume, 0..=127)
+                                    .text("Metronome Volume (0 = Off)"),
+                            );
+                            ui.checkbox(
+                                &mut draft.accent_first_beat,
+                                "Accent first beat of each bar",
+                            );
                             egui::ComboBox::from_label("Metronome Sound")
                                 .selected_text(format!("Key {}", draft.metronome_drum))
                                 .show_ui(ui, |ui| {
                                     for &(k, name) in GM_DRUM_KEYS {
-                                        ui.selectable_value(&mut draft.metronome_drum, k, format!("{k}: {name}"));
+                                        ui.selectable_value(
+                                            &mut draft.metronome_drum,
+                                            k,
+                                            format!("{k}: {name}"),
+                                        );
                                     }
                                 });
                         }
@@ -892,29 +1115,6 @@ pub fn render_active_dialog(
                     if ui.button("Create").clicked() {
                         editor.new_blank_song(*spaces_per_bar, *num_bars, *tempo);
                         scroll.scroll_to_cursor = true;
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        }
-        ActiveDialog::AddTrack { kind } => {
-            egui::Window::new("Add Track").collapsible(false).show(ctx, |ui| {
-                for k in [
-                    InstrumentKind::Guitar6,
-                    InstrumentKind::Guitar7,
-                    InstrumentKind::Bass4,
-                    InstrumentKind::Bass5,
-                    InstrumentKind::Banjo5,
-                    InstrumentKind::Drums6,
-                ] {
-                    ui.radio_value(kind, k, k.label());
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Add").clicked() {
-                        editor.add_track(*kind, Some(options.default_tuning_for(*kind)));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1301,15 +1501,16 @@ pub fn render_active_dialog(
                         ui.heading("Navigation & Editing");
                         ui.label("• 0–9: Enter fret / drum note (two digits combine up to Track Highest Note)");
                         ui.label("• x / *: Enter Muted ('x') or Stop Ring ('*')");
-                        ui.label("• Spacebar / Delete: Clear fret / text at cursor or selection");
+                        ui.label("• Spacebar / Backspace: Clear fret or text at cursor / selection");
+                        ui.label("• Ctrl+Backspace: Clear Track Effects at cursor / selection");
                         ui.label("• Arrows / PageUp / PageDown / Home / End: Navigate strings, spaces, bars, tracks");
-                        ui.label("• Click & Drag or Shift+Arrows: Select range across spaces");
+                        ui.label("• Click & Drag or Shift+Arrows: Select range (drag outside track to select all tracks)");
                         ui.label("• Ctrl+Z / Ctrl+Y: Multi-level Undo / Redo");
-                        ui.label("• Ctrl+D: Duplicate current bar immediately after cursor bar");
-                        ui.label("• Ctrl+Shift+D: Copy current bar into next bar");
-                        ui.label("• Alt+Up / Alt+Down: Move note vertically between strings");
-                        ui.label("• Ctrl+Left / Ctrl+Right: Shift notes backward / forward (Shift adds All Tracks)");
-                        ui.label("• Alt+Left / Alt+Right: Shift bar lines");
+                        ui.label("• Ctrl+D / Ctrl+Shift+D: Duplicate current bar / Copy bar into next bar");
+                        ui.label("• Ctrl+Up / Ctrl+Down: Move note vertically between strings (pitch-preserving)");
+                        ui.label("• Del / Ins: Shift notes left / right on current track (Ctrl+ adds All Tracks)");
+                        ui.label("• Shift+Del / Shift+Ins: Shift bar lines left / right");
+                        ui.label("• Ctrl+G: Go to Bar");
                         ui.add_space(6.0);
                         ui.heading("Effects & Bar Markings");
                         ui.label("• ( : Soft Note (85% velocity)");
@@ -1328,11 +1529,37 @@ pub fn render_active_dialog(
                     }
                 });
         }
+        ActiveDialog::ConfirmExit { doc_name } => {
+            egui::Window::new("Unsaved Changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Save changes to \"{doc_name}\" before exiting Rabit?"
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            exit_decision = ExitDialogDecision::SaveAndExit;
+                            close = true;
+                        }
+                        if ui.button("Exit Anyway").clicked() {
+                            exit_decision = ExitDialogDecision::DiscardAndExit;
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
     }
 
     if close {
         *dlg = ActiveDialog::None;
     }
+    exit_decision
 }
 
 fn color_row(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3]) {

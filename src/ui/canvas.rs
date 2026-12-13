@@ -5,6 +5,7 @@ use crate::theme::{AppOptions, ThemeColors};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
+use egui_phosphor::regular as icon;
 
 #[derive(Clone, Debug)]
 pub enum CanvasAction {
@@ -790,20 +791,13 @@ pub fn render_tab_canvas(
 
                 let hy = origin.y + tl.y_top + track_header_h * 0.5;
                 if hy >= ruler_rect.bottom() && hy <= clip.bottom() {
-                    painter.text(
-                        Pos2::new(gutter_x + 7.0, hy),
-                        Align2::LEFT_CENTER,
-                        format!("T{}", tl.track_idx + 1),
-                        FontId::monospace(small_font),
-                        if is_active { accent_color } else { tuning_color },
-                    );
                     let m_rect = Rect::from_center_size(
-                        Pos2::new(gutter_x + gutter_w - 28.0 * zoom, hy),
-                        Vec2::new(15.0 * zoom, 13.0 * zoom),
+                        Pos2::new(gutter_x + gutter_w * 0.5 - 10.5 * zoom, hy),
+                        Vec2::new(17.0 * zoom, 14.0 * zoom),
                     );
                     let s_rect = Rect::from_center_size(
-                        Pos2::new(gutter_x + gutter_w - 11.0 * zoom, hy),
-                        Vec2::new(15.0 * zoom, 13.0 * zoom),
+                        Pos2::new(gutter_x + gutter_w * 0.5 + 10.5 * zoom, hy),
+                        Vec2::new(17.0 * zoom, 14.0 * zoom),
                     );
                     let m_bg = if tr.ui_muted {
                         [185, 65, 65]
@@ -814,8 +808,8 @@ pub fn render_tab_canvas(
                     painter.text(
                         m_rect.center(),
                         Align2::CENTER_CENTER,
-                        "M",
-                        FontId::monospace((small_font * 0.88).max(7.0)),
+                        icon::SPEAKER_SLASH,
+                        FontId::proportional((small_font * 1.08).max(9.0)),
                         if tr.ui_muted { Color32::WHITE } else { chrome_fg },
                     );
 
@@ -828,10 +822,32 @@ pub fn render_tab_canvas(
                     painter.text(
                         s_rect.center(),
                         Align2::CENTER_CENTER,
-                        "S",
-                        FontId::monospace((small_font * 0.88).max(7.0)),
+                        icon::HEADPHONES,
+                        FontId::proportional((small_font * 1.08).max(9.0)),
                         if tr.ui_solo { Color32::WHITE } else { chrome_fg },
                     );
+
+                    if let Some(hp) = hover_pos {
+                        if m_rect.expand(1.5).contains(hp) {
+                            hovered_note_tip = Some((
+                                m_rect,
+                                if tr.ui_muted {
+                                    "Unmute Track".to_string()
+                                } else {
+                                    "Mute Track".to_string()
+                                },
+                            ));
+                        } else if s_rect.expand(1.5).contains(hp) {
+                            hovered_note_tip = Some((
+                                s_rect,
+                                if tr.ui_solo {
+                                    "Unsolo Track".to_string()
+                                } else {
+                                    "Solo Track".to_string()
+                                },
+                            ));
+                        }
+                    }
 
                     if let Some(p) = pointer_click {
                         if m_rect.expand(2.0).contains(p) {
@@ -877,13 +893,6 @@ pub fn render_tab_canvas(
             painter.line_segment(
                 [corner_rect.left_bottom(), corner_rect.right_bottom()],
                 Stroke::new(1.0_f32, chrome_border),
-            );
-            painter.text(
-                corner_rect.center(),
-                Align2::CENTER_CENTER,
-                "BAR",
-                FontId::monospace((small_font * 0.9).max(7.0)),
-                tuning_color,
             );
         }
 
@@ -1003,16 +1012,17 @@ pub fn render_tab_canvas(
                 }
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some((_, sp, _)) = hit_test_grid(
-                        pos,
-                        &editor.song,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        row_h,
-                        gutter_rect.right(),
-                    ) {
-                        editor.update_drag_selection(sp);
+                    if let Some((anchor_tr, _)) = editor.selection_anchor {
+                        if let Some((sp, cross_track)) = hit_test_drag(
+                            pos,
+                            anchor_tr,
+                            &layouts,
+                            origin,
+                            grid_origin_x,
+                            gutter_rect.right(),
+                        ) {
+                            editor.update_drag_selection(sp, cross_track);
+                        }
                     }
                 }
             } else if response.clicked() {
@@ -1030,19 +1040,33 @@ pub fn render_tab_canvas(
                         if vs == -99 {
                             editor.set_cursor(ti, sp, 0);
                             action = CanvasAction::OpenTrackEffects;
-                        } else if shift && ti == editor.cursor.track_idx {
+                        } else if shift {
                             let anchor = editor
                                 .selection_anchor
                                 .unwrap_or((editor.cursor.track_idx, editor.cursor.space_idx));
                             editor.selection_anchor = Some(anchor);
-                            editor.selection = Some(SelectionRange {
-                                track_idx: ti,
-                                start_space: anchor.1.min(sp),
-                                end_space: anchor.1.max(sp),
-                            });
-                            editor.set_cursor(ti, sp, vs);
+                            if ti == anchor.0 {
+                                editor.select_all_tracks = false;
+                                editor.selection = Some(SelectionRange {
+                                    track_idx: ti,
+                                    start_space: anchor.1.min(sp),
+                                    end_space: anchor.1.max(sp),
+                                });
+                                editor.set_cursor(ti, sp, vs);
+                            } else {
+                                let plain = editor.song.tracks[ti].track_space_to_plain(sp);
+                                let anchor_sp = editor.song.tracks[anchor.0].plain_to_track_space(plain);
+                                editor.select_all_tracks = true;
+                                editor.selection = Some(SelectionRange {
+                                    track_idx: anchor.0,
+                                    start_space: anchor.1.min(anchor_sp),
+                                    end_space: anchor.1.max(anchor_sp),
+                                });
+                                editor.set_cursor(anchor.0, anchor_sp, vs);
+                            }
                         } else {
                             editor.selection = None;
+                            editor.select_all_tracks = false;
                             editor.selection_anchor = Some((ti, sp));
                             editor.set_cursor(ti, sp, vs);
                             action = CanvasAction::PreviewSpace;
@@ -1175,4 +1199,30 @@ fn hit_test_grid(
         return Some((tl.track_idx, sp, best_vs));
     }
     None
+}
+
+fn hit_test_drag(
+    pos: Pos2,
+    anchor_track: usize,
+    layouts: &[TrackLayout],
+    origin: Pos2,
+    grid_origin_x: f32,
+    gutter_right: f32,
+) -> Option<(usize, bool)> {
+    if pos.x < gutter_right {
+        return None;
+    }
+    let anchor_tl = layouts.get(anchor_track)?;
+    if anchor_tl.spaces.is_empty() {
+        return None;
+    }
+    let rel_x = (pos.x - grid_origin_x).max(0.0);
+    let rel_y = pos.y - origin.y;
+    let sp = anchor_tl
+        .spaces
+        .iter()
+        .position(|s| rel_x >= s.x && rel_x < s.x + s.w)
+        .unwrap_or_else(|| anchor_tl.spaces.len().saturating_sub(1));
+    let cross_track = rel_y < anchor_tl.y_top || rel_y > anchor_tl.y_bottom;
+    Some((sp, cross_track))
 }

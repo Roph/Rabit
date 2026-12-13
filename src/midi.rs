@@ -6,12 +6,46 @@ use crate::model::{
 use crate::theme::AppOptions;
 use midir::{MidiOutput, MidiOutputConnection};
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const TICKS_PER_SPACE: f64 = 48.0;
+pub const RSYNTH_PIPE_PORT_NAME: &str = "rSynth (Direct Link)";
+pub const RSYNTH_PIPE_PATH: &str = r"\\.\pipe\rsynth-midi";
+
+enum ActiveOutput {
+    Midir(MidiOutputConnection),
+    Pipe(File),
+}
+
+pub fn probe_rsynth_pipe() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const ERROR_SEM_TIMEOUT: u32 = 121;
+        const ERROR_PIPE_BUSY: u32 = 231;
+
+        let wide: Vec<u16> = "\\\\.\\pipe\\rsynth-midi\0".encode_utf16().collect();
+        let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) };
+        if ok != 0 {
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        err == ERROR_PIPE_BUSY || err == ERROR_SEM_TIMEOUT
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MidiPortInfo {
@@ -28,7 +62,7 @@ pub struct PlaybackShared {
 }
 
 pub struct MidiEngine {
-    conn: Arc<Mutex<Option<MidiOutputConnection>>>,
+    conn: Arc<Mutex<Option<ActiveOutput>>>,
     selected_port_name: String,
     shared: Arc<Mutex<PlaybackShared>>,
     stop_flag: Arc<AtomicBool>,
@@ -55,20 +89,22 @@ impl MidiEngine {
     }
 
     pub fn list_outputs() -> Vec<MidiPortInfo> {
-        let Ok(midi_out) = MidiOutput::new("Rabit-Enum") else {
-            return Vec::new();
-        };
-        midi_out
-            .ports()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, p)| {
-                midi_out
-                    .port_name(&p)
-                    .ok()
-                    .map(|name| MidiPortInfo { index, name })
-            })
-            .collect()
+        let mut list = Vec::new();
+        if probe_rsynth_pipe() {
+            list.push(MidiPortInfo {
+                index: 0,
+                name: RSYNTH_PIPE_PORT_NAME.to_string(),
+            });
+        }
+        if let Ok(midi_out) = MidiOutput::new("Rabit-Enum") {
+            for p in midi_out.ports() {
+                if let Ok(name) = midi_out.port_name(&p) {
+                    let index = list.len();
+                    list.push(MidiPortInfo { index, name });
+                }
+            }
+        }
+        list
     }
 
     pub fn connected_port_name(&self) -> &str {
@@ -86,11 +122,27 @@ impl MidiEngine {
         self.stop();
 
         if let Ok(mut guard) = self.conn.lock() {
-            if let Some(old) = guard.take() {
+            if let Some(ActiveOutput::Midir(old)) = guard.take() {
                 old.close();
             }
         }
         self.selected_port_name.clear();
+
+        if preferred_name == RSYNTH_PIPE_PORT_NAME {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(RSYNTH_PIPE_PATH)
+                .map_err(|e| {
+                    format!(
+                        "Could not connect to {RSYNTH_PIPE_PORT_NAME} ({RSYNTH_PIPE_PATH}): {e}. Start rSynth first."
+                    )
+                })?;
+            if let Ok(mut guard) = self.conn.lock() {
+                *guard = Some(ActiveOutput::Pipe(file));
+            }
+            self.selected_port_name = RSYNTH_PIPE_PORT_NAME.to_string();
+            return Ok(RSYNTH_PIPE_PORT_NAME.to_string());
+        }
 
         let midi_out = MidiOutput::new("Rabit")
             .map_err(|e| format!("Could not initialize MIDI output: {e}"))?;
@@ -130,7 +182,7 @@ impl MidiEngine {
             .map_err(|e| format!("Failed to open MIDI device '{chosen_name}': {e}"))?;
 
         if let Ok(mut guard) = self.conn.lock() {
-            *guard = Some(connection);
+            *guard = Some(ActiveOutput::Midir(connection));
         }
         self.selected_port_name = chosen_name.clone();
         Ok(chosen_name)
@@ -153,22 +205,36 @@ impl MidiEngine {
         self.snapshot().is_playing
     }
 
-    fn send_raw(conn_arc: &Arc<Mutex<Option<MidiOutputConnection>>>, msg: &[u8]) {
+    fn send_raw(conn_arc: &Arc<Mutex<Option<ActiveOutput>>>, msg: &[u8]) {
+        if msg.is_empty() || msg.len() > 63 {
+            return;
+        }
         if let Ok(mut guard) = conn_arc.lock() {
-            if let Some(conn) = guard.as_mut() {
-                let _ = conn.send(msg);
+            let mut drop_pipe = false;
+            match guard.as_mut() {
+                Some(ActiveOutput::Midir(conn)) => {
+                    let _ = conn.send(msg);
+                }
+                Some(ActiveOutput::Pipe(file)) => {
+                    let mut pkt = [0u8; 64];
+                    pkt[0] = msg.len() as u8;
+                    pkt[1..1 + msg.len()].copy_from_slice(msg);
+                    if file.write_all(&pkt[..1 + msg.len()]).is_err() {
+                        drop_pipe = true;
+                    }
+                }
+                None => {}
+            }
+            if drop_pipe {
+                *guard = None;
             }
         }
     }
 
-    fn send_all_notes_off(conn_arc: &Arc<Mutex<Option<MidiOutputConnection>>>) {
-        if let Ok(mut guard) = conn_arc.lock() {
-            if let Some(conn) = guard.as_mut() {
-                for ch in 0..16u8 {
-                    let _ = conn.send(&[0xB0 | ch, 123, 0]);
-                    let _ = conn.send(&[0xB0 | ch, 120, 0]);
-                }
-            }
+    fn send_all_notes_off(conn_arc: &Arc<Mutex<Option<ActiveOutput>>>) {
+        for ch in 0..16u8 {
+            Self::send_raw(conn_arc, &[0xB0 | ch, 123, 0]);
+            Self::send_raw(conn_arc, &[0xB0 | ch, 120, 0]);
         }
     }
 
@@ -401,7 +467,7 @@ fn run_playback_loop(
     metro_vol: u8,
     accent_first: bool,
     metro_drum: u8,
-    conn: Arc<Mutex<Option<MidiOutputConnection>>>,
+    conn: Arc<Mutex<Option<ActiveOutput>>>,
     shared: Arc<Mutex<PlaybackShared>>,
     stop_flag: Arc<AtomicBool>,
 ) {

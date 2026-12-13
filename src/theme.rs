@@ -119,6 +119,8 @@ pub struct AppOptions {
     #[serde(default)]
     pub fonts: FontSettings,
     #[serde(default)]
+    pub recent_files: Vec<String>,
+    #[serde(default)]
     pub debug: bool,
 
     /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
@@ -229,6 +231,7 @@ impl Default for AppOptions {
             zoom: 1.0,
             active_theme_name: "rSynth Dark".to_string(),
             fonts: FontSettings::default(),
+            recent_files: Vec::new(),
             debug: false,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
@@ -484,6 +487,23 @@ impl AppOptions {
             .iter()
             .find(|t| t.instrument_kind == kind && t.is_default)
             .map_or_else(|| kind.default_tuning(), |t| t.offsets)
+    }
+
+    pub fn record_recent_file(&mut self, path: &std::path::Path) {
+        let raw = path.to_string_lossy().into_owned();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        if cleaned.trim().is_empty() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        self.recent_files
+            .retain(|existing| !existing.eq_ignore_ascii_case(&cleaned));
+        #[cfg(not(target_os = "windows"))]
+        self.recent_files.retain(|existing| existing != &cleaned);
+
+        self.recent_files.insert(0, cleaned);
+        self.recent_files.truncate(10);
+        self.save();
     }
 
     pub fn save(&self) {

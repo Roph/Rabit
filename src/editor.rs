@@ -28,9 +28,15 @@ pub struct SelectionRange {
 }
 
 #[derive(Clone, Debug)]
-pub struct ClipboardData {
+pub struct ClipboardTrackSlice {
     pub spaces: Vec<TrackSpace>,
     pub track_effects: BTreeMap<usize, Vec<TrackEffectChange>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipboardData {
+    pub all_tracks: bool,
+    pub slices: Vec<ClipboardTrackSlice>,
 }
 
 pub struct EditorState {
@@ -104,7 +110,9 @@ impl EditorState {
     }
 
     pub fn has_valid_clipboard(&self) -> bool {
-        self.clipboard.as_ref().is_some_and(|c| !c.spaces.is_empty())
+        self.clipboard
+            .as_ref()
+            .is_some_and(|c| !c.slices.is_empty() && c.slices.iter().any(|s| !s.spaces.is_empty()))
     }
 
     pub fn visual_to_logical(tr: &Track, visual_string: isize) -> usize {
@@ -288,12 +296,19 @@ impl EditorState {
             visual_string,
         };
         self.clamp_cursor();
-        self.selection_anchor = Some((self.cursor.track_idx, self.cursor.space_idx));
-        self.selection = None;
+        let tr = self.cursor.track_idx;
+        let sp = self.cursor.space_idx;
+        self.selection_anchor = Some((tr, sp));
+        self.select_all_tracks = false;
+        self.selection = Some(SelectionRange {
+            track_idx: tr,
+            start_space: sp,
+            end_space: sp,
+        });
         self.digit_session = None;
     }
 
-    pub fn update_drag_selection(&mut self, space_idx: usize) {
+    pub fn update_drag_selection(&mut self, space_idx: usize, all_tracks: bool) {
         let Some((anchor_tr, anchor_sp)) = self.selection_anchor else { return };
         if anchor_tr != self.cursor.track_idx {
             return;
@@ -301,15 +316,12 @@ impl EditorState {
         let max_sp = self.song.tracks[anchor_tr].spaces.len().saturating_sub(1);
         let clamped = space_idx.min(max_sp);
         self.cursor.space_idx = clamped;
-        if clamped != anchor_sp {
-            self.selection = Some(SelectionRange {
-                track_idx: anchor_tr,
-                start_space: anchor_sp.min(clamped),
-                end_space: anchor_sp.max(clamped),
-            });
-        } else {
-            self.selection = None;
-        }
+        self.select_all_tracks = all_tracks;
+        self.selection = Some(SelectionRange {
+            track_idx: anchor_tr,
+            start_space: anchor_sp.min(clamped),
+            end_space: anchor_sp.max(clamped),
+        });
     }
 
     pub fn enter_fret_digit(&mut self, digit: u8) -> bool {
@@ -463,6 +475,62 @@ impl EditorState {
         self.digit_session = None;
     }
 
+    pub fn clear_track_effects_at_cursor_or_selection(&mut self) {
+        if let Some(sel) = self.selection {
+            let tracks_to_clear: Vec<usize> = if self.select_all_tracks {
+                (0..self.song.tracks.len()).collect()
+            } else {
+                vec![sel.track_idx]
+            };
+            let Some(anchor_tr) = self.song.tracks.get(sel.track_idx) else { return };
+            let p_start = anchor_tr.track_space_to_plain(sel.start_space);
+            let p_end = anchor_tr.track_space_to_plain(sel.end_space);
+
+            let mut any_fx = false;
+            for &ti in &tracks_to_clear {
+                let Some(tr) = self.song.tracks.get(ti) else { continue };
+                let s0 = if ti == sel.track_idx { sel.start_space } else { tr.plain_to_track_space(p_start) };
+                let s1 = if ti == sel.track_idx { sel.end_space } else { tr.plain_to_track_space(p_end) }
+                    .min(tr.spaces.len().saturating_sub(1));
+                if (s0..=s1).any(|sp| tr.track_effects.contains_key(&sp)) {
+                    any_fx = true;
+                    break;
+                }
+            }
+            if !any_fx {
+                self.status_notice = Some("No track effects in selection.".to_string());
+                return;
+            }
+            self.push_undo();
+            for ti in tracks_to_clear {
+                let Some(tr) = self.song.tracks.get_mut(ti) else { continue };
+                let s0 = if ti == sel.track_idx { sel.start_space } else { tr.plain_to_track_space(p_start) };
+                let s1 = if ti == sel.track_idx { sel.end_space } else { tr.plain_to_track_space(p_end) }
+                    .min(tr.spaces.len().saturating_sub(1));
+                for sp in s0..=s1 {
+                    tr.track_effects.remove(&sp);
+                }
+            }
+            self.status_notice = Some("Cleared track effects in selection.".to_string());
+            return;
+        }
+
+        let ti = self.cursor.track_idx;
+        let sp = self.cursor.space_idx;
+        if self
+            .song
+            .tracks
+            .get(ti)
+            .is_some_and(|t| t.track_effects.contains_key(&sp))
+        {
+            self.push_undo();
+            self.song.tracks[ti].track_effects.remove(&sp);
+            self.status_notice = Some("Cleared track effects at cursor.".to_string());
+        } else {
+            self.status_notice = Some("No track effects at cursor.".to_string());
+        }
+    }
+
     pub fn toggle_string_effect(&mut self, code: u8) {
         let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
         if self.cursor.visual_string < 0 || self.cursor.visual_string >= tr.string_count as isize {
@@ -474,26 +542,60 @@ impl EditorState {
         *cell = if *cell == code { 0 } else { code };
     }
 
-    pub fn move_note_string(&mut self, visual_dir: isize) {
-        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
+    /// Pitch-preserving vertical move across adjacent strings (aborts if out-of-range or occupied).
+    pub fn move_note_vertical(&mut self, visual_dir: isize) -> bool {
+        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return false };
         if self.cursor.visual_string < 0 || self.cursor.visual_string >= tr.string_count as isize {
-            return;
+            return false;
         }
         let target_v = self.cursor.visual_string + visual_dir;
         if target_v < 0 || target_v >= tr.string_count as isize {
-            return;
+            return false;
+        }
+        let sp_idx = self.cursor.space_idx;
+        if sp_idx >= tr.spaces.len() {
+            return false;
         }
         let src_l = Self::visual_to_logical(tr, self.cursor.visual_string);
         let dst_l = Self::visual_to_logical(tr, target_v);
+        let src_note = tr.spaces[sp_idx].notes[src_l];
+        if src_note == 0 {
+            return false;
+        }
+        if tr.spaces[sp_idx].notes[dst_l] != 0 {
+            self.status_notice = Some("Target string already has a note at this space.".to_string());
+            return false;
+        }
+
+        let new_note = if src_note >= 0x80 {
+            let old_fret = (src_note - 0x80) as i16;
+            let new_fret = if tr.is_drum {
+                old_fret
+            } else {
+                tr.open_string_midi(src_l) + old_fret - tr.open_string_midi(dst_l)
+            };
+            if new_fret < 0 || new_fret > tr.highest_note as i16 {
+                self.status_notice = Some(format!(
+                    "Cannot move note to adjacent string (fret {new_fret} out of 0..={}).",
+                    tr.highest_note
+                ));
+                return false;
+            }
+            0x80 + new_fret as u8
+        } else {
+            src_note
+        };
+
         self.push_undo();
-        let sp = &mut self.song.tracks[self.cursor.track_idx].spaces[self.cursor.space_idx];
-        let src_note = sp.notes[src_l];
+        let sp = &mut self.song.tracks[self.cursor.track_idx].spaces[sp_idx];
         let src_eff = sp.effects[src_l];
-        sp.notes[src_l] = sp.notes[dst_l];
-        sp.effects[src_l] = sp.effects[dst_l];
-        sp.notes[dst_l] = src_note;
+        sp.notes[src_l] = 0;
+        sp.effects[src_l] = 0;
+        sp.notes[dst_l] = new_note;
         sp.effects[dst_l] = src_eff;
         self.cursor.visual_string = target_v;
+        self.digit_session = None;
+        true
     }
 
     pub fn shift_notes(&mut self, all_tracks: bool, dir: isize) {
@@ -576,37 +678,91 @@ impl EditorState {
     }
 
     pub fn copy(&mut self, cut: bool) {
-        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
+        let anchor_ti = self
+            .selection
+            .map_or(self.cursor.track_idx, |sel| sel.track_idx);
+        let Some(anchor_tr) = self.song.tracks.get(anchor_ti) else { return };
         let (s0, s1) = if let Some(sel) = self.selection {
-            (sel.start_space, sel.end_space.min(tr.spaces.len().saturating_sub(1)))
+            (
+                sel.start_space,
+                sel.end_space.min(anchor_tr.spaces.len().saturating_sub(1)),
+            )
         } else {
             (self.cursor.space_idx, self.cursor.space_idx)
         };
-        let spaces = tr.spaces[s0..=s1].to_vec();
-        let mut fx = BTreeMap::new();
-        for sp in s0..=s1 {
-            if let Some(list) = tr.track_effects.get(&sp) {
-                fx.insert(sp - s0, list.clone());
+        let p_start = anchor_tr.track_space_to_plain(s0);
+        let p_end = anchor_tr.track_space_to_plain(s1);
+        let all_tracks = self.select_all_tracks;
+
+        let track_indices: Vec<usize> = if all_tracks {
+            (0..self.song.tracks.len()).collect()
+        } else {
+            vec![anchor_ti]
+        };
+
+        let mut slices = Vec::with_capacity(track_indices.len());
+        let mut ranges = Vec::with_capacity(track_indices.len());
+        for &ti in &track_indices {
+            let tr = &self.song.tracks[ti];
+            let ts0 = if ti == anchor_ti {
+                s0
+            } else {
+                tr.plain_to_track_space(p_start)
+            };
+            let ts1 = if ti == anchor_ti {
+                s1
+            } else {
+                tr.plain_to_track_space(p_end)
             }
+            .min(tr.spaces.len().saturating_sub(1));
+
+            let (spaces, fx) = if ts0 <= ts1 && ts1 < tr.spaces.len() {
+                let sp_vec = tr.spaces[ts0..=ts1].to_vec();
+                let mut fx_map = BTreeMap::new();
+                for sp in ts0..=ts1 {
+                    if let Some(list) = tr.track_effects.get(&sp) {
+                        fx_map.insert(sp - ts0, list.clone());
+                    }
+                }
+                (sp_vec, fx_map)
+            } else {
+                (Vec::new(), BTreeMap::new())
+            };
+            ranges.push((ti, ts0, ts1));
+            slices.push(ClipboardTrackSlice {
+                spaces,
+                track_effects: fx,
+            });
         }
-        let count = spaces.len();
-        self.clipboard = Some(ClipboardData {
-            spaces,
-            track_effects: fx,
-        });
+
+        let count = slices.first().map_or(0, |s| s.spaces.len());
+        self.clipboard = Some(ClipboardData { all_tracks, slices });
+
         if cut {
             self.push_undo();
-            let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
-            for sp in s0..=s1 {
-                tr_mut.spaces[sp].notes = [0; 8];
-                tr_mut.spaces[sp].effects = [0; 8];
-                tr_mut.spaces[sp].top_text = None;
-                tr_mut.spaces[sp].bottom_text = None;
-                tr_mut.track_effects.remove(&sp);
+            for (ti, ts0, ts1) in ranges {
+                let tr_mut = &mut self.song.tracks[ti];
+                if ts0 <= ts1 && ts1 < tr_mut.spaces.len() {
+                    for sp in ts0..=ts1 {
+                        tr_mut.spaces[sp].notes = [0; 8];
+                        tr_mut.spaces[sp].effects = [0; 8];
+                        tr_mut.spaces[sp].top_text = None;
+                        tr_mut.spaces[sp].bottom_text = None;
+                        tr_mut.track_effects.remove(&sp);
+                    }
+                }
             }
-            self.status_notice = Some(format!("Cut {count} space(s)."));
+            self.status_notice = Some(if all_tracks {
+                format!("Cut {count} space(s) across all tracks.")
+            } else {
+                format!("Cut {count} space(s).")
+            });
         } else {
-            self.status_notice = Some(format!("Copied {count} space(s)."));
+            self.status_notice = Some(if all_tracks {
+                format!("Copied {count} space(s) across all tracks.")
+            } else {
+                format!("Copied {count} space(s).")
+            });
         }
     }
 
@@ -615,29 +771,64 @@ impl EditorState {
             self.status_notice = Some("Clipboard is empty.".to_string());
             return;
         };
-        if clip.spaces.is_empty() {
+        if clip.slices.is_empty() {
             return;
         }
-        let Some(tr_len) = self.current_track().map(|t| t.spaces.len()) else { return };
+        let Some(cur_tr) = self.current_track() else { return };
+        let cursor_plain = cur_tr.track_space_to_plain(self.cursor.space_idx);
+        let anchor_ti = self.cursor.track_idx;
+
         self.push_undo();
-        let start = self.cursor.space_idx;
-        let tr = &mut self.song.tracks[self.cursor.track_idx];
-        for (i, sp_data) in clip.spaces.iter().enumerate() {
-            let dst = start + i;
-            if dst >= tr_len {
-                break;
+        if clip.all_tracks {
+            let mut pasted_cols = 0usize;
+            for (ti, slice) in clip.slices.iter().enumerate() {
+                let Some(tr) = self.song.tracks.get_mut(ti) else { break };
+                let tr_len = tr.spaces.len();
+                let start = if ti == anchor_ti {
+                    self.cursor.space_idx
+                } else {
+                    tr.plain_to_track_space(cursor_plain)
+                };
+                pasted_cols = pasted_cols.max(slice.spaces.len());
+                for (i, sp_data) in slice.spaces.iter().enumerate() {
+                    let dst = start + i;
+                    if dst >= tr_len {
+                        break;
+                    }
+                    tr.spaces[dst].notes = sp_data.notes;
+                    tr.spaces[dst].effects = sp_data.effects;
+                    tr.spaces[dst].top_text = sp_data.top_text;
+                    tr.spaces[dst].bottom_text = sp_data.bottom_text;
+                    if let Some(effs) = slice.track_effects.get(&i) {
+                        tr.track_effects.insert(dst, effs.clone());
+                    } else {
+                        tr.track_effects.remove(&dst);
+                    }
+                }
             }
-            tr.spaces[dst].notes = sp_data.notes;
-            tr.spaces[dst].effects = sp_data.effects;
-            tr.spaces[dst].top_text = sp_data.top_text;
-            tr.spaces[dst].bottom_text = sp_data.bottom_text;
-            if let Some(effs) = clip.track_effects.get(&i) {
-                tr.track_effects.insert(dst, effs.clone());
-            } else {
-                tr.track_effects.remove(&dst);
+            self.status_notice = Some(format!("Pasted {pasted_cols} space(s) across all tracks."));
+        } else {
+            let slice = &clip.slices[0];
+            let tr = &mut self.song.tracks[anchor_ti];
+            let tr_len = tr.spaces.len();
+            let start = self.cursor.space_idx;
+            for (i, sp_data) in slice.spaces.iter().enumerate() {
+                let dst = start + i;
+                if dst >= tr_len {
+                    break;
+                }
+                tr.spaces[dst].notes = sp_data.notes;
+                tr.spaces[dst].effects = sp_data.effects;
+                tr.spaces[dst].top_text = sp_data.top_text;
+                tr.spaces[dst].bottom_text = sp_data.bottom_text;
+                if let Some(effs) = slice.track_effects.get(&i) {
+                    tr.track_effects.insert(dst, effs.clone());
+                } else {
+                    tr.track_effects.remove(&dst);
+                }
             }
+            self.status_notice = Some(format!("Pasted {} space(s).", slice.spaces.len()));
         }
-        self.status_notice = Some(format!("Pasted {} space(s).", clip.spaces.len()));
     }
 
     pub fn current_bar_plain_bounds(&self) -> (usize, usize) {
@@ -1017,7 +1208,7 @@ impl EditorState {
         self.status_notice = Some(format!("Restored {restored_count} normal space(s)."));
     }
 
-    pub fn add_track(&mut self, kind: InstrumentKind, tuning_override: Option<[i8; 8]>) {
+    pub fn insert_configured_track(&mut self, mut tr: Track) {
         self.push_undo();
         let space_count = self
             .song
@@ -1026,13 +1217,12 @@ impl EditorState {
             .map_or(self.song.plain_space_count, |t| t.spaces.len());
         let uid = self.next_uid;
         self.next_uid += 1;
-        let mut tr = Track::new(kind, space_count, uid);
-        if let Some(tuning) = tuning_override {
-            tr.tuning = tuning;
-        }
+        tr.uid = uid;
+        tr.spaces.resize(space_count, TrackSpace::default());
         self.song.tracks.push(tr);
         self.cursor.track_idx = self.song.tracks.len() - 1;
         self.clamp_cursor();
+        self.status_notice = Some(format!("Added Track {}.", self.song.tracks.len()));
     }
 
     pub fn delete_track(&mut self, idx: usize) {
