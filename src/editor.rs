@@ -1324,18 +1324,19 @@ impl EditorState {
         }
     }
 
-    pub fn remove_track_effect(&mut self, sp: usize, fx_id: u16) {
-        let ti = self.cursor.track_idx;
-        if ti >= self.song.tracks.len() {
+    pub fn set_track_effects_at(&mut self, ti: usize, sp: usize, effects: Vec<TrackEffectChange>) {
+        if ti >= self.song.tracks.len() || sp >= self.song.tracks[ti].spaces.len() {
             return;
         }
         self.push_undo();
+        if let Some(first) = effects.first() {
+            self.last_track_fx_id = Some(first.id);
+        }
         let map = &mut self.song.tracks[ti].track_effects;
-        if let Some(list) = map.get_mut(&sp) {
-            list.retain(|e| e.id != fx_id);
-            if list.is_empty() {
-                map.remove(&sp);
-            }
+        if effects.is_empty() {
+            map.remove(&sp);
+        } else {
+            map.insert(sp, effects);
         }
     }
 }

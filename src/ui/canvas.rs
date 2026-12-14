@@ -50,8 +50,9 @@ struct PlainTimeGrid {
 }
 
 impl PlainTimeGrid {
-    fn build(song: &Song, zoom: f32, normal_font: f32) -> Self {
-        let base_col_w = 24.0 * zoom;
+    fn build(song: &Song, zoom: f32, normal_font: f32, horizontal_padding: f32) -> Self {
+        let h_pad = horizontal_padding.clamp(0.0, 20.0);
+        let base_col_w = (11.0 + h_pad) * zoom;
         let total_plain = song.plain_space_count.max(16);
         let mut plain_w = vec![base_col_w; total_plain + 2];
 
@@ -61,7 +62,7 @@ impl PlainTimeGrid {
             for (sp_idx, &(plain_start, factor)) in positions.iter().enumerate() {
                 let Some(space) = tr.spaces.get(sp_idx) else { continue };
                 let is_atr = space.atr.is_some_and(|a| !a.is_normal());
-                let mut max_chars = 1usize;
+                let mut max_chars = 0usize;
                 for s in 0..str_count {
                     let note = space.notes[s];
                     let eff = space.effects[s];
@@ -88,10 +89,14 @@ impl PlainTimeGrid {
                     max_chars = max_chars.max(chars);
                 }
 
-                // Ensure ample padding around digits so adjacent notes never merge visually
-                let badge_px = (max_chars as f32) * (normal_font * 0.60) + 10.0 * zoom;
+                // Pad around multi-digit/effect notes so adjacent numbers never run together
+                let badge_px = if max_chars > 0 {
+                    (max_chars as f32) * (normal_font * 0.60) + (3.5 + h_pad * 0.55) * zoom
+                } else {
+                    0.0
+                };
                 if is_atr || badge_px > base_col_w {
-                    let needed_slot = badge_px.max(23.0 * zoom);
+                    let needed_slot = badge_px.max((11.5 + h_pad * 0.55) * zoom);
                     let req_plain_w = (needed_slot / factor.max(0.05) as f32)
                         .min(base_col_w * 8.0)
                         .max(base_col_w);
@@ -127,12 +132,12 @@ impl PlainTimeGrid {
         self.plain_x.get(p).copied().unwrap_or_else(|| {
             let last_x = *self.plain_x.last().unwrap_or(&0.0);
             let extra = p.saturating_sub(self.plain_x.len().saturating_sub(1));
-            last_x + (extra as f32) * (*self.plain_w.last().unwrap_or(&24.0))
+            last_x + (extra as f32) * (*self.plain_w.last().unwrap_or(&15.5))
         })
     }
 
     fn plain_col_w(&self, p: usize) -> f32 {
-        self.plain_w.get(p).copied().unwrap_or_else(|| *self.plain_w.last().unwrap_or(&24.0))
+        self.plain_w.get(p).copied().unwrap_or_else(|| *self.plain_w.last().unwrap_or(&15.5))
     }
 }
 
@@ -162,15 +167,30 @@ pub fn render_tab_canvas(
     let zoom = options.zoom.clamp(0.6, 2.2);
     let row_h = 15.0 * zoom;
     let ruler_h = 28.0 * zoom;
-    let gutter_w = 66.0 * zoom;
     let track_header_h = 18.0 * zoom;
     let fx_row_h = 16.0 * zoom;
     let track_gap = 10.0 * zoom;
 
-    let normal_font = (options.fonts.normal_size * zoom).clamp(8.0, 28.0);
-    let small_font = (options.fonts.small_size * zoom).clamp(7.0, 22.0);
+    let normal_font = (options.active_normal_font() * zoom).clamp(8.0, 28.0);
+    let small_font = (options.active_small_font() * zoom).clamp(7.0, 22.0);
+    let h_pad = options.active_horizontal_padding();
 
-    let time_grid = PlainTimeGrid::build(&editor.song, zoom, normal_font);
+    let mut max_lbl_w = 10.0 * zoom;
+    for tr in &editor.song.tracks {
+        for vs in 0..(tr.string_count as usize) {
+            let ls = EditorState::visual_to_logical(tr, vs as isize);
+            let lbl = tr.string_label(ls);
+            let w = ui
+                .painter()
+                .layout_no_wrap(lbl, FontId::monospace(normal_font), Color32::WHITE)
+                .size()
+                .x;
+            max_lbl_w = max_lbl_w.max(w);
+        }
+    }
+    let gutter_w = (max_lbl_w + 14.0 * zoom).max(24.0 * zoom);
+
+    let time_grid = PlainTimeGrid::build(&editor.song, zoom, normal_font, h_pad);
 
     let bg_color = ThemeColors::c(colors.background);
     let line_color = ThemeColors::c(colors.lines);
@@ -274,6 +294,27 @@ pub fn render_tab_canvas(
     let mut hovered_note_tip: Option<(Rect, String)> = None;
     let mut secondary_click_track: Option<usize> = None;
 
+    // Convert vertical mouse-wheel scrolling into horizontal scrolling when mouse_wheel_vertical is false
+    let canvas_avail = ui.available_rect_before_wrap();
+    let pointer_in_canvas = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| canvas_avail.contains(p));
+    if !options.mouse_wheel_vertical && pointer_in_canvas {
+        ui.ctx().input_mut(|i| {
+            if !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift {
+                if i.smooth_scroll_delta.y.abs() > 0.0 && i.smooth_scroll_delta.x.abs() < 0.01 {
+                    i.smooth_scroll_delta.x = i.smooth_scroll_delta.y;
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                if i.raw_scroll_delta.y.abs() > 0.0 && i.raw_scroll_delta.x.abs() < 0.01 {
+                    i.raw_scroll_delta.x = i.raw_scroll_delta.y;
+                    i.raw_scroll_delta.y = 0.0;
+                }
+            }
+        });
+    }
+
     let scroll_out = scroll_area.show(ui, |ui| {
         let (alloc_rect, response) =
             ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click_and_drag());
@@ -316,7 +357,18 @@ pub fn render_tab_canvas(
 
         let hover_pos = ui.ctx().pointer_hover_pos();
 
-        // 2. Track Rows (string lines, notes, text, effects)
+        let bars = editor.song.sorted_bar_starts();
+        let ch_map = editor.song.compute_midi_channel_map();
+        let pointer_click = if response.clicked() {
+            response.interact_pointer_pos()
+        } else {
+            None
+        };
+        let mut clicked_mute_solo = false;
+        let mut toggle_mute: Option<usize> = None;
+        let mut toggle_solo: Option<usize> = None;
+
+        // 2. Track Rows (string lines, notes, text, effects, inline M/S + title)
         for tl in &layouts {
             let Some(tr) = editor.song.tracks.get(tl.track_idx) else { continue };
             let is_active_track = tl.track_idx == editor.cursor.track_idx;
@@ -343,10 +395,15 @@ pub fn render_tab_canvas(
                 );
             }
 
-            // Subtle beat subdivision lines
+            // Subtle beat subdivision lines aligned to note centers
             for plain_sp in vis_start_col..=vis_end_col {
-                if plain_sp % 4 == 0 && !editor.song.bar_lines.contains_key(&plain_sp) {
-                    let x = grid_origin_x + time_grid.plain_col_x(plain_sp);
+                let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
+                let bar_start = bars.iter().copied().rfind(|&b| b <= plain_sp).unwrap_or(0);
+                let pos_in_bar = plain_sp.saturating_sub(bar_start);
+                if !is_bar && pos_in_bar % 4 == 0 {
+                    let x = grid_origin_x
+                        + time_grid.plain_col_x(plain_sp)
+                        + time_grid.plain_col_w(plain_sp) * 0.5;
                     let top_y = origin.y + tl.string_ys.first().copied().unwrap_or(tl.y_top);
                     let bot_y = origin.y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom);
                     painter.line_segment(
@@ -589,19 +646,23 @@ pub fn render_tab_canvas(
                 }
             }
 
-            // Sticky track header title WITH opaque background mask so ATR labels scroll cleanly underneath
-            let hdr_x = (clip.left() + gutter_w + 8.0 * zoom).max(grid_origin_x + 4.0);
+            // Sticky track header: Mute + Solo icons | Track N · Instrument · Ch · Vol
+            let hdr_left = (clip.left() + gutter_w + 6.0 * zoom).max(grid_origin_x + 4.0);
             let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
-            let ch_map = editor.song.compute_midi_channel_map();
-            let ch_disp = ch_map.get(tl.track_idx).copied().unwrap_or(0) + 1;
-            let instr_name = crate::model::GM_INSTRUMENTS
-                .get(tr.clean_program as usize)
-                .copied()
-                .unwrap_or("Instrument");
+            let ch_zero = ch_map.get(tl.track_idx).copied().unwrap_or(0);
+            let ch_disp = ch_zero + 1;
+            let instr_name = if ch_zero == 9 || tr.is_drum {
+                crate::model::gm_drum_kit_name(tr.clean_program).unwrap_or("Drum Kit")
+            } else {
+                crate::model::GM_INSTRUMENTS
+                    .get(tr.clean_program as usize)
+                    .copied()
+                    .unwrap_or("Instrument")
+            };
             let hdr_text = format!(
                 "Track {} · {} · Ch {} · Vol {}{}{}",
                 tl.track_idx + 1,
-                if tr.is_drum { "Drum Kit" } else { instr_name },
+                instr_name,
                 ch_disp,
                 tr.volume,
                 if tr.ui_muted { " [MUTED]" } else { "" },
@@ -613,16 +674,114 @@ pub fn render_tab_canvas(
                 ThemeColors::ca(colors.tuning_text, 175)
             };
             let hdr_galley = painter.layout_no_wrap(hdr_text, FontId::proportional(small_font), hdr_color);
-            let hdr_bg = Rect::from_min_size(
-                Pos2::new(hdr_x - 4.0 * zoom, origin.y + tl.y_top),
-                Vec2::new(hdr_galley.size().x + 10.0 * zoom, track_header_h),
+
+            let btn_w = 16.0 * zoom;
+            let btn_h = 13.5 * zoom;
+            let btn_gap = 3.0 * zoom;
+            let div_gap = 5.0 * zoom;
+            let m_rect = Rect::from_center_size(Pos2::new(hdr_left + btn_w * 0.5, hdr_y), Vec2::new(btn_w, btn_h));
+            let s_rect = Rect::from_center_size(
+                Pos2::new(m_rect.right() + btn_gap + btn_w * 0.5, hdr_y),
+                Vec2::new(btn_w, btn_h),
+            );
+            let div_x = s_rect.right() + div_gap;
+            let text_x = div_x + div_gap;
+
+            let hdr_bg = Rect::from_min_max(
+                Pos2::new(hdr_left - 4.0 * zoom, origin.y + tl.y_top),
+                Pos2::new(text_x + hdr_galley.size().x + 6.0 * zoom, origin.y + tl.y_top + track_header_h),
             );
             painter.rect_filled(hdr_bg, CornerRadius::ZERO, bg_color);
+
+            let m_bg = if tr.ui_muted {
+                [185, 65, 65]
+            } else {
+                colors.chrome_surface
+            };
+            painter.rect_filled(m_rect, CornerRadius::same(2), ThemeColors::c(m_bg));
+            painter.text(
+                m_rect.center(),
+                Align2::CENTER_CENTER,
+                icon::SPEAKER_SLASH,
+                FontId::proportional((small_font * 1.05).max(9.0)),
+                if tr.ui_muted { Color32::WHITE } else { chrome_fg },
+            );
+
+            let s_bg = if tr.ui_solo {
+                [200, 145, 35]
+            } else {
+                colors.chrome_surface
+            };
+            painter.rect_filled(s_rect, CornerRadius::same(2), ThemeColors::c(s_bg));
+            painter.text(
+                s_rect.center(),
+                Align2::CENTER_CENTER,
+                icon::HEADPHONES,
+                FontId::proportional((small_font * 1.05).max(9.0)),
+                if tr.ui_solo { Color32::WHITE } else { chrome_fg },
+            );
+
+            painter.line_segment(
+                [
+                    Pos2::new(div_x, hdr_y - 5.5 * zoom),
+                    Pos2::new(div_x, hdr_y + 5.5 * zoom),
+                ],
+                Stroke::new(1.0_f32, chrome_border),
+            );
+
             painter.galley(
-                Pos2::new(hdr_x, hdr_y - hdr_galley.size().y * 0.5),
+                Pos2::new(text_x, hdr_y - hdr_galley.size().y * 0.5),
                 hdr_galley,
                 hdr_color,
             );
+
+            if hdr_y >= clip.top() + ruler_h && hdr_y <= clip.bottom() {
+                if let Some(hp) = hover_pos {
+                    if hp.x >= clip.left() + gutter_w {
+                        if m_rect.expand(1.5).contains(hp) {
+                            hovered_note_tip = Some((
+                                m_rect,
+                                if tr.ui_muted {
+                                    "Unmute Track".to_string()
+                                } else {
+                                    "Mute Track".to_string()
+                                },
+                            ));
+                        } else if s_rect.expand(1.5).contains(hp) {
+                            hovered_note_tip = Some((
+                                s_rect,
+                                if tr.ui_solo {
+                                    "Unsolo Track".to_string()
+                                } else {
+                                    "Solo Track".to_string()
+                                },
+                            ));
+                        }
+                    }
+                }
+                if let Some(p) = pointer_click {
+                    if p.x >= clip.left() + gutter_w && p.y >= clip.top() + ruler_h {
+                        if m_rect.expand(2.0).contains(p) {
+                            toggle_mute = Some(tl.track_idx);
+                            clicked_mute_solo = true;
+                        } else if s_rect.expand(2.0).contains(p) {
+                            toggle_solo = Some(tl.track_idx);
+                            clicked_mute_solo = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ti) = toggle_mute {
+            if let Some(tr) = editor.song.tracks.get_mut(ti) {
+                tr.ui_muted = !tr.ui_muted;
+            }
+        }
+        if let Some(ti) = toggle_solo {
+            if let Some(tr) = editor.song.tracks.get_mut(ti) {
+                tr.ui_solo = !tr.ui_solo;
+            }
         }
 
         // 3. Editing Cursor Box
@@ -680,15 +839,19 @@ pub fn render_tab_canvas(
             Stroke::new(1.0_f32, chrome_border),
         );
 
-        let bars = editor.song.sorted_bar_starts();
         for plain_sp in vis_start_col..=vis_end_col {
-            let x = grid_origin_x + time_grid.plain_col_x(plain_sp);
-            if x < clip.left() + gutter_w - 2.0 || x > clip.right() + 2.0 {
+            let col_x = grid_origin_x + time_grid.plain_col_x(plain_sp);
+            let col_w = time_grid.plain_col_w(plain_sp);
+            let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
+            let bar_start = bars.iter().copied().rfind(|&b| b <= plain_sp).unwrap_or(0);
+            let pos_in_bar = plain_sp.saturating_sub(bar_start);
+            let is_beat = pos_in_bar % 4 == 0;
+            let is_eighth = pos_in_bar % 2 == 0;
+
+            let tick_x = if is_bar { col_x } else { col_x + col_w * 0.5 };
+            if tick_x < clip.left() + gutter_w - 2.0 || tick_x > clip.right() + 2.0 {
                 continue;
             }
-            let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
-            let is_beat = plain_sp % 4 == 0;
-            let is_eighth = plain_sp % 2 == 0;
 
             let (tick_h, tick_color, tick_w) = if is_bar {
                 (ruler_h - 3.0, bar_color, 1.3_f32)
@@ -702,8 +865,8 @@ pub fn render_tab_canvas(
 
             painter.line_segment(
                 [
-                    Pos2::new(x, ruler_rect.bottom() - tick_h),
-                    Pos2::new(x, ruler_rect.bottom()),
+                    Pos2::new(tick_x, ruler_rect.bottom() - tick_h),
+                    Pos2::new(tick_x, ruler_rect.bottom()),
                 ],
                 Stroke::new(tick_w, tick_color),
             );
@@ -711,7 +874,7 @@ pub fn render_tab_canvas(
             if is_bar && plain_sp < editor.song.plain_space_count {
                 if let Some(b_idx) = bars.iter().position(|&b| b == plain_sp) {
                     painter.text(
-                        Pos2::new(x + 4.0, ruler_rect.top() + ruler_h * 0.36),
+                        Pos2::new(col_x + 4.0, ruler_rect.top() + ruler_h * 0.36),
                         Align2::LEFT_CENTER,
                         format!("{}", b_idx + 1),
                         FontId::monospace(small_font),
@@ -757,7 +920,6 @@ pub fn render_tab_canvas(
             Pos2::new(gutter_x, clip.top() + ruler_h),
             Pos2::new(gutter_x + gutter_w, clip.bottom()),
         );
-        let mut clicked_mute_solo = false;
         let mut select_track_click: Option<usize> = None;
 
         if clip.intersects(gutter_rect) {
@@ -770,14 +932,8 @@ pub fn render_tab_canvas(
                 Stroke::new(1.2_f32, bar_color),
             );
 
-            let pointer_click = if response.clicked() {
-                response.interact_pointer_pos()
-            } else {
-                None
-            };
-
             for tl in &layouts {
-                let Some(tr) = editor.song.tracks.get_mut(tl.track_idx) else { continue };
+                let Some(tr) = editor.song.tracks.get(tl.track_idx) else { continue };
                 let is_active = tl.track_idx == editor.cursor.track_idx;
                 if is_active {
                     let stripe = Rect::from_min_max(
@@ -789,80 +945,13 @@ pub fn render_tab_canvas(
                     }
                 }
 
-                let hy = origin.y + tl.y_top + track_header_h * 0.5;
-                if hy >= ruler_rect.bottom() && hy <= clip.bottom() {
-                    let m_rect = Rect::from_center_size(
-                        Pos2::new(gutter_x + gutter_w * 0.5 - 10.5 * zoom, hy),
-                        Vec2::new(17.0 * zoom, 14.0 * zoom),
-                    );
-                    let s_rect = Rect::from_center_size(
-                        Pos2::new(gutter_x + gutter_w * 0.5 + 10.5 * zoom, hy),
-                        Vec2::new(17.0 * zoom, 14.0 * zoom),
-                    );
-                    let m_bg = if tr.ui_muted {
-                        [185, 65, 65]
-                    } else {
-                        colors.chrome_surface
-                    };
-                    painter.rect_filled(m_rect, CornerRadius::same(2), ThemeColors::c(m_bg));
-                    painter.text(
-                        m_rect.center(),
-                        Align2::CENTER_CENTER,
-                        icon::SPEAKER_SLASH,
-                        FontId::proportional((small_font * 1.08).max(9.0)),
-                        if tr.ui_muted { Color32::WHITE } else { chrome_fg },
-                    );
-
-                    let s_bg = if tr.ui_solo {
-                        [200, 145, 35]
-                    } else {
-                        colors.chrome_surface
-                    };
-                    painter.rect_filled(s_rect, CornerRadius::same(2), ThemeColors::c(s_bg));
-                    painter.text(
-                        s_rect.center(),
-                        Align2::CENTER_CENTER,
-                        icon::HEADPHONES,
-                        FontId::proportional((small_font * 1.08).max(9.0)),
-                        if tr.ui_solo { Color32::WHITE } else { chrome_fg },
-                    );
-
-                    if let Some(hp) = hover_pos {
-                        if m_rect.expand(1.5).contains(hp) {
-                            hovered_note_tip = Some((
-                                m_rect,
-                                if tr.ui_muted {
-                                    "Unmute Track".to_string()
-                                } else {
-                                    "Mute Track".to_string()
-                                },
-                            ));
-                        } else if s_rect.expand(1.5).contains(hp) {
-                            hovered_note_tip = Some((
-                                s_rect,
-                                if tr.ui_solo {
-                                    "Unsolo Track".to_string()
-                                } else {
-                                    "Solo Track".to_string()
-                                },
-                            ));
-                        }
-                    }
-
-                    if let Some(p) = pointer_click {
-                        if m_rect.expand(2.0).contains(p) {
-                            tr.ui_muted = !tr.ui_muted;
-                            clicked_mute_solo = true;
-                        } else if s_rect.expand(2.0).contains(p) {
-                            tr.ui_solo = !tr.ui_solo;
-                            clicked_mute_solo = true;
-                        } else if p.x <= gutter_rect.right()
-                            && p.y >= origin.y + tl.y_top
-                            && p.y <= origin.y + tl.y_bottom
-                        {
-                            select_track_click = Some(tl.track_idx);
-                            clicked_mute_solo = true;
-                        }
+                if let Some(p) = pointer_click {
+                    if p.x <= gutter_rect.right()
+                        && p.y >= (origin.y + tl.y_top).max(ruler_rect.bottom())
+                        && p.y <= origin.y + tl.y_bottom
+                    {
+                        select_track_click = Some(tl.track_idx);
+                        clicked_mute_solo = true;
                     }
                 }
 
@@ -1037,10 +1126,7 @@ pub fn render_tab_canvas(
                         row_h,
                         gutter_rect.right(),
                     ) {
-                        if vs == -99 {
-                            editor.set_cursor(ti, sp, 0);
-                            action = CanvasAction::OpenTrackEffects;
-                        } else if shift {
+                        if shift {
                             let anchor = editor
                                 .selection_anchor
                                 .unwrap_or((editor.cursor.track_idx, editor.cursor.space_idx));
@@ -1144,7 +1230,7 @@ fn draw_selection_overlay(
     }
 }
 
-/// Returns `(track_idx, space_idx, visual_string)` where `visual_string == -99` means track effects row.
+/// Returns `(track_idx, space_idx, visual_string)`. Left-clicking the track effects row is ignored.
 fn hit_test_grid(
     pos: Pos2,
     song: &Song,
@@ -1175,7 +1261,7 @@ fn hit_test_grid(
             .unwrap_or_else(|| tl.spaces.len().saturating_sub(1));
 
         if (rel_y - tl.fx_y).abs() <= row_h * 0.6 {
-            return Some((tl.track_idx, sp, -99));
+            return None;
         }
         if let Some(ty) = tl.top_text_y {
             if (rel_y - ty).abs() <= row_h * 0.5 {

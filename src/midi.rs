@@ -22,6 +22,16 @@ enum ActiveOutput {
     Pipe(File),
 }
 
+#[cfg(target_os = "windows")]
+fn wait_rsynth_pipe_ready(timeout_ms: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+    let wide: Vec<u16> = "\\\\.\\pipe\\rsynth-midi\0".encode_utf16().collect();
+    unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) != 0 }
+}
+
 pub fn probe_rsynth_pipe() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -121,27 +131,59 @@ impl MidiEngine {
     pub fn open_port(&mut self, preferred_name: &str) -> Result<String, String> {
         self.stop();
 
+        // Keep an already-open rSynth Direct Link pipe handle across play/stop cycles
+        if preferred_name == RSYNTH_PIPE_PORT_NAME {
+            let already_pipe = self
+                .conn
+                .lock()
+                .map(|guard| matches!(guard.as_ref(), Some(ActiveOutput::Pipe(_))))
+                .unwrap_or(false);
+            if already_pipe {
+                self.selected_port_name = RSYNTH_PIPE_PORT_NAME.to_string();
+                return Ok(RSYNTH_PIPE_PORT_NAME.to_string());
+            }
+        }
+
         if let Ok(mut guard) = self.conn.lock() {
-            if let Some(ActiveOutput::Midir(old)) = guard.take() {
-                old.close();
+            if let Some(old) = guard.take() {
+                if let ActiveOutput::Midir(conn) = old {
+                    conn.close();
+                }
             }
         }
         self.selected_port_name.clear();
 
         if preferred_name == RSYNTH_PIPE_PORT_NAME {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(RSYNTH_PIPE_PATH)
-                .map_err(|e| {
-                    format!(
-                        "Could not connect to {RSYNTH_PIPE_PORT_NAME} ({RSYNTH_PIPE_PATH}): {e}. Start rSynth first."
-                    )
-                })?;
-            if let Ok(mut guard) = self.conn.lock() {
-                *guard = Some(ActiveOutput::Pipe(file));
+            let mut last_err = None;
+            for attempt in 0..6 {
+                match OpenOptions::new().write(true).open(RSYNTH_PIPE_PATH) {
+                    Ok(file) => {
+                        if let Ok(mut guard) = self.conn.lock() {
+                            *guard = Some(ActiveOutput::Pipe(file));
+                        }
+                        self.selected_port_name = RSYNTH_PIPE_PORT_NAME.to_string();
+                        return Ok(RSYNTH_PIPE_PORT_NAME.to_string());
+                    }
+                    Err(e) => {
+                        let is_busy = e.raw_os_error() == Some(231)
+                            || e.kind() == std::io::ErrorKind::WouldBlock;
+                        last_err = Some(e);
+                        if is_busy && attempt < 5 {
+                            #[cfg(target_os = "windows")]
+                            let _ = wait_rsynth_pipe_ready(150);
+                            thread::sleep(Duration::from_millis(12));
+                            continue;
+                        }
+                        break;
+                    }
+                }
             }
-            self.selected_port_name = RSYNTH_PIPE_PORT_NAME.to_string();
-            return Ok(RSYNTH_PIPE_PORT_NAME.to_string());
+            let err_desc = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string());
+            return Err(format!(
+                "Could not connect to {RSYNTH_PIPE_PORT_NAME} ({RSYNTH_PIPE_PATH}): {err_desc}. Start rSynth first."
+            ));
         }
 
         let midi_out = MidiOutput::new("Rabit")

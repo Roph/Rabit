@@ -58,6 +58,22 @@ pub struct Theme {
     pub name: String,
     pub built_in: bool,
     pub colors: ThemeColors,
+    #[serde(default = "default_font_normal")]
+    pub font_normal_size: f32,
+    #[serde(default = "default_font_small")]
+    pub font_small_size: f32,
+    #[serde(default = "default_horizontal_padding")]
+    pub horizontal_padding: f32,
+}
+
+fn default_font_normal() -> f32 {
+    13.0
+}
+fn default_font_small() -> f32 {
+    10.5
+}
+fn default_horizontal_padding() -> f32 {
+    4.5
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,8 +94,8 @@ pub struct FontSettings {
 impl Default for FontSettings {
     fn default() -> Self {
         Self {
-            normal_size: 13.0,
-            small_size: 10.5,
+            normal_size: default_font_normal(),
+            small_size: default_font_small(),
         }
     }
 }
@@ -152,6 +168,9 @@ pub fn builtin_themes() -> Vec<Theme> {
         Theme {
             name: "rSynth Dark".to_string(),
             built_in: true,
+            font_normal_size: 13.0,
+            font_small_size: 10.5,
+            horizontal_padding: 4.5,
             colors: ThemeColors {
                 background: [0x08, 0x1A, 0x24],
                 lines: [0x26, 0x52, 0x6B],
@@ -172,6 +191,9 @@ pub fn builtin_themes() -> Vec<Theme> {
         Theme {
             name: "Midnight Studio".to_string(),
             built_in: true,
+            font_normal_size: 13.0,
+            font_small_size: 10.5,
+            horizontal_padding: 4.5,
             colors: ThemeColors {
                 background: [0x0F, 0x13, 0x1A],
                 lines: [0x2A, 0x36, 0x4A],
@@ -192,6 +214,9 @@ pub fn builtin_themes() -> Vec<Theme> {
         Theme {
             name: "Classic TabIt Light".to_string(),
             built_in: true,
+            font_normal_size: 13.0,
+            font_small_size: 10.5,
+            horizontal_padding: 4.5,
             colors: ThemeColors {
                 background: [0xFF, 0xFF, 0xFF],
                 lines: [0xB8, 0xBF, 0xC9],
@@ -259,12 +284,32 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 impl AppOptions {
+    pub fn active_theme(&self) -> Option<&Theme> {
+        self.themes.iter().find(|t| t.name == self.active_theme_name)
+    }
+
     pub fn active_colors(&self) -> ThemeColors {
-        self.themes
-            .iter()
-            .find(|t| t.name == self.active_theme_name)
+        self.active_theme()
             .map(|t| t.colors.clone())
             .unwrap_or_else(|| builtin_themes()[0].colors.clone())
+    }
+
+    pub fn active_normal_font(&self) -> f32 {
+        self.active_theme()
+            .map_or(self.fonts.normal_size, |t| t.font_normal_size)
+            .clamp(9.0, 20.0)
+    }
+
+    pub fn active_small_font(&self) -> f32 {
+        self.active_theme()
+            .map_or(self.fonts.small_size, |t| t.font_small_size)
+            .clamp(8.0, 16.0)
+    }
+
+    pub fn active_horizontal_padding(&self) -> f32 {
+        self.active_theme()
+            .map_or(default_horizontal_padding(), |t| t.horizontal_padding)
+            .clamp(0.0, 20.0)
     }
 
     pub fn app_data_dir() -> Option<PathBuf> {

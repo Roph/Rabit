@@ -712,3 +712,23 @@ pub const GM_DRUM_KEYS: &[(u8, &str)] = &[
     (77, "Low Wood Block"), (78, "Mute Cuica"), (79, "Open Cuica"),
     (80, "Mute Triangle"), (81, "Open Triangle"),
 ];
+
+pub const GM_DRUM_KITS: &[(u8, &str)] = &[
+    (0, "Standard Kit"),
+    (1, "Standard 2 Kit"),
+    (8, "Room Kit"),
+    (16, "Power Kit"),
+    (24, "Electronic Kit"),
+    (25, "TR-808 Kit"),
+    (32, "Jazz Kit"),
+    (40, "Brush Kit"),
+    (48, "Orchestra Kit"),
+    (56, "SFX Kit"),
+];
+
+pub fn gm_drum_kit_name(program: u8) -> Option<&'static str> {
+    GM_DRUM_KITS
+        .iter()
+        .find(|&&(p, _)| p == program)
+        .map(|&(_, name)| name)
+}

@@ -278,23 +278,172 @@ impl RabitApp {
     }
 
     fn open_track_effects(&mut self, quick_last: bool) {
-        let fx_id = if quick_last {
-            self.editor.last_track_fx_id.unwrap_or(track_fx::VOLUME)
+        let ti = self.editor.cursor.track_idx;
+        let sp = self.editor.cursor.space_idx;
+
+        let mut tempo_val = self.editor.song.initial_tempo.clamp(30, 500);
+        let (
+            mut prog_val,
+            mut let_ring,
+            mut use_bank,
+            mut bank_val,
+            mut vol_val,
+            mut pb_val,
+            mut mod_val,
+            mut pan_val,
+            mut reverb_val,
+            mut chorus_val,
+        ) = if let Some(tr) = self.editor.song.tracks.get(ti) {
+            (
+                tr.clean_program,
+                !tr.dont_let_ring,
+                false,
+                tr.midi_bank,
+                tr.volume,
+                tr.pitch_bend,
+                tr.modulation,
+                tr.pan,
+                tr.reverb,
+                tr.chorus,
+            )
         } else {
-            track_fx::VOLUME
+            (27, true, false, 0, 96, 0, 0, 64, 0, 0)
         };
-        let tr_opt = self.editor.current_track();
+
+        let mut en_tempo = false;
+        let mut en_instr = false;
+        let mut en_volume = false;
+        let mut stroke_down = false;
+        let mut stroke_up = false;
+        let mut en_pitch_bend = false;
+        let mut en_modulation = false;
+        let mut en_pan = false;
+        let mut en_reverb = false;
+        let mut en_chorus = false;
+
+        if let Some(tr) = self.editor.song.tracks.get(ti) {
+            for (&eff_sp, list) in tr.track_effects.range(..=sp) {
+                for fx in list {
+                    match fx.id {
+                        track_fx::TEMPO => {
+                            tempo_val = fx.value.clamp(30, 500);
+                            if eff_sp == sp {
+                                en_tempo = true;
+                            }
+                        }
+                        track_fx::INSTRUMENT => {
+                            use_bank = (fx.value & 0x8000) != 0;
+                            bank_val = ((fx.value >> 8) & 0x7F) as u8;
+                            let_ring = (fx.value & 0x80) == 0;
+                            prog_val = (fx.value & 0x7F) as u8;
+                            if eff_sp == sp {
+                                en_instr = true;
+                            }
+                        }
+                        track_fx::VOLUME => {
+                            vol_val = (fx.value as u8).min(127);
+                            if eff_sp == sp {
+                                en_volume = true;
+                            }
+                        }
+                        track_fx::STROKE_DOWN if eff_sp == sp => {
+                            stroke_down = true;
+                            stroke_up = false;
+                        }
+                        track_fx::STROKE_UP if eff_sp == sp => {
+                            stroke_up = true;
+                            stroke_down = false;
+                        }
+                        track_fx::PITCH_BEND => {
+                            pb_val = (fx.value as i16).clamp(-2400, 2400);
+                            if eff_sp == sp {
+                                en_pitch_bend = true;
+                            }
+                        }
+                        track_fx::MODULATION => {
+                            mod_val = (fx.value as u8).min(127);
+                            if eff_sp == sp {
+                                en_modulation = true;
+                            }
+                        }
+                        track_fx::PAN => {
+                            pan_val = (fx.value as u8).min(127);
+                            if eff_sp == sp {
+                                en_pan = true;
+                            }
+                        }
+                        track_fx::REVERB => {
+                            reverb_val = (fx.value as u8).min(127);
+                            if eff_sp == sp {
+                                en_reverb = true;
+                            }
+                        }
+                        track_fx::CHORUS => {
+                            chorus_val = (fx.value as u8).min(127);
+                            if eff_sp == sp {
+                                en_chorus = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if quick_last
+            && !(en_tempo
+                || en_instr
+                || en_volume
+                || stroke_down
+                || stroke_up
+                || en_pitch_bend
+                || en_modulation
+                || en_pan
+                || en_reverb
+                || en_chorus)
+        {
+            match self.editor.last_track_fx_id.unwrap_or(track_fx::VOLUME) {
+                track_fx::TEMPO => en_tempo = true,
+                track_fx::INSTRUMENT => en_instr = true,
+                track_fx::VOLUME => en_volume = true,
+                track_fx::STROKE_DOWN => stroke_down = true,
+                track_fx::STROKE_UP => stroke_up = true,
+                track_fx::PITCH_BEND => en_pitch_bend = true,
+                track_fx::MODULATION => en_modulation = true,
+                track_fx::PAN => en_pan = true,
+                track_fx::REVERB => en_reverb = true,
+                track_fx::CHORUS => en_chorus = true,
+                _ => en_volume = true,
+            }
+        }
+
         self.dialog = ActiveDialog::TrackEffects {
-            track_idx: self.editor.cursor.track_idx,
-            space_idx: self.editor.cursor.space_idx,
-            selected_fx_id: fx_id,
-            tempo_val: self.editor.song.initial_tempo.clamp(30, 500),
-            prog_val: tr_opt.map_or(27, |t| t.clean_program),
-            bank_val: tr_opt.map_or(0, |t| t.midi_bank),
-            use_bank: false,
-            dont_ring: tr_opt.is_some_and(|t| t.dont_let_ring),
-            byte_val: tr_opt.map_or(96, |t| t.volume),
-            pb_val: 0,
+            track_idx: ti,
+            space_idx: sp,
+            en_tempo,
+            tempo_val,
+            tap_open: false,
+            last_tap: None,
+            tap_intervals: Vec::new(),
+            en_instr,
+            prog_val,
+            let_ring,
+            use_bank,
+            bank_val,
+            en_volume,
+            vol_val,
+            stroke_down,
+            stroke_up,
+            en_pitch_bend,
+            pb_val,
+            en_modulation,
+            mod_val,
+            en_pan,
+            pan_val,
+            en_reverb,
+            reverb_val,
+            en_chorus,
+            chorus_val,
         };
     }
 
@@ -391,18 +540,39 @@ impl RabitApp {
             return;
         }
 
-        let zoom_delta = ctx.input(|i| i.zoom_delta());
-        if zoom_delta > 1.001 {
-            self.step_zoom(1);
-        } else if zoom_delta < 0.999 {
-            self.step_zoom(-1);
-        }
-
         let events = ctx.input(|i| i.events.clone());
         let mods = ctx.input(|i| i.modifiers);
         let ctrl = mods.ctrl || mods.command;
         let shift = mods.shift;
         let alt = mods.alt;
+
+        // Discrete Ctrl+MouseWheel zoom: strictly 1 ±5% step per physical wheel event
+        // (avoids egui's multi-frame smoothed zoom_delta() jumping multiple steps).
+        let mut wheel_zoom_steps = 0_i32;
+        for ev in &events {
+            match ev {
+                Event::MouseWheel {
+                    delta, modifiers, ..
+                } if modifiers.ctrl || modifiers.command => {
+                    if delta.y > 0.0 {
+                        wheel_zoom_steps += 1;
+                    } else if delta.y < 0.0 {
+                        wheel_zoom_steps -= 1;
+                    }
+                }
+                Event::Zoom(factor) => {
+                    if *factor > 1.02 {
+                        wheel_zoom_steps += 1;
+                    } else if *factor < 0.98 {
+                        wheel_zoom_steps -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wheel_zoom_steps != 0 {
+            self.step_zoom(wheel_zoom_steps);
+        }
 
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             self.start_play(true);
@@ -479,12 +649,7 @@ impl RabitApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::A)) {
-                self.editor.select_all_tracks = !self.editor.select_all_tracks;
-                self.editor.status_notice = Some(if self.editor.select_all_tracks {
-                    "Selection Mode: All Tracks".to_string()
-                } else {
-                    "Selection Mode: Current Track".to_string()
-                });
+                self.open_track_properties(self.editor.cursor.track_idx);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::G)) {
@@ -557,8 +722,13 @@ impl RabitApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::PageDown)) {
-            self.editor.move_cursor_bar(1, shift);
-            self.scroll.scroll_to_cursor = true;
+            if shift && self.editor.selection.is_some() && !self.editor.select_all_tracks {
+                self.editor.select_all_tracks = true;
+                self.editor.status_notice = Some("Selection Mode: All Tracks".to_string());
+            } else {
+                self.editor.move_cursor_bar(1, shift);
+                self.scroll.scroll_to_cursor = true;
+            }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Home)) {
@@ -658,7 +828,7 @@ impl RabitApp {
         }
     }
 
-    fn render_menus(&mut self, ui: &mut egui::Ui, ctx: &Context, icon_fg: Color32, text_fg: Color32) {
+    fn render_menus(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         ui.menu_button("File", |ui| {
             if ui.button("New Song... (Ctrl+N)").clicked() {
                 self.dialog = ActiveDialog::NewSong {
@@ -728,7 +898,7 @@ impl RabitApp {
             ui.separator();
             if ui.button("Options...").clicked() {
                 self.dialog = ActiveDialog::Options {
-                    tab: OptionsTab::Colors,
+                    tab: OptionsTab::General,
                     draft: self.options.clone(),
                     new_theme_name: String::new(),
                 };
@@ -763,10 +933,16 @@ impl RabitApp {
                 ui.close_menu();
             }
             ui.separator();
+            let can_sel_all = self.editor.selection.is_some() && !self.editor.select_all_tracks;
             if ui
-                .checkbox(&mut self.editor.select_all_tracks, "Select All Tracks (Ctrl+A)")
+                .add_enabled(
+                    can_sel_all,
+                    egui::Button::new("Select All Tracks (Shift+PgDn)"),
+                )
                 .clicked()
             {
+                self.editor.select_all_tracks = true;
+                self.editor.status_notice = Some("Selection Mode: All Tracks".to_string());
                 ui.close_menu();
             }
             if ui
@@ -931,7 +1107,7 @@ impl RabitApp {
         });
 
         ui.menu_button("Track", |ui| {
-            if ui.button("Track Properties...").clicked() {
+            if ui.button("Track Properties... (Ctrl+A)").clicked() {
                 self.open_track_properties(self.editor.cursor.track_idx);
                 ui.close_menu();
             }
@@ -946,22 +1122,6 @@ impl RabitApp {
             }
             if ui.button("Move / Delete Tracks...").clicked() {
                 self.dialog = ActiveDialog::MoveTracks;
-                ui.close_menu();
-            }
-        });
-
-        ui.menu_button("Help", |ui| {
-            if ui
-                .button(icon_menu_text(
-                    icon::QUESTION,
-                    "Keyboard Shortcuts & Effects Guide...",
-                    icon_fg,
-                    text_fg,
-                    13.0,
-                ))
-                .clicked()
-            {
-                self.dialog = ActiveDialog::HelpShortcuts;
                 ui.close_menu();
             }
         });
@@ -1103,7 +1263,7 @@ impl eframe::App for RabitApp {
                             );
                             ui.spacing_mut().button_padding = Vec2::new(11.0, 5.0);
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            self.render_menus(ui, ctx, icon_fg, text_fg);
+                            self.render_menus(ui, ctx);
                         });
                         let menus_right_x = menu_scope.response.rect.right();
 
@@ -1923,6 +2083,7 @@ impl eframe::App for RabitApp {
             &mut self.options,
             &mut self.midi,
             &mut self.scroll,
+            self.logo_tex.as_ref(),
         );
         match exit_decision {
             ExitDialogDecision::None => {}
