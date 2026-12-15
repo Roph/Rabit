@@ -776,7 +776,7 @@ impl RabitApp {
             fade_pan: false,
             fade_modulation: false,
             fade_reverb: false,
-            fade_chorus: true,
+            fade_chorus: false,
             fade_pitch_bend: false,
             from_val: 0,
             to_val: 127,
@@ -788,12 +788,27 @@ impl RabitApp {
 
     fn start_play(&mut self, current_track_only: bool) {
         let doc = self.current_doc();
-        let doc_id = doc.id;
-        let start_pos = (doc.editor.cursor.track_idx, doc.editor.cursor.space_idx);
         let start_plain = doc
             .editor
             .current_track()
             .map_or(0, |t| t.track_space_to_plain(doc.editor.cursor.space_idx));
+        self.start_play_at(current_track_only, start_plain, false);
+    }
+
+    fn start_play_at(
+        &mut self,
+        current_track_only: bool,
+        start_plain: usize,
+        preserve_start_pos: bool,
+    ) {
+        let doc = self.current_doc();
+        let doc_id = doc.id;
+        let start_pos = if preserve_start_pos {
+            self.playback_start_pos
+                .unwrap_or((doc.editor.cursor.track_idx, doc.editor.cursor.space_idx))
+        } else {
+            (doc.editor.cursor.track_idx, doc.editor.cursor.space_idx)
+        };
         let only = if current_track_only {
             Some(doc.editor.cursor.track_idx)
         } else {
@@ -813,6 +828,7 @@ impl RabitApp {
                 self.playback_mode_all = Some(!current_track_only);
                 self.playback_start_pos = Some(start_pos);
                 self.was_playing = true;
+                self.tabs[self.active_tab].scroll.last_followed_playhead = None;
             }
             Err(e) => {
                 self.playback_tab_id = None;
@@ -862,6 +878,7 @@ impl RabitApp {
     fn toggle_metronome(&mut self) {
         self.options.metronome_enabled = !self.options.metronome_enabled;
         self.options.save();
+        self.midi.update_metronome(&self.options);
     }
 
     fn set_zoom_pct(&mut self, pct: i32) {
@@ -1032,6 +1049,15 @@ impl RabitApp {
             }
             if ctx.input(|i| i.key_pressed(Key::G)) {
                 self.dialog = ActiveDialog::GoToBar { bar: 1 };
+                return;
+            }
+            let pressed_hash = ctx.input(|i| {
+                (i.key_pressed(Key::Num3) && shift)
+                    || (i.key_pressed(Key::Quote) && !shift)
+                    || (i.key_pressed(Key::Backslash) && !shift)
+            }) || events.iter().any(|ev| matches!(ev, Event::Text(t) if t == "#"));
+            if pressed_hash {
+                self.dialog = ActiveDialog::TimeAtCursor;
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Backspace)) {
@@ -1211,7 +1237,18 @@ impl RabitApp {
                     } else if ch == '[' {
                         self.current_editor_mut().toggle_open_repeat();
                     } else if ch == ']' {
-                        self.dialog = ActiveDialog::RepeatClose { count: 2 };
+                        let init_cnt = {
+                            let ed = self.current_editor();
+                            let plain = ed
+                                .current_track()
+                                .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                            ed.song
+                                .bar_lines
+                                .get(&plain)
+                                .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
+                                .map_or(1, |b| b.repeat_count)
+                        };
+                        self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
                     } else if let Some(eff_code) = string_effect_from_char(ch) {
                         self.current_editor_mut().toggle_string_effect(eff_code);
                     }
@@ -1275,10 +1312,13 @@ impl RabitApp {
             }
             ui.separator();
             if ui.button("Export Standard MIDI (.mid)...").clicked() {
+                let default_file_name = default_midi_export_name(self.current_doc());
                 self.dialog = ActiveDialog::ExportMidi {
                     all_tracks: true,
                     include_muted: true,
                     include_bank_selects: self.options.enable_bank_selection,
+                    include_repeats: true,
+                    default_file_name,
                 };
                 ui.close_menu();
             }
@@ -1492,7 +1532,18 @@ impl RabitApp {
                 ui.close_menu();
             }
             if ui.button("Repeat Close (])...").clicked() {
-                self.dialog = ActiveDialog::RepeatClose { count: 2 };
+                let init_cnt = {
+                    let ed = self.current_editor();
+                    let plain = ed
+                        .current_track()
+                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                    ed.song
+                        .bar_lines
+                        .get(&plain)
+                        .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
+                        .map_or(1, |b| b.repeat_count)
+                };
+                self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
                 ui.close_menu();
             }
             let has_selection = self.current_editor().selection.is_some();
@@ -1523,7 +1574,7 @@ impl RabitApp {
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Time at Cursor...").clicked() {
+            if ui.button("Time at Cursor... (Ctrl+#)").clicked() {
                 self.dialog = ActiveDialog::TimeAtCursor;
                 ui.close_menu();
             }
@@ -2764,23 +2815,23 @@ impl eframe::App for RabitApp {
                         self.options.save();
                     }
 
-                    let ignore_rep = self.current_editor().ignore_repeats_on_playback;
-                    let rep_tip = if ignore_rep {
-                        "Ignore Repeats During Playback: On (click to play repeats)"
+                    let play_repeats = !self.current_editor().ignore_repeats_on_playback;
+                    let rep_tip = if play_repeats {
+                        "Playing repeats"
                     } else {
-                        "Ignore Repeats During Playback: Off (click to skip repeats)"
+                        "Ignoring repeats"
                     };
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
                         true,
-                        ignore_rep,
+                        play_repeats,
                         surface,
                         accent_c,
                         accent_c,
                         rep_tip,
                         |p, rect, _| {
-                            let col = if ignore_rep {
+                            let col = if play_repeats {
                                 ThemeColors::contrast_fg(colors.accent)
                             } else {
                                 icon_fg
@@ -2823,17 +2874,43 @@ impl eframe::App for RabitApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let mut open_time_dialog = false;
                     let ed = self.current_editor();
-                    let plain = ed
+                    let exact_plain = ed
                         .current_track()
-                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                        .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+                    let plain = (exact_plain + 1e-6).floor() as usize;
                     let bar = ed.song.bar_number_for_plain(plain);
+                    let cur_time_ms = ed
+                        .song
+                        .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
+                    let dur_time_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
 
                     ui.label(format!(
                         "Track {}  |  Bar {}",
                         ed.cursor.track_idx + 1,
                         bar,
                     ));
+                    ui.separator();
+
+                    let time_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{} / {}",
+                                    fmt_mmss(cur_time_ms),
+                                    fmt_mmss(dur_time_ms)
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(text_fg),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("Time at Cursor / Song Duration (Ctrl+#)");
+                    if time_resp.clicked() {
+                        open_time_dialog = true;
+                    }
                     ui.separator();
 
                     let note_readout = ed
@@ -2880,6 +2957,9 @@ impl eframe::App for RabitApp {
                     if let Some(msg) = &ed.status_notice {
                         ui.separator();
                         ui.weak(msg);
+                    }
+                    if open_time_dialog {
+                        self.dialog = ActiveDialog::TimeAtCursor;
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2971,6 +3051,10 @@ impl eframe::App for RabitApp {
                     doc.editor.play_while_editing,
                     &self.options,
                 );
+            }
+            CanvasAction::SeekPlayback(target_plain) => {
+                let current_only = self.playback_mode_all == Some(false);
+                self.start_play_at(current_only, target_plain, true);
             }
             CanvasAction::OpenTrackEffects => {
                 self.open_track_effects(false);
@@ -3282,4 +3366,45 @@ fn load_logo_texture(ctx: &Context) -> Option<egui::TextureHandle> {
         }
     }
     None
+}
+
+fn default_midi_export_name(doc: &TabDocument) -> String {
+    let stem = if let Some(p) = &doc.editor.file_path {
+        p.file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "song".to_string())
+    } else if !doc.editor.song.metadata.title.trim().is_empty() {
+        doc.editor.song.metadata.title.trim().to_string()
+    } else if let Some(fallback) = &doc.title_fallback {
+        fallback
+            .strip_suffix(".tbt")
+            .or_else(|| fallback.strip_suffix(".TBT"))
+            .unwrap_or(fallback)
+            .to_string()
+    } else {
+        "untitled".to_string()
+    };
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "song.mid".to_string()
+    } else {
+        format!("{trimmed}.mid")
+    }
+}
+
+fn fmt_mmss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
 }

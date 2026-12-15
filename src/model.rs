@@ -413,6 +413,14 @@ impl Track {
         (acc + 1e-6).floor() as usize
     }
 
+    pub fn track_space_to_plain_exact(&self, sp_idx: usize) -> f64 {
+        let mut acc = 0.0f64;
+        for sp in self.spaces.iter().take(sp_idx) {
+            acc += sp.atr.map_or(1.0, |a| a.factor());
+        }
+        acc
+    }
+
     pub fn build_plain_to_track_index(&self) -> BTreeMap<usize, Vec<usize>> {
         let mut map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut acc = 0.0f64;
@@ -547,7 +555,7 @@ impl Song {
         while sp < self.plain_space_count && guard < 250_000 {
             guard += 1;
             if let Some(bl) = self.bar_lines.get(&sp) {
-                if bl.is_open_repeat {
+                if bl.is_open_repeat || bl.is_close_repeat {
                     last_open = sp;
                 }
             }
@@ -558,7 +566,7 @@ impl Song {
                     let rem = remaining
                         .get(&sp)
                         .copied()
-                        .unwrap_or_else(|| next_bl.repeat_count.saturating_sub(1));
+                        .unwrap_or_else(|| next_bl.repeat_count.max(1));
                     if rem > 0 {
                         remaining.insert(sp, rem - 1);
                         sp = last_open;
@@ -571,35 +579,89 @@ impl Song {
         out
     }
 
-    pub fn time_at_cursor_ms(&self, target_plain: usize, ignore_repeats: bool) -> u64 {
-        let seq = self.build_plain_playback_spaces(ignore_repeats);
-        let mut tempo_map: BTreeMap<usize, u16> = BTreeMap::new();
+    fn collect_tempo_events_by_plain(&self) -> BTreeMap<usize, Vec<(f64, u16)>> {
+        let mut map: BTreeMap<usize, Vec<(f64, u16)>> = BTreeMap::new();
         for tr in &self.tracks {
             let mut acc = 0.0f64;
             for (sp, space) in tr.spaces.iter().enumerate() {
                 if let Some(effs) = tr.track_effects.get(&sp) {
+                    let bucket = (acc + 1e-6).floor() as usize;
+                    let frac = (acc - (bucket as f64)).clamp(0.0, 0.999_999);
                     for e in effs {
                         if e.id == track_fx::TEMPO {
-                            tempo_map.insert((acc + 1e-6).floor() as usize, e.value);
+                            map.entry(bucket)
+                                .or_default()
+                                .push((frac, e.value.clamp(30, 500)));
                         }
                     }
                 }
                 acc += space.atr.map_or(1.0, |a| a.factor());
             }
         }
+        for list in map.values_mut() {
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        map
+    }
 
-        let mut bpm = self.initial_tempo.max(30);
+    pub fn time_at_cursor_ms(&self, target_plain_exact: f64, ignore_repeats: bool) -> u64 {
+        let target = target_plain_exact.max(0.0);
+        if target <= 1e-6 {
+            return 0;
+        }
+        let seq = self.build_plain_playback_spaces(ignore_repeats);
+        let tempo_map = self.collect_tempo_events_by_plain();
+
+        let target_floor = (target + 1e-6).floor() as usize;
+        let target_frac = (target - (target_floor as f64)).clamp(0.0, 1.0);
+
+        let mut bpm = self.initial_tempo.clamp(30, 500);
         let mut total_sec = 0.0f64;
+
         for sp in seq {
-            if sp >= target_plain {
+            if sp > target_floor {
                 break;
             }
-            if let Some(&t) = tempo_map.get(&sp) {
-                bpm = t.clamp(30, 500);
+            if sp == target_floor && target_frac <= 1e-6 {
+                break;
             }
-            total_sec += 60.0 / (bpm as f64) / 4.0;
+            let span_end = if sp == target_floor { target_frac } else { 1.0 };
+            let mut cur_frac = 0.0f64;
+            if let Some(evs) = tempo_map.get(&sp) {
+                for &(ev_frac, ev_bpm) in evs {
+                    if ev_frac >= span_end {
+                        if sp < target_floor {
+                            // Apply remaining tempo events only after finishing the target span
+                        } else {
+                            break;
+                        }
+                    } else {
+                        if ev_frac > cur_frac {
+                            let df = ev_frac - cur_frac;
+                            total_sec += df * (60.0 / (bpm as f64) / 4.0);
+                            cur_frac = ev_frac;
+                        }
+                        bpm = ev_bpm;
+                    }
+                }
+            }
+            if span_end > cur_frac {
+                total_sec += (span_end - cur_frac) * (60.0 / (bpm as f64) / 4.0);
+            }
+            if sp == target_floor {
+                break;
+            }
+            if let Some(evs) = tempo_map.get(&sp) {
+                if let Some(&(_, last_bpm)) = evs.last() {
+                    bpm = last_bpm;
+                }
+            }
         }
         (total_sec * 1000.0).round() as u64
+    }
+
+    pub fn song_duration_ms(&self, ignore_repeats: bool) -> u64 {
+        self.time_at_cursor_ms(self.plain_space_count as f64, ignore_repeats)
     }
 }
 

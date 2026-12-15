@@ -14,6 +14,7 @@ use egui_phosphor::regular as icon;
 pub enum CanvasAction {
     None,
     PreviewSpace,
+    SeekPlayback(usize),
     OpenTrackEffects,
     OpenFadeSlide,
     OpenTrackProperties(usize),
@@ -28,6 +29,7 @@ pub struct CanvasScrollState {
     pub last_view_grid_w: f32,
     pub last_followed_playhead: Option<usize>,
     pub context_track_idx: Option<usize>,
+    pub wheel_accum_y: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,14 +294,9 @@ pub fn render_tab_canvas(
         scroll.scroll_to_cursor = false;
     }
 
-    if let Some(target_x) = scroll.pending_scroll_x.take() {
-        scroll_area = scroll_area.horizontal_scroll_offset(target_x.max(0.0));
-    }
-
-    let mut hovered_note_tip: Option<(Rect, String)> = None;
-    let mut secondary_click_track: Option<usize> = None;
-
-    // Convert vertical mouse-wheel scrolling into horizontal scrolling when mouse_wheel_vertical is false
+    // Handle mouse-wheel scrolling when mouse_wheel_vertical is false:
+    // - If scroll_bar_at_a_time is enabled, step horizontally one bar at a time.
+    // - Otherwise convert vertical wheel into smooth horizontal scrolling.
     // (Skip whenever any modal dialog is open so modal scroll areas keep vertical mouse-wheel scrolling!)
     let canvas_avail = ui.available_rect_before_wrap();
     let pointer_in_canvas = ui
@@ -307,19 +304,115 @@ pub fn render_tab_canvas(
         .pointer_hover_pos()
         .is_some_and(|p| canvas_avail.contains(p));
     if !dialog_open && !options.mouse_wheel_vertical && pointer_in_canvas {
-        ui.ctx().input_mut(|i| {
-            if !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift {
-                if i.smooth_scroll_delta.y.abs() > 0.0 && i.smooth_scroll_delta.x.abs() < 0.01 {
-                    i.smooth_scroll_delta.x = i.smooth_scroll_delta.y;
-                    i.smooth_scroll_delta.y = 0.0;
+        if options.scroll_bar_at_a_time {
+            let mut bar_steps = 0_i32;
+            let mut had_non_mod_wheel = false;
+            ui.ctx().input_mut(|i| {
+                let no_mods = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift;
+                if no_mods {
+                    for ev in &i.events {
+                        if let egui::Event::MouseWheel { unit, delta, modifiers } = ev {
+                            if !modifiers.ctrl && !modifiers.command && !modifiers.shift {
+                                let primary_delta = if delta.y.abs() >= delta.x.abs() {
+                                    delta.y
+                                } else {
+                                    delta.x
+                                };
+                                if primary_delta.abs() > 0.0 {
+                                    had_non_mod_wheel = true;
+                                    match unit {
+                                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                            bar_steps += if primary_delta < 0.0 { 1 } else { -1 };
+                                        }
+                                        egui::MouseWheelUnit::Point => {
+                                            scroll.wheel_accum_y += primary_delta;
+                                            while scroll.wheel_accum_y <= -28.0 {
+                                                bar_steps += 1;
+                                                scroll.wheel_accum_y += 28.0;
+                                            }
+                                            while scroll.wheel_accum_y >= 28.0 {
+                                                bar_steps -= 1;
+                                                scroll.wheel_accum_y -= 28.0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !had_non_mod_wheel {
+                        let fallback_delta = if i.raw_scroll_delta.y.abs() >= i.raw_scroll_delta.x.abs() {
+                            i.raw_scroll_delta.y
+                        } else {
+                            i.raw_scroll_delta.x
+                        };
+                        if fallback_delta.abs() > 0.01 {
+                            had_non_mod_wheel = true;
+                            bar_steps += if fallback_delta < 0.0 { 1 } else { -1 };
+                        }
+                    }
+                    if had_non_mod_wheel {
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                        i.raw_scroll_delta = Vec2::ZERO;
+                    }
                 }
-                if i.raw_scroll_delta.y.abs() > 0.0 && i.raw_scroll_delta.x.abs() < 0.01 {
-                    i.raw_scroll_delta.x = i.raw_scroll_delta.y;
-                    i.raw_scroll_delta.y = 0.0;
+            });
+
+            if bar_steps != 0 {
+                let bars = editor.song.sorted_bar_starts();
+                if !bars.is_empty() {
+                    let max_scroll_x = (total_w - ui.available_width()).max(0.0);
+                    let snap_for_bar = |b_plain: usize| -> f32 {
+                        if b_plain == 0 {
+                            0.0
+                        } else {
+                            (time_grid.plain_col_x(b_plain) - 12.0 * zoom).clamp(0.0, max_scroll_x)
+                        }
+                    };
+                    let mut cur_x = scroll
+                        .pending_scroll_x
+                        .unwrap_or(scroll.last_scroll_x)
+                        .clamp(0.0, max_scroll_x);
+                    if bar_steps > 0 {
+                        for _ in 0..bar_steps {
+                            if let Some(&next_b) = bars.iter().find(|&&b| snap_for_bar(b) > cur_x + 2.0) {
+                                cur_x = snap_for_bar(next_b);
+                            }
+                        }
+                    } else {
+                        for _ in 0..(-bar_steps) {
+                            if let Some(&prev_b) = bars.iter().rfind(|&&b| snap_for_bar(b) < cur_x - 2.0) {
+                                cur_x = snap_for_bar(prev_b);
+                            } else {
+                                cur_x = 0.0;
+                            }
+                        }
+                    }
+                    scroll.pending_scroll_x = Some(cur_x);
                 }
             }
-        });
+        } else {
+            ui.ctx().input_mut(|i| {
+                if !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift {
+                    if i.smooth_scroll_delta.y.abs() > 0.0 && i.smooth_scroll_delta.x.abs() < 0.01 {
+                        i.smooth_scroll_delta.x = i.smooth_scroll_delta.y;
+                        i.smooth_scroll_delta.y = 0.0;
+                    }
+                    if i.raw_scroll_delta.y.abs() > 0.0 && i.raw_scroll_delta.x.abs() < 0.01 {
+                        i.raw_scroll_delta.x = i.raw_scroll_delta.y;
+                        i.raw_scroll_delta.y = 0.0;
+                    }
+                }
+            });
+        }
     }
+
+    if let Some(target_x) = scroll.pending_scroll_x.take() {
+        scroll_area = scroll_area.horizontal_scroll_offset(target_x.max(0.0));
+    }
+
+    let mut hovered_note_tip: Option<(Rect, String)> = None;
+    let mut secondary_click_track: Option<usize> = None;
 
     let scroll_out = scroll_area.show(ui, |ui| {
         let (alloc_rect, response) =
@@ -1072,6 +1165,28 @@ pub fn render_tab_canvas(
             editor.set_cursor(ti, editor.cursor.space_idx, 0);
         }
 
+        // Ruler hover cursor & click-to-seek during playback
+        let in_ruler = |p: Pos2| {
+            p.y >= ruler_rect.top() && p.y <= ruler_rect.bottom() && p.x >= gutter_rect.right()
+        };
+        if playback.is_playing {
+            if hover_pos.is_some_and(in_ruler) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if let Some(p) = pointer_click {
+                if in_ruler(p) {
+                    let rel_x = (p.x - grid_origin_x).max(0.0);
+                    let max_plain = editor.song.plain_space_count.saturating_sub(1);
+                    let target_plain = time_grid
+                        .plain_x
+                        .partition_point(|&x| x <= rel_x)
+                        .saturating_sub(1)
+                        .min(max_plain);
+                    action = CanvasAction::SeekPlayback(target_plain);
+                }
+            }
+        }
+
         if let Some((h_rect, tip)) = hovered_note_tip.take() {
             ui.interact(
                 h_rect.expand(2.0),
@@ -1084,52 +1199,54 @@ pub fn render_tab_canvas(
         // Track right-click detection for context menu (preserves existing selection if right-clicked inside)
         if response.secondary_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let rel_y = pos.y - origin.y;
-                if let Some(tl) = layouts.iter().find(|tl| rel_y >= tl.y_top && rel_y <= tl.y_bottom) {
-                    secondary_click_track = Some(tl.track_idx);
-                    if let Some((_, sp, vs)) = hit_test_grid(
-                        pos,
-                        &editor.song,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        row_h,
-                        gutter_rect.right(),
-                    ) {
-                        let inside_sel = editor.selection.is_some_and(|sel| {
-                            sp >= sel.start_space
-                                && sp <= sel.end_space
-                                && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
-                        });
-                        if !inside_sel {
-                            editor.selection = None;
-                            editor.selection_anchor = None;
-                            editor.select_all_tracks = false;
-                            if vs >= -1 {
-                                editor.set_cursor(tl.track_idx, sp, vs);
+                if pos.y > ruler_rect.bottom() {
+                    let rel_y = pos.y - origin.y;
+                    if let Some(tl) = layouts.iter().find(|tl| rel_y >= tl.y_top && rel_y <= tl.y_bottom) {
+                        secondary_click_track = Some(tl.track_idx);
+                        if let Some((_, sp, vs)) = hit_test_grid(
+                            pos,
+                            &editor.song,
+                            &layouts,
+                            origin,
+                            grid_origin_x,
+                            row_h,
+                            gutter_rect.right(),
+                        ) {
+                            let inside_sel = editor.selection.is_some_and(|sel| {
+                                sp >= sel.start_space
+                                    && sp <= sel.end_space
+                                    && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
+                            });
+                            if !inside_sel {
+                                editor.selection = None;
+                                editor.selection_anchor = None;
+                                editor.select_all_tracks = false;
+                                if vs >= -1 {
+                                    editor.set_cursor(tl.track_idx, sp, vs);
+                                }
                             }
+                        } else if let Some((sp, _)) = hit_test_drag(
+                            pos,
+                            tl.track_idx,
+                            &layouts,
+                            origin,
+                            grid_origin_x,
+                            gutter_rect.right(),
+                        ) {
+                            let inside_sel = editor.selection.is_some_and(|sel| {
+                                sp >= sel.start_space
+                                    && sp <= sel.end_space
+                                    && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
+                            });
+                            if !inside_sel {
+                                editor.selection = None;
+                                editor.selection_anchor = None;
+                                editor.select_all_tracks = false;
+                                editor.set_cursor(tl.track_idx, sp, 0);
+                            }
+                        } else if editor.selection.is_none() {
+                            editor.set_cursor(tl.track_idx, editor.cursor.space_idx, 0);
                         }
-                    } else if let Some((sp, _)) = hit_test_drag(
-                        pos,
-                        tl.track_idx,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        gutter_rect.right(),
-                    ) {
-                        let inside_sel = editor.selection.is_some_and(|sel| {
-                            sp >= sel.start_space
-                                && sp <= sel.end_space
-                                && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
-                        });
-                        if !inside_sel {
-                            editor.selection = None;
-                            editor.selection_anchor = None;
-                            editor.select_all_tracks = false;
-                            editor.set_cursor(tl.track_idx, sp, 0);
-                        }
-                    } else if editor.selection.is_none() {
-                        editor.set_cursor(tl.track_idx, editor.cursor.space_idx, 0);
                     }
                 }
             }
@@ -1241,17 +1358,19 @@ pub fn render_tab_canvas(
         if !clicked_mute_solo {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some((ti, sp, vs)) = hit_test_grid(
-                        pos,
-                        &editor.song,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        row_h,
-                        gutter_rect.right(),
-                    ) {
-                        if vs >= -1 {
-                            editor.begin_drag_selection(ti, sp, vs);
+                    if pos.y > ruler_rect.bottom() {
+                        if let Some((ti, sp, vs)) = hit_test_grid(
+                            pos,
+                            &editor.song,
+                            &layouts,
+                            origin,
+                            grid_origin_x,
+                            row_h,
+                            gutter_rect.right(),
+                        ) {
+                            if vs >= -1 {
+                                editor.begin_drag_selection(ti, sp, vs);
+                            }
                         }
                     }
                 }
@@ -1272,46 +1391,48 @@ pub fn render_tab_canvas(
                 }
             } else if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    if let Some((ti, sp, vs)) = hit_test_grid(
-                        pos,
-                        &editor.song,
-                        &layouts,
-                        origin,
-                        grid_origin_x,
-                        row_h,
-                        gutter_rect.right(),
-                    ) {
-                        if shift {
-                            let anchor = editor
-                                .selection_anchor
-                                .unwrap_or((editor.cursor.track_idx, editor.cursor.space_idx));
-                            editor.selection_anchor = Some(anchor);
-                            if ti == anchor.0 {
-                                editor.select_all_tracks = false;
-                                editor.selection = Some(SelectionRange {
-                                    track_idx: ti,
-                                    start_space: anchor.1.min(sp),
-                                    end_space: anchor.1.max(sp),
-                                });
-                                editor.set_cursor(ti, sp, vs);
+                    if pos.y > ruler_rect.bottom() {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        if let Some((ti, sp, vs)) = hit_test_grid(
+                            pos,
+                            &editor.song,
+                            &layouts,
+                            origin,
+                            grid_origin_x,
+                            row_h,
+                            gutter_rect.right(),
+                        ) {
+                            if shift {
+                                let anchor = editor
+                                    .selection_anchor
+                                    .unwrap_or((editor.cursor.track_idx, editor.cursor.space_idx));
+                                editor.selection_anchor = Some(anchor);
+                                if ti == anchor.0 {
+                                    editor.select_all_tracks = false;
+                                    editor.selection = Some(SelectionRange {
+                                        track_idx: ti,
+                                        start_space: anchor.1.min(sp),
+                                        end_space: anchor.1.max(sp),
+                                    });
+                                    editor.set_cursor(ti, sp, vs);
+                                } else {
+                                    let plain = editor.song.tracks[ti].track_space_to_plain(sp);
+                                    let anchor_sp = editor.song.tracks[anchor.0].plain_to_track_space(plain);
+                                    editor.select_all_tracks = true;
+                                    editor.selection = Some(SelectionRange {
+                                        track_idx: anchor.0,
+                                        start_space: anchor.1.min(anchor_sp),
+                                        end_space: anchor.1.max(anchor_sp),
+                                    });
+                                    editor.set_cursor(anchor.0, anchor_sp, vs);
+                                }
                             } else {
-                                let plain = editor.song.tracks[ti].track_space_to_plain(sp);
-                                let anchor_sp = editor.song.tracks[anchor.0].plain_to_track_space(plain);
-                                editor.select_all_tracks = true;
-                                editor.selection = Some(SelectionRange {
-                                    track_idx: anchor.0,
-                                    start_space: anchor.1.min(anchor_sp),
-                                    end_space: anchor.1.max(anchor_sp),
-                                });
-                                editor.set_cursor(anchor.0, anchor_sp, vs);
+                                editor.selection = None;
+                                editor.select_all_tracks = false;
+                                editor.selection_anchor = Some((ti, sp));
+                                editor.set_cursor(ti, sp, vs);
+                                action = CanvasAction::PreviewSpace;
                             }
-                        } else {
-                            editor.selection = None;
-                            editor.select_all_tracks = false;
-                            editor.selection_anchor = Some((ti, sp));
-                            editor.set_cursor(ti, sp, vs);
-                            action = CanvasAction::PreviewSpace;
                         }
                     }
                 }

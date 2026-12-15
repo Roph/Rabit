@@ -71,10 +71,30 @@ pub struct PlaybackShared {
     pub current_bpm: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LiveMetronomeConfig {
+    pub enabled: bool,
+    pub volume: u8,
+    pub accent_first: bool,
+    pub drum: u8,
+}
+
+impl Default for LiveMetronomeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volume: 96,
+            accent_first: true,
+            drum: 37,
+        }
+    }
+}
+
 pub struct MidiEngine {
     conn: Arc<Mutex<Option<ActiveOutput>>>,
     selected_port_name: String,
     shared: Arc<Mutex<PlaybackShared>>,
+    metro_cfg: Arc<Mutex<LiveMetronomeConfig>>,
     stop_flag: Arc<AtomicBool>,
     play_thread: Option<JoinHandle<()>>,
     preview_notes: Arc<Mutex<Vec<(u8, u8)>>>,
@@ -92,9 +112,19 @@ impl MidiEngine {
             conn: Arc::new(Mutex::new(None)),
             selected_port_name: String::new(),
             shared: Arc::new(Mutex::new(PlaybackShared::default())),
+            metro_cfg: Arc::new(Mutex::new(LiveMetronomeConfig::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             play_thread: None,
             preview_notes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn update_metronome(&self, opts: &AppOptions) {
+        if let Ok(mut cfg) = self.metro_cfg.lock() {
+            cfg.enabled = opts.metronome_enabled;
+            cfg.volume = opts.metronome_volume;
+            cfg.accent_first = opts.accent_first_beat;
+            cfg.drum = opts.metronome_drum & 0x7F;
         }
     }
 
@@ -446,16 +476,14 @@ impl MidiEngine {
     ) -> Result<(), String> {
         self.stop();
         self.open_port(&opts.preferred_midi_port).map(|_| ())?;
+        self.update_metronome(opts);
 
         let song_clone = song.clone();
         let enable_bank = opts.enable_bank_selection;
-        let metro_enabled = opts.metronome_enabled;
-        let metro_vol = opts.metronome_volume;
-        let accent_first = opts.accent_first_beat;
-        let metro_drum = opts.metronome_drum;
 
         let conn_arc = Arc::clone(&self.conn);
         let shared_arc = Arc::clone(&self.shared);
+        let metro_arc = Arc::clone(&self.metro_cfg);
         let stop_arc = Arc::clone(&self.stop_flag);
         stop_arc.store(false, Ordering::SeqCst);
 
@@ -473,10 +501,7 @@ impl MidiEngine {
                 current_track_only,
                 ignore_repeats,
                 enable_bank,
-                metro_enabled,
-                metro_vol,
-                accent_first,
-                metro_drum,
+                metro_arc,
                 conn_arc,
                 shared_arc,
                 stop_arc,
@@ -497,7 +522,8 @@ impl Drop for MidiEngine {
 struct TimelineMoment {
     playhead: Option<(usize, usize)>,
     bpm_changes: Vec<u16>,
-    metronome_click: Option<(u8, u8)>,
+    metronome_beat_is_first: Option<bool>,
+    metronome_off: bool,
     track_spaces: Vec<(usize, usize)>, // (rt_idx, sp_idx)
 }
 
@@ -508,10 +534,7 @@ fn run_playback_loop(
     current_track_only: Option<usize>,
     ignore_repeats: bool,
     enable_bank: bool,
-    metro_enabled: bool,
-    metro_vol: u8,
-    accent_first: bool,
-    metro_drum: u8,
+    metro_cfg: Arc<Mutex<LiveMetronomeConfig>>,
     conn: Arc<Mutex<Option<ActiveOutput>>>,
     shared: Arc<Mutex<PlaybackShared>>,
     stop_flag: Arc<AtomicBool>,
@@ -630,6 +653,7 @@ fn run_playback_loop(
         }
         MidiEngine::send_raw(&conn, &[0xC0 | ch, program]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x07, 127]);
+        MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0B, 127]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x0A, pan]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5B, reverb]);
         MidiEngine::send_raw(&conn, &[0xB0 | ch, 0x5D, chorus]);
@@ -662,6 +686,14 @@ fn run_playback_loop(
         });
     }
 
+    // Ensure MIDI channel 10 (index 9) is unmuted & ready for metronome even when no active track uses Ch 10
+    // (Never alter Bank Select CC0 here so any song/kit bank setup stays untouched)
+    if !runtimes.iter().any(|r| r.ch == 9) {
+        MidiEngine::send_raw(&conn, &[0xB9, 0x07, 127]);
+        MidiEngine::send_raw(&conn, &[0xB9, 0x0B, 127]);
+        MidiEngine::send_raw(&conn, &[0xB9, 0x0A, 64]);
+    }
+
     // 2. Build high-resolution 48-ticks/space timeline across `seq[start_seq_idx..]`
     // Handles both integer plain beats/bars AND arbitrary fractional ATR subdivisions!
     let sorted_bars = song.sorted_bar_starts();
@@ -676,14 +708,9 @@ fn run_playback_loop(
         let base_moment = timeline.entry(base_tick).or_default();
         base_moment.playhead = Some((plain_sp, bar_idx + 1));
 
-        if metro_enabled && metro_vol > 0 && pos_in_bar % 4 == 0 {
-            let is_beat_one = pos_in_bar == 0;
-            let vel = if is_beat_one && accent_first {
-                ((metro_vol as f32) * 1.25).round().clamp(1.0, 127.0) as u8
-            } else {
-                metro_vol.clamp(1, 127)
-            };
-            base_moment.metronome_click = Some((metro_drum, vel));
+        if pos_in_bar % 4 == 0 {
+            base_moment.metronome_beat_is_first = Some(pos_in_bar == 0);
+            timeline.entry(base_tick + 12).or_default().metronome_off = true;
         }
 
         // Tempo FX across ALL tracks (including muted tracks) at exact ATR fractional ticks
@@ -728,6 +755,7 @@ fn run_playback_loop(
     // 3. Execute timeline with deadline accuracy
     let mut prev_tick = 0i64;
     let mut next_deadline = Instant::now();
+    let mut active_metro_note: Option<u8> = None;
 
     for (tick, moment) in timeline {
         if stop_flag.load(Ordering::SeqCst) {
@@ -771,8 +799,27 @@ fn run_playback_loop(
             }
         }
 
-        if let Some((note, vel)) = moment.metronome_click {
-            MidiEngine::send_raw(&conn, &[0x99, note, vel]);
+        if moment.metronome_off {
+            if let Some(note) = active_metro_note.take() {
+                MidiEngine::send_raw(&conn, &[0x89, note, 0]);
+            }
+        }
+
+        if let Some(is_beat_one) = moment.metronome_beat_is_first {
+            let cfg = metro_cfg.lock().map(|c| *c).unwrap_or_default();
+            if cfg.enabled && cfg.volume > 0 {
+                if let Some(prev_note) = active_metro_note.take() {
+                    MidiEngine::send_raw(&conn, &[0x89, prev_note, 0]);
+                }
+                let vel = if is_beat_one && cfg.accent_first {
+                    ((cfg.volume as f32) * 1.25).round().clamp(1.0, 127.0) as u8
+                } else {
+                    cfg.volume.clamp(1, 127)
+                };
+                let drum_note = cfg.drum & 0x7F;
+                MidiEngine::send_raw(&conn, &[0x99, drum_note, vel]);
+                active_metro_note = Some(drum_note);
+            }
         }
 
         for (rt_idx, sp_idx) in moment.track_spaces {
@@ -845,12 +892,16 @@ fn run_playback_loop(
                 }
                 let midi_note = (on as i16 + rt.base_offsets[s]).clamp(0, 127) as u8;
                 let is_soft = space.effects[s] == 0x28;
+                if rt.cur_vel == 0 {
+                    rt.currently_playing[s] = 0;
+                    continue;
+                }
                 let vel = if is_muted {
                     ((rt.cur_vel as f32 * 0.45).round() as u8).clamp(1, 127)
                 } else if is_soft {
                     ((rt.cur_vel as f32 * 0.85).round() as u8).clamp(1, 127)
                 } else {
-                    rt.cur_vel.max(1)
+                    rt.cur_vel
                 };
                 MidiEngine::send_raw(&conn, &[0x90 | rt.ch, midi_note, vel]);
                 if is_muted {

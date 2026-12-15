@@ -1124,7 +1124,7 @@ impl EditorState {
         let entry = self.song.bar_lines.entry(plain).or_default();
         if let Some(count) = repeat_count {
             entry.is_close_repeat = true;
-            entry.repeat_count = count.clamp(1, 32);
+            entry.repeat_count = count.clamp(1, 99);
         } else {
             entry.is_close_repeat = false;
             entry.repeat_count = 1;
@@ -1800,7 +1800,7 @@ pub fn create_showcase_song() -> Song {
     if let Some(bl) = song.bar_lines.get_mut(&32) {
         bl.is_double_bar = true;
         bl.is_close_repeat = true;
-        bl.repeat_count = 2;
+        bl.repeat_count = 1;
     }
 
     // Track 1: Clean Electric Guitar

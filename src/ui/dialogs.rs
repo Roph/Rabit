@@ -185,6 +185,8 @@ pub enum ActiveDialog {
         all_tracks: bool,
         include_muted: bool,
         include_bank_selects: bool,
+        include_repeats: bool,
+        default_file_name: String,
     },
     ExportText {
         all_tracks: bool,
@@ -1110,20 +1112,34 @@ pub fn render_active_dialog(
                             } else {
                                 0..=127
                             };
+                            let drag_speed = if *fade_pitch_bend { 50.0 } else { 0.5 };
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.strong("From:");
-                                    ui.add(
+                                    let from_resp = ui.add(
                                         egui::DragValue::new(from_val)
-                                            .range(val_range.clone()),
+                                            .range(val_range.clone())
+                                            .speed(drag_speed),
                                     );
+                                    if *fade_pitch_bend && from_resp.drag_stopped() {
+                                        *from_val = ((*from_val as f32 / 50.0).round() as i32 * 50)
+                                            .clamp(-2400, 2400);
+                                    }
                                 });
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new("->").strong());
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.strong("To:");
-                                    ui.add(egui::DragValue::new(to_val).range(val_range));
+                                    let to_resp = ui.add(
+                                        egui::DragValue::new(to_val)
+                                            .range(val_range)
+                                            .speed(drag_speed),
+                                    );
+                                    if *fade_pitch_bend && to_resp.drag_stopped() {
+                                        *to_val = ((*to_val as f32 / 50.0).round() as i32 * 50)
+                                            .clamp(-2400, 2400);
+                                    }
                                 });
                             });
 
@@ -1132,6 +1148,9 @@ pub fn render_active_dialog(
                                 .add_enabled(
                                     !has_atr,
                                     egui::Checkbox::new(increase_res, "Increase Resolution by:"),
+                                )
+                                .on_hover_text(
+                                    "Creates an Alternate-Time Region subdividing the selection for smoother steps",
                                 )
                                 .on_disabled_hover_text(
                                     "Disabled because selection already contains an Alternate-Time Region",
@@ -1151,9 +1170,12 @@ pub fn render_active_dialog(
                             ui.add_space(10.0);
                             ui.strong("Shape:");
                             ui.horizontal(|ui| {
-                                ui.radio_value(shape, FadeShape::Linear, "Linear");
-                                ui.radio_value(shape, FadeShape::Accel, "Accel");
-                                ui.radio_value(shape, FadeShape::Decel, "Decel");
+                                ui.radio_value(shape, FadeShape::Linear, "Linear")
+                                    .on_hover_text("Constant rate of change from start to end");
+                                ui.radio_value(shape, FadeShape::Accel, "Accel")
+                                    .on_hover_text("Starts gradually and changes faster toward the end");
+                                ui.radio_value(shape, FadeShape::Decel, "Decel")
+                                    .on_hover_text("Changes quickly at first and eases smoothly into the end");
                             });
                         });
                     });
@@ -1915,9 +1937,11 @@ pub fn render_active_dialog(
         ActiveDialog::RepeatClose { count } => {
             egui::Window::new("Repeat Close").collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Total Repeat Plays (1..=32):");
-                    ui.add(egui::DragValue::new(count).range(1..=32));
+                    ui.label("Repeat Times (jumps back, 1..=99):");
+                    ui.add(egui::DragValue::new(count).range(1..=99));
                 });
+                ui.weak("1 = jump back once (plays section twice).");
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Set Close Repeat").clicked() {
                         editor.set_close_repeat(Some(*count));
@@ -2105,12 +2129,15 @@ pub fn render_active_dialog(
             all_tracks,
             include_muted,
             include_bank_selects,
+            include_repeats,
+            default_file_name,
         } => {
             egui::Window::new("Export Standard MIDI (.mid)").collapsible(false).show(ctx, |ui| {
                 ui.radio_value(all_tracks, true, "All Tracks");
                 ui.radio_value(all_tracks, false, "Current Track Only");
                 ui.checkbox(include_muted, "Include muted string ('x') events");
                 ui.checkbox(include_bank_selects, "Include Bank Select (CC0)");
+                ui.checkbox(include_repeats, "Include repeats");
                 ui.horizontal(|ui| {
                     if ui.button("Save MIDI...").clicked() {
                         let indices: Vec<usize> = if *all_tracks {
@@ -2123,10 +2150,11 @@ pub fn render_active_dialog(
                             &indices,
                             *include_muted,
                             *include_bank_selects,
+                            *include_repeats,
                         );
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("MIDI File", &["mid", "midi"])
-                            .set_file_name("song.mid")
+                            .set_file_name(default_file_name)
                             .save_file()
                         {
                             match std::fs::write(&path, bytes) {
@@ -2200,15 +2228,40 @@ pub fn render_active_dialog(
         }
         ActiveDialog::TimeAtCursor => {
             egui::Window::new("Time at Cursor").collapsible(false).show(ctx, |ui| {
-                let plain = editor
+                let exact_plain = editor
                     .current_track()
-                    .map_or(0, |t| t.track_space_to_plain(editor.cursor.space_idx));
-                let ms_rep = editor.song.time_at_cursor_ms(plain, false);
-                let ms_norep = editor.song.time_at_cursor_ms(plain, true);
-                let bar = editor.song.bar_number_for_plain(plain);
-                ui.label(format!("Track: {} | Bar: {} | Space: {}", editor.cursor.track_idx + 1, bar, editor.cursor.space_idx + 1));
-                ui.label(format!("Time (with repeats): {}", fmt_ms(ms_rep)));
-                ui.label(format!("Time (linear / no repeats): {}", fmt_ms(ms_norep)));
+                    .map_or(0.0, |t| t.track_space_to_plain_exact(editor.cursor.space_idx));
+                let plain_int = (exact_plain + 1e-6).floor() as usize;
+                let bar = editor.song.bar_number_for_plain(plain_int);
+                let ignore_rep = editor.ignore_repeats_on_playback;
+                let cur_ms = editor.song.time_at_cursor_ms(exact_plain, ignore_rep);
+                let dur_ms = editor.song.song_duration_ms(ignore_rep);
+                let ms_rep = editor.song.time_at_cursor_ms(exact_plain, false);
+                let dur_rep = editor.song.song_duration_ms(false);
+                let ms_norep = editor.song.time_at_cursor_ms(exact_plain, true);
+                let dur_norep = editor.song.song_duration_ms(true);
+                ui.label(format!(
+                    "Track: {}  |  Bar: {}  |  Space: {}",
+                    editor.cursor.track_idx + 1,
+                    bar,
+                    editor.cursor.space_idx + 1
+                ));
+                ui.label(format!(
+                    "Repeats mode: {}",
+                    if ignore_rep { "Ignoring repeats" } else { "Playing repeats" }
+                ));
+                ui.separator();
+                ui.strong(format!("Time at cursor: {}", fmt_ms(cur_ms)));
+                ui.strong(format!("Song duration: {}", fmt_ms(dur_ms)));
+                ui.add_space(4.0);
+                ui.weak(format!(
+                    "With repeats: {} / {}  |  Ignoring repeats: {} / {}",
+                    fmt_ms(ms_rep),
+                    fmt_ms(dur_rep),
+                    fmt_ms(ms_norep),
+                    fmt_ms(dur_norep)
+                ));
+                ui.add_space(6.0);
                 if ui.button("Close").clicked() {
                     close = true;
                 }
@@ -2281,6 +2334,7 @@ pub fn render_active_dialog(
                                 &[
                                     ("| (Pipe) / Ctrl+B", "Toggle Bar Line / Toggle Double Bar (Staff Break)"),
                                     ("[ / ]", "Toggle Open Repeat / Set Close Repeat count"),
+                                    ("Ctrl+#", "Time at Cursor & Song Duration"),
                                     ("F5 / F6 / F8", "Play Current Track / Play All Tracks / Stop Playback"),
                                     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom In / Zoom Out / Reset Zoom to 100% (or Ctrl+MouseWheel)"),
                                 ],
@@ -2444,6 +2498,7 @@ fn commit_options_draft(
     if port_changed || !midi.is_connected() {
         let _ = midi.open_port(&options.preferred_midi_port);
     }
+    midi.update_metronome(options);
 }
 
 fn parse_clipboard_color(raw: &str) -> Option<[u8; 3]> {

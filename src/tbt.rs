@@ -656,8 +656,11 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
 
     let mut bar_positions: BTreeSet<usize> = BTreeSet::new();
     bar_positions.insert(0);
-    for &k in song.bar_lines.keys() {
-        if k < song.plain_space_count {
+    for (&k, &bl) in &song.bar_lines {
+        if k < song.plain_space_count
+            || (k == song.plain_space_count
+                && (bl.is_double_bar || bl.is_open_repeat || bl.is_close_repeat))
+        {
             bar_positions.insert(k);
         }
     }
@@ -1416,9 +1419,10 @@ pub fn export_midi_bytes(
     track_indices: &[usize],
     include_muted_strings: bool,
     include_bank_selects: bool,
+    include_repeats: bool,
 ) -> Vec<u8> {
     let channel_map = song.compute_midi_channel_map();
-    let seq = song.build_plain_playback_spaces(false);
+    let seq = song.build_plain_playback_spaces(!include_repeats);
     let mut encoded_tracks = Vec::new();
 
     // Track 0: Tempo & Time Signature
