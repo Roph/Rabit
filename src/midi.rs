@@ -449,6 +449,7 @@ impl MidiEngine {
 
         let song_clone = song.clone();
         let enable_bank = opts.enable_bank_selection;
+        let metro_enabled = opts.metronome_enabled;
         let metro_vol = opts.metronome_volume;
         let accent_first = opts.accent_first_beat;
         let metro_drum = opts.metronome_drum;
@@ -472,6 +473,7 @@ impl MidiEngine {
                 current_track_only,
                 ignore_repeats,
                 enable_bank,
+                metro_enabled,
                 metro_vol,
                 accent_first,
                 metro_drum,
@@ -506,6 +508,7 @@ fn run_playback_loop(
     current_track_only: Option<usize>,
     ignore_repeats: bool,
     enable_bank: bool,
+    metro_enabled: bool,
     metro_vol: u8,
     accent_first: bool,
     metro_drum: u8,
@@ -673,19 +676,14 @@ fn run_playback_loop(
         let base_moment = timeline.entry(base_tick).or_default();
         base_moment.playhead = Some((plain_sp, bar_idx + 1));
 
-        if metro_vol > 0 && pos_in_bar % 4 == 0 {
+        if metro_enabled && metro_vol > 0 && pos_in_bar % 4 == 0 {
             let is_beat_one = pos_in_bar == 0;
-            let note = if is_beat_one && accent_first {
-                metro_drum.saturating_add(1).min(81)
-            } else {
-                metro_drum
-            };
             let vel = if is_beat_one && accent_first {
-                metro_vol.min(127)
+                ((metro_vol as f32) * 1.25).round().clamp(1.0, 127.0) as u8
             } else {
-                ((metro_vol as f32 * 0.72) as u8).clamp(1, 127)
+                metro_vol.clamp(1, 127)
             };
-            base_moment.metronome_click = Some((note, vel));
+            base_moment.metronome_click = Some((metro_drum, vel));
         }
 
         // Tempo FX across ALL tracks (including muted tracks) at exact ATR fractional ticks

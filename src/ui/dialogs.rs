@@ -1,16 +1,20 @@
-use crate::editor::EditorState;
+use crate::editor::{EditorState, FadeShape};
+use crate::ipc::read_clipboard_text_os;
 use crate::midi::{probe_rsynth_pipe, MidiEngine, RSYNTH_PIPE_PORT_NAME};
 use crate::model::{
-    gm_drum_kit_name, track_fx, tuning_presets_for, InstrumentKind, Metadata, Track,
-    TrackEffectChange, CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS,
-    SCALE_TEMPLATES,
+    gm_drum_kit_emoji, gm_drum_kit_name, gm_instrument_emoji, track_fx, track_instrument_emoji,
+    track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, Track, TrackEffectChange,
+    CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS, SCALE_TEMPLATES,
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
 use crate::theme::{builtin_themes, AppOptions, Theme, ThemeColors, UserTuningPreset};
 use crate::ui::canvas::CanvasScrollState;
 use egui::Context;
 use egui_phosphor::regular as icon;
+use std::sync::Mutex;
 use std::time::Instant;
+
+static LAST_COPIED_RGB: Mutex<Option<[u8; 3]>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackPropTab {
@@ -45,6 +49,7 @@ pub enum OptionsTab {
     General,
     Colors,
     Play,
+    Songs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,10 +59,26 @@ pub enum HelperTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExitDialogDecision {
+pub enum DialogAction {
     None,
     SaveAndExit,
     DiscardAndExit,
+    ConfirmSaveAll,
+    CloseTabSaveAndClose(usize),
+    CloseTabDiscardAndClose(usize),
+    OpenEmbeddedSong(usize),
+    CreateNewSong {
+        spaces_per_bar: usize,
+        num_bars: usize,
+        tempo: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtrMode {
+    Half32nd,
+    Triplet,
+    Custom,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +123,19 @@ pub enum ActiveDialog {
         en_chorus: bool,
         chorus_val: u8,
     },
+    FadeSlide {
+        fade_volume: bool,
+        fade_pan: bool,
+        fade_modulation: bool,
+        fade_reverb: bool,
+        fade_chorus: bool,
+        fade_pitch_bend: bool,
+        from_val: i32,
+        to_val: i32,
+        increase_res: bool,
+        res_mult: u8,
+        shape: FadeShape,
+    },
     Tempo {
         bpm: u16,
         apply_initial: bool,
@@ -134,10 +168,11 @@ pub enum ActiveDialog {
         count: u8,
     },
     Atr {
-        den: u8,
-        num: u8,
-        fallback_plain_len: usize,
+        mode: AtrMode,
+        custom_num: u8,
+        custom_den: u8,
     },
+    Error(String),
     ChordScaleHelper {
         tab: HelperTab,
         root_fret: u8,
@@ -159,8 +194,16 @@ pub enum ActiveDialog {
     },
     TimeAtCursor,
     HelpShortcuts,
+    ConfirmSaveAll {
+        count: usize,
+    },
+    ConfirmCloseTab {
+        tab_idx: usize,
+        doc_name: String,
+    },
     ConfirmExit {
         doc_name: String,
+        dirty_count: usize,
     },
 }
 
@@ -178,10 +221,11 @@ pub fn render_active_dialog(
     midi: &mut MidiEngine,
     scroll: &mut CanvasScrollState,
     logo_tex: Option<&egui::TextureHandle>,
-) -> ExitDialogDecision {
+) -> DialogAction {
     let mut close = false;
     let mut open_help_shortcuts = false;
-    let mut exit_decision = ExitDialogDecision::None;
+    let mut next_error: Option<String> = None;
+    let mut dialog_action = DialogAction::None;
 
     match dlg {
         ActiveDialog::None => {}
@@ -503,6 +547,11 @@ pub fn render_active_dialog(
                                 .spacing([14.0, 8.0])
                                 .show(ui, |ui| {
                                     ui.label("Instrument");
+                                    let clean_emoji = if is_ch10 {
+                                        gm_drum_kit_emoji(draft.clean_program)
+                                    } else {
+                                        gm_instrument_emoji(draft.clean_program)
+                                    };
                                     let clean_name = if is_ch10 {
                                         gm_drum_kit_name(draft.clean_program)
                                             .unwrap_or("Custom Drum Kit")
@@ -513,19 +562,20 @@ pub fn render_active_dialog(
                                             .unwrap_or("Program")
                                     };
                                     egui::ComboBox::from_id_salt("tp_clean_prog")
-                                        .width(280.0)
+                                        .width(290.0)
                                         .selected_text(format!(
-                                            "{}: {}",
-                                            draft.clean_program, clean_name
+                                            "{clean_emoji} {}: {clean_name}",
+                                            draft.clean_program
                                         ))
                                         .show_ui(ui, |ui| {
                                             if is_ch10 {
                                                 for &(idx, name) in GM_DRUM_KITS {
+                                                    let em = gm_drum_kit_emoji(idx);
                                                     if ui
                                                         .selectable_value(
                                                             &mut draft.clean_program,
                                                             idx,
-                                                            format!("{idx}: {name}"),
+                                                            format!("{em} {idx}: {name}"),
                                                         )
                                                         .changed()
                                                     {
@@ -534,11 +584,12 @@ pub fn render_active_dialog(
                                                 }
                                             } else {
                                                 for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
+                                                    let em = gm_instrument_emoji(idx as u8);
                                                     if ui
                                                         .selectable_value(
                                                             &mut draft.clean_program,
                                                             idx as u8,
-                                                            format!("{idx}: {name}"),
+                                                            format!("{em} {idx}: {name}"),
                                                         )
                                                         .changed()
                                                     {
@@ -786,6 +837,11 @@ pub fn render_active_dialog(
                         cols[0].add_space(4.0);
                         cols[0].horizontal(|ui| {
                             ui.checkbox(en_instr, "Instrument:");
+                            let cur_em = if is_ch10 {
+                                gm_drum_kit_emoji(*prog_val)
+                            } else {
+                                gm_instrument_emoji(*prog_val)
+                            };
                             let cur_n = if is_ch10 {
                                 gm_drum_kit_name(*prog_val).unwrap_or("Custom Drum Kit")
                             } else {
@@ -796,16 +852,18 @@ pub fn render_active_dialog(
                             };
                             ui.add_enabled_ui(*en_instr, |ui| {
                                 egui::ComboBox::from_id_salt("fx_prog_combo")
-                                    .width(195.0)
-                                    .selected_text(format!("{}: {}", *prog_val, cur_n))
+                                    .width(205.0)
+                                    .selected_text(format!("{cur_em} {}: {cur_n}", *prog_val))
                                     .show_ui(ui, |ui| {
                                         if is_ch10 {
                                             for &(i, n) in GM_DRUM_KITS {
-                                                ui.selectable_value(prog_val, i, format!("{i}: {n}"));
+                                                let em = gm_drum_kit_emoji(i);
+                                                ui.selectable_value(prog_val, i, format!("{em} {i}: {n}"));
                                             }
                                         } else {
                                             for (i, n) in GM_INSTRUMENTS.iter().enumerate() {
-                                                ui.selectable_value(prog_val, i as u8, format!("{i}: {n}"));
+                                                let em = gm_instrument_emoji(i as u8);
+                                                ui.selectable_value(prog_val, i as u8, format!("{em} {i}: {n}"));
                                             }
                                         }
                                     });
@@ -985,6 +1043,170 @@ pub fn render_active_dialog(
                     });
                 });
         }
+        ActiveDialog::FadeSlide {
+            fade_volume,
+            fade_pan,
+            fade_modulation,
+            fade_reverb,
+            fade_chorus,
+            fade_pitch_bend,
+            from_val,
+            to_val,
+            increase_res,
+            res_mult,
+            shape,
+        } => {
+            egui::Window::new("Fade / Slide Track Effect")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    let has_atr = editor.selection_contains_atr();
+                    if has_atr {
+                        *increase_res = false;
+                    }
+
+                    ui.horizontal_top(|ui| {
+                        // Left Column: Fade target checkboxes
+                        ui.vertical(|ui| {
+                            ui.set_width(145.0);
+                            ui.strong("Fade:");
+                            ui.add_space(4.0);
+                            let mut cc_changed = false;
+                            cc_changed |= ui.checkbox(fade_volume, "Volume").changed();
+                            cc_changed |= ui.checkbox(fade_pan, "Pan").changed();
+                            cc_changed |= ui.checkbox(fade_modulation, "Modulation").changed();
+                            cc_changed |= ui.checkbox(fade_reverb, "Reverb").changed();
+                            cc_changed |= ui.checkbox(fade_chorus, "Chorus").changed();
+                            if cc_changed
+                                && (*fade_volume
+                                    || *fade_pan
+                                    || *fade_modulation
+                                    || *fade_reverb
+                                    || *fade_chorus)
+                            {
+                                *fade_pitch_bend = false;
+                                *from_val = (*from_val).clamp(0, 127);
+                                *to_val = (*to_val).clamp(0, 127);
+                            }
+
+                            ui.add_space(2.0);
+                            if ui.checkbox(fade_pitch_bend, "Pitch Bend").changed() && *fade_pitch_bend
+                            {
+                                *fade_volume = false;
+                                *fade_pan = false;
+                                *fade_modulation = false;
+                                *fade_reverb = false;
+                                *fade_chorus = false;
+                            }
+                        });
+
+                        ui.add_space(16.0);
+
+                        // Right Column: From -> To, Increase Resolution by, Shape
+                        ui.vertical(|ui| {
+                            let val_range = if *fade_pitch_bend {
+                                -2400..=2400
+                            } else {
+                                0..=127
+                            };
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong("From:");
+                                    ui.add(
+                                        egui::DragValue::new(from_val)
+                                            .range(val_range.clone()),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("->").strong());
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.strong("To:");
+                                    ui.add(egui::DragValue::new(to_val).range(val_range));
+                                });
+                            });
+
+                            ui.add_space(10.0);
+                            let res_cb = ui
+                                .add_enabled(
+                                    !has_atr,
+                                    egui::Checkbox::new(increase_res, "Increase Resolution by:"),
+                                )
+                                .on_disabled_hover_text(
+                                    "Disabled because selection already contains an Alternate-Time Region",
+                                );
+                            let _ = res_cb;
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    *increase_res && !has_atr,
+                                    egui::Slider::new(res_mult, 2..=10).show_value(false),
+                                );
+                                ui.add_enabled(
+                                    *increase_res && !has_atr,
+                                    egui::DragValue::new(res_mult).range(2..=10).suffix("x"),
+                                );
+                            });
+
+                            ui.add_space(10.0);
+                            ui.strong("Shape:");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(shape, FadeShape::Linear, "Linear");
+                                ui.radio_value(shape, FadeShape::Accel, "Accel");
+                                ui.radio_value(shape, FadeShape::Decel, "Decel");
+                            });
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    let any_selected = *fade_volume
+                        || *fade_pan
+                        || *fade_modulation
+                        || *fade_reverb
+                        || *fade_chorus
+                        || *fade_pitch_bend;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(any_selected, egui::Button::new("OK"))
+                            .clicked()
+                        {
+                            let mut ids = Vec::new();
+                            if *fade_pitch_bend {
+                                ids.push(track_fx::PITCH_BEND);
+                            } else {
+                                if *fade_volume {
+                                    ids.push(track_fx::VOLUME);
+                                }
+                                if *fade_pan {
+                                    ids.push(track_fx::PAN);
+                                }
+                                if *fade_modulation {
+                                    ids.push(track_fx::MODULATION);
+                                }
+                                if *fade_reverb {
+                                    ids.push(track_fx::REVERB);
+                                }
+                                if *fade_chorus {
+                                    ids.push(track_fx::CHORUS);
+                                }
+                            }
+                            let res = if *increase_res && !has_atr {
+                                Some(*res_mult)
+                            } else {
+                                None
+                            };
+                            match editor.apply_fade_slide(&ids, *from_val, *to_val, res, *shape) {
+                                Ok(()) => close = true,
+                                Err(err) => next_error = Some(err),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
         ActiveDialog::Tempo {
             bpm,
             apply_initial,
@@ -1064,11 +1286,27 @@ pub fn render_active_dialog(
                                 ui.selectable_value(tab, OptionsTab::General, "General");
                                 ui.selectable_value(tab, OptionsTab::Colors, "Colors & Themes");
                                 ui.selectable_value(tab, OptionsTab::Play, "Playback");
+                                ui.selectable_value(tab, OptionsTab::Songs, "Songs");
                             });
                             ui.separator();
 
                             match tab {
                                 OptionsTab::General => {
+                                    ui.strong("Help");
+                                    ui.separator();
+                                    if ui
+                                        .button(format!(
+                                            "{}  Keyboard Shortcuts & Effects Guide...",
+                                            icon::QUESTION
+                                        ))
+                                        .clicked()
+                                    {
+                                        open_help_shortcuts = true;
+                                    }
+                                    ui.add_space(8.0);
+
+                                    ui.strong("Behavior & Display");
+                                    ui.separator();
                                     ui.checkbox(&mut draft.scroll_bar_at_a_time, "Scroll a bar at a time");
                                     ui.checkbox(
                                         &mut draft.mouse_wheel_vertical,
@@ -1103,16 +1341,6 @@ pub fn render_active_dialog(
                                         &mut draft.debug,
                                         "Debug mode: dump .tbt binary diagnostics to debug/ on Open & Save",
                                     );
-                                    ui.add_space(6.0);
-                                    if ui
-                                        .button(format!(
-                                            "{}  Keyboard Shortcuts & Effects Guide...",
-                                            icon::QUESTION
-                                        ))
-                                        .clicked()
-                                    {
-                                        open_help_shortcuts = true;
-                                    }
                                 }
                                 OptionsTab::Colors => {
                                     ui.horizontal(|ui| {
@@ -1200,39 +1428,39 @@ pub fn render_active_dialog(
                                         ui.horizontal_top(|ui| {
                                             // Color Swatches
                                             let colors_resp = ui.vertical(|ui| {
-                                                ui.set_width(248.0);
+                                                ui.set_width(256.0);
                                                 let c = &mut active.colors;
                                                 egui::Grid::new("color_pickers")
                                                     .num_columns(2)
-                                                    .spacing([10.0, 5.0])
+                                                    .spacing([8.0, 4.0])
                                                     .show(ui, |ui| {
-                                                        color_row(ui, "Canvas Background", &mut c.background);
+                                                        color_row(ctx, ui, editor, "Canvas Background", &mut c.background);
                                                         ui.end_row();
-                                                        color_row(ui, "String Lines", &mut c.lines);
+                                                        color_row(ctx, ui, editor, "String Lines", &mut c.lines);
                                                         ui.end_row();
-                                                        color_row(ui, "Bar Lines", &mut c.bar_lines);
+                                                        color_row(ctx, ui, editor, "Bar Lines", &mut c.bar_lines);
                                                         ui.end_row();
-                                                        color_row(ui, "Tuning Text", &mut c.tuning_text);
+                                                        color_row(ctx, ui, editor, "Tuning Text", &mut c.tuning_text);
                                                         ui.end_row();
-                                                        color_row(ui, "Fret Numbers", &mut c.numbers);
+                                                        color_row(ctx, ui, editor, "Fret Numbers", &mut c.numbers);
                                                         ui.end_row();
-                                                        color_row(ui, "String Effects / (Soft)", &mut c.effects);
+                                                        color_row(ctx, ui, editor, "String Effects / (Soft)", &mut c.effects);
                                                         ui.end_row();
-                                                        color_row(ui, "Track Effects", &mut c.track_effects);
+                                                        color_row(ctx, ui, editor, "Track Effects", &mut c.track_effects);
                                                         ui.end_row();
-                                                        color_row(ui, "Blank Line Text", &mut c.blank_line_text);
+                                                        color_row(ctx, ui, editor, "Blank Line Text", &mut c.blank_line_text);
                                                         ui.end_row();
-                                                        color_row(ui, "Playback Highlight", &mut c.note_highlight);
+                                                        color_row(ctx, ui, editor, "Playback Highlight", &mut c.note_highlight);
                                                         ui.end_row();
-                                                        color_row(ui, "Accent / Selection", &mut c.accent);
+                                                        color_row(ctx, ui, editor, "Accent / Selection", &mut c.accent);
                                                         ui.end_row();
-                                                        color_row(ui, "Chrome Background", &mut c.chrome_bg);
+                                                        color_row(ctx, ui, editor, "Chrome Background", &mut c.chrome_bg);
                                                         ui.end_row();
-                                                        color_row(ui, "Chrome Surface", &mut c.chrome_surface);
+                                                        color_row(ctx, ui, editor, "Chrome Surface", &mut c.chrome_surface);
                                                         ui.end_row();
-                                                        color_row(ui, "Chrome Border", &mut c.chrome_border);
+                                                        color_row(ctx, ui, editor, "Chrome Border", &mut c.chrome_border);
                                                         ui.end_row();
-                                                        color_row(ui, "Chrome Text", &mut c.chrome_text);
+                                                        color_row(ctx, ui, editor, "Chrome Text", &mut c.chrome_text);
                                                         ui.end_row();
                                                     });
                                             }).response;
@@ -1350,6 +1578,7 @@ pub fn render_active_dialog(
                                     ui.add_space(10.0);
                                     ui.strong("Metronome");
                                     ui.separator();
+                                    ui.checkbox(&mut draft.metronome_enabled, "Enable metronome during playback");
                                     egui::Grid::new("opt_metro_grid")
                                         .num_columns(2)
                                         .spacing([14.0, 8.0])
@@ -1396,6 +1625,54 @@ pub fn render_active_dialog(
                                                 });
                                             ui.end_row();
                                         });
+                                }
+                                OptionsTab::Songs => {
+                                    ui.strong("TabIt Compatibility & Community Tabs");
+                                    ui.separator();
+                                    ui.add(
+                                        egui::Label::new(
+                                            "Rabit is fully compatible with TabIt (.tbt) tablature files. You can download tens of thousands of .tbt songs shared by other musicians at:",
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    ui.hyperlink("https://tabarea.net/");
+                                    ui.add_space(10.0);
+
+                                    ui.strong("Sample Songs");
+                                    ui.separator();
+                                    let samples = crate::embedded_songs::EMBEDDED_TBTS;
+                                    if samples.is_empty() {
+                                        ui.weak(
+                                            "No bundled .tbt files were found in assets/tbt at build time.",
+                                        );
+                                    } else {
+                                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("opt_sample_songs_scroll")
+                                                .max_height(260.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    for (idx, (name, _bytes)) in
+                                                        samples.iter().enumerate()
+                                                    {
+                                                        if ui
+                                                            .selectable_label(
+                                                                false,
+                                                                format!(
+                                                                    "{}  {name}",
+                                                                    icon::MUSIC_NOTES
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            dialog_action =
+                                                                DialogAction::OpenEmbeddedSong(idx);
+                                                            close = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    }
                                 }
                             }
                         }).response;
@@ -1518,8 +1795,11 @@ pub fn render_active_dialog(
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Create").clicked() {
-                        editor.new_blank_song(*spaces_per_bar, *num_bars, *tempo);
-                        scroll.scroll_to_cursor = true;
+                        dialog_action = DialogAction::CreateNewSong {
+                            spaces_per_bar: *spaces_per_bar,
+                            num_bars: *num_bars,
+                            tempo: *tempo,
+                        };
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1537,13 +1817,10 @@ pub fn render_active_dialog(
                 for i in 0..count {
                     let tr = &editor.song.tracks[i];
                     let is_ch10 = ch_map.get(i).copied() == Some(9);
-                    let name = if is_ch10 {
-                        gm_drum_kit_name(tr.clean_program).unwrap_or("Drums")
-                    } else {
-                        GM_INSTRUMENTS.get(tr.clean_program as usize).copied().unwrap_or("Instr")
-                    };
+                    let emoji = track_instrument_emoji(tr, is_ch10);
+                    let name = track_instrument_name(tr, is_ch10);
                     ui.horizontal(|ui| {
-                        ui.label(format!("Track {}: {}", i + 1, name));
+                        ui.label(format!("Track {}: {emoji} {name}", i + 1));
                         if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
                             action_move = Some((i, -1));
                         }
@@ -1657,59 +1934,94 @@ pub fn render_active_dialog(
             });
         }
         ActiveDialog::Atr {
-            den,
-            num,
-            fallback_plain_len,
+            mode,
+            custom_num,
+            custom_den,
         } => {
-            egui::Window::new("Alternate-Time Region (ATR)").collapsible(false).show(ctx, |ui| {
-                ui.label("Scales timing by Denominator / Numerator (e.g. 2/3 fits 3 triplets into 2 plain spaces):");
-                ui.horizontal(|ui| {
-                    if ui.small_button("2/3 (Triplet)").clicked() {
-                        *den = 2;
-                        *num = 3;
-                        *fallback_plain_len = 2;
-                    }
-                    if ui.small_button("4/5 (Quintuplet)").clicked() {
-                        *den = 4;
-                        *num = 5;
-                        *fallback_plain_len = 4;
-                    }
-                    if ui.small_button("1/2 (Half Space)").clicked() {
-                        *den = 1;
-                        *num = 2;
-                        *fallback_plain_len = 1;
+            egui::Window::new("Create Alternate-Time Region")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(350.0)
+                .show(ctx, |ui| {
+                    if let Some(sel) = editor.selection {
+                        let sel_count = sel.end_space.saturating_sub(sel.start_space) + 1;
+                        ui.radio_value(mode, AtrMode::Half32nd, "32nd note (2:1)");
+                        ui.radio_value(mode, AtrMode::Triplet, "Triplet (3:2)");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(mode, AtrMode::Custom, "Custom ratio:");
+                            let custom_en = *mode == AtrMode::Custom;
+                            ui.add_enabled(custom_en, egui::Label::new("Fit"));
+                            ui.add_enabled(
+                                custom_en,
+                                egui::DragValue::new(custom_num).range(1..=16),
+                            );
+                            ui.add_enabled(custom_en, egui::Label::new("spaces into every"));
+                            ui.add_enabled(
+                                custom_en,
+                                egui::DragValue::new(custom_den).range(1..=16),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        let space_word = if sel_count == 1 { "space is" } else { "spaces are" };
+                        ui.weak(format!("{sel_count} {space_word} selected."));
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                let (num, den) = match *mode {
+                                    AtrMode::Half32nd => (2u8, 1u8),
+                                    AtrMode::Triplet => (3u8, 2u8),
+                                    AtrMode::Custom => (*custom_num, *custom_den),
+                                };
+                                match editor.apply_atr(den, num) {
+                                    Ok(()) => close = true,
+                                    Err(err) => next_error = Some(err),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            "You must select at least 1 space before creating an alternate-time region.",
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            if ui.button("   OK   ").clicked() {
+                                close = true;
+                            }
+                        });
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(den).range(1..=16));
-                    ui.label("/");
-                    ui.add(egui::DragValue::new(num).range(1..=16));
-                });
-                if let Some(sel) = editor.selection {
-                    ui.weak(format!(
-                        "Applying across active selection ({} space(s)).",
-                        sel.end_space - sel.start_space + 1
-                    ));
-                } else {
+        }
+        ActiveDialog::Error(msg) => {
+            let msg_text = msg.clone();
+            egui::Window::new("Rabit")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(360.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("Plain spaces to replace:");
-                        ui.add(egui::DragValue::new(fallback_plain_len).range(1..=16));
+                        ui.label(
+                            egui::RichText::new(icon::WARNING)
+                                .size(24.0)
+                                .color(egui::Color32::from_rgb(239, 68, 68)),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(msg_text).wrap_mode(egui::TextWrapMode::Wrap),
+                        );
                     });
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Apply ATR").clicked() {
-                        editor.apply_atr(*den, *num, *fallback_plain_len);
-                        close = true;
-                    }
-                    if ui.button("Remove ATR at Cursor").clicked() {
-                        editor.remove_atr();
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        if ui.button("   OK   ").clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
         }
         ActiveDialog::ChordScaleHelper {
             tab,
@@ -1906,58 +2218,166 @@ pub fn render_active_dialog(
             egui::Window::new("Rabit Keyboard & Tablature Guide")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(540.0)
+                .default_width(620.0)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                        ui.heading("Navigation & Editing");
-                        ui.label("• 0–9: Enter fret / drum note (two digits combine up to Track Highest Note)");
-                        ui.label("• x / *: Enter Muted ('x') or Stop Ring ('*')");
-                        ui.label("• Spacebar / Backspace: Clear fret or text at cursor / selection");
-                        ui.label("• Ctrl+Backspace: Clear Track Effects at cursor / selection");
-                        ui.label("• Arrows / PageUp / PageDown / Home / End: Navigate strings, spaces, bars, tracks");
-                        ui.label("• Click & Drag or Shift+Arrows: Select range (Shift+PgDn expands to all tracks)");
-                        ui.label("• Ctrl+A: Open Track Properties for current track");
-                        ui.label("• Ctrl+Z / Ctrl+Y: Multi-level Undo / Redo");
-                        ui.label("• Ctrl+D / Ctrl+Shift+D: Duplicate current bar / Copy bar into next bar");
-                        ui.label("• Ctrl+Up / Ctrl+Down: Move note vertically between strings (pitch-preserving)");
-                        ui.label("• Del / Ins: Shift notes left / right on current track (Ctrl+ adds All Tracks)");
-                        ui.label("• Shift+Del / Shift+Ins: Shift bar lines left / right");
-                        ui.label("• Ctrl+G: Go to Bar");
-                        ui.add_space(6.0);
-                        ui.heading("Effects & Bar Markings");
-                        ui.label("• ( : Soft Note (85% velocity)");
-                        ui.label("• h / p / b / ^ / r / / / \\ / ~ / < / s / t / w / {: Visual guitar phrasing effects");
-                        ui.label("• F: Open Track Effects (V Volume, T Tempo, I Instrument, P Pan, R Reverb, C Chorus, M Mod, B Bend)");
-                        ui.label("• Shift+F: Quick-open Track Effects with last used effect");
-                        ui.label("• | (Pipe): Toggle Bar Line   |   Ctrl+B: Toggle Double Bar / Staff Break");
-                        ui.label("• [ and ]: Open Repeat / Close Repeat");
-                        ui.add_space(6.0);
-                        ui.heading("Playback & Zoom");
-                        ui.label("• F5 / F6 / F8: Play Current Track / Play All Tracks / Stop");
-                        ui.label("• Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+MouseWheel: Zoom canvas");
+                    egui::ScrollArea::vertical()
+                        .id_salt("help_shortcuts_scroll")
+                        .max_height(430.0)
+                        .show(ui, |ui| {
+                            shortcut_section(
+                                ui,
+                                "help_nav_edit",
+                                "Navigation & Note Entry",
+                                &[
+                                    ("0 - 9", "Enter fret or MIDI drum key (two digits combine up to Track Highest Note)"),
+                                    ("x / *", "Enter Muted String ('x') or Stop Ring ('*')"),
+                                    ("Spacebar", "Clear fret, text, effects, or cleanly aligned ATR slice"),
+                                    ("Backspace", "Clear fret or string effect at cursor"),
+                                    ("Arrows / PgUp / PgDn", "Navigate strings, spaces, bars, and tracks"),
+                                    ("Home / End", "Jump to beginning or end of active track"),
+                                ],
+                            );
+                            ui.add_space(10.0);
+
+                            shortcut_section(
+                                ui,
+                                "help_selection",
+                                "Selection & Structural Edits",
+                                &[
+                                    ("Drag / Shift+Arrows", "Select space range (Shift+PgDn expands selection to all tracks)"),
+                                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste selected spaces and track effects"),
+                                    ("Ins / Del", "Shift notes right / left on active track (Ctrl adds All Tracks)"),
+                                    ("Shift+Ins / Shift+Del", "Shift bar lines right / left across the song"),
+                                    ("Ctrl+Up / Ctrl+Down", "Move note vertically to adjacent string (pitch-preserving)"),
+                                    ("Ctrl+D / Ctrl+Shift+D", "Duplicate current bar / Copy bar into next bar"),
+                                    ("Ctrl+A / Ctrl+G", "Track Properties / Go to Bar"),
+                                    ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+                                ],
+                            );
+                            ui.add_space(10.0);
+
+                            shortcut_section(
+                                ui,
+                                "help_fx",
+                                "String & Track Effects",
+                                &[
+                                    ("(", "Soft Note (85% velocity)"),
+                                    ("h / p", "Hammer On / Pull Off"),
+                                    ("b / ^ / r", "Bend / Bend Up / Release Bend"),
+                                    ("/ / \\", "Slide Up / Slide Down"),
+                                    ("~ / < / {", "Vibrato / Harmonic / Tremolo"),
+                                    ("s / t / w", "Slap / Tap / Whammy Bar Bend"),
+                                    ("F / Shift+F", "Open Track Effects at cursor (Shift+F pre-selects last used effect)"),
+                                    ("Ctrl+Backspace", "Clear Track Effects at cursor or across selection"),
+                                    ("Right-Click Selection", "Open Fade/Slide Effect... automation or selective Clear... submenu"),
+                                ],
+                            );
+                            ui.add_space(10.0);
+
+                            shortcut_section(
+                                ui,
+                                "help_play",
+                                "Bars, Repeats & Playback",
+                                &[
+                                    ("| (Pipe) / Ctrl+B", "Toggle Bar Line / Toggle Double Bar (Staff Break)"),
+                                    ("[ / ]", "Toggle Open Repeat / Set Close Repeat count"),
+                                    ("F5 / F6 / F8", "Play Current Track / Play All Tracks / Stop Playback"),
+                                    ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom In / Zoom Out / Reset Zoom to 100% (or Ctrl+MouseWheel)"),
+                                ],
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
                     });
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
                 });
         }
-        ActiveDialog::ConfirmExit { doc_name } => {
-            egui::Window::new("Unsaved Changes")
+        ActiveDialog::ConfirmSaveAll { count } => {
+            egui::Window::new("Save All Open Tabs")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "Save changes to \"{doc_name}\" before exiting Rabit?"
+                        "Save all {count} open tabs? Any untitled tabs will prompt for a file location."
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save All").clicked() {
+                            dialog_action = DialogAction::ConfirmSaveAll;
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::ConfirmCloseTab { tab_idx, doc_name } => {
+            let idx = *tab_idx;
+            egui::Window::new("Unsaved Tab Changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Save changes to \"{doc_name}\" before closing this tab?"
                     ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
-                            exit_decision = ExitDialogDecision::SaveAndExit;
+                            dialog_action = DialogAction::CloseTabSaveAndClose(idx);
                             close = true;
                         }
-                        if ui.button("Exit Anyway").clicked() {
-                            exit_decision = ExitDialogDecision::DiscardAndExit;
+                        if ui.button("Don't Save").clicked() {
+                            dialog_action = DialogAction::CloseTabDiscardAndClose(idx);
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::ConfirmExit {
+            doc_name,
+            dirty_count,
+        } => {
+            egui::Window::new("Unsaved Changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if *dirty_count > 1 {
+                        ui.label(format!(
+                            "{dirty_count} open tabs have unsaved changes. Save \"{doc_name}\" first?"
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "Save changes to \"{doc_name}\" before exiting Rabit?"
+                        ));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let save_lbl = if *dirty_count > 1 {
+                            "Save & Next"
+                        } else {
+                            "Save"
+                        };
+                        if ui.button(save_lbl).clicked() {
+                            dialog_action = DialogAction::SaveAndExit;
+                            close = true;
+                        }
+                        let exit_lbl = if *dirty_count > 1 {
+                            "Discard All & Exit"
+                        } else {
+                            "Exit Anyway"
+                        };
+                        if ui.button(exit_lbl).clicked() {
+                            dialog_action = DialogAction::DiscardAndExit;
                             close = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1968,12 +2388,36 @@ pub fn render_active_dialog(
         }
     }
 
-    if open_help_shortcuts {
+    if let Some(err) = next_error {
+        *dlg = ActiveDialog::Error(err);
+    } else if open_help_shortcuts {
         *dlg = ActiveDialog::HelpShortcuts;
     } else if close {
         *dlg = ActiveDialog::None;
     }
-    exit_decision
+    dialog_action
+}
+
+fn shortcut_section(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    rows: &[(&str, &str)],
+) {
+    ui.heading(title);
+    ui.separator();
+    egui::Grid::new(id)
+        .num_columns(2)
+        .striped(true)
+        .spacing([18.0, 6.0])
+        .min_col_width(170.0)
+        .show(ui, |ui| {
+            for &(keys, desc) in rows {
+                ui.label(egui::RichText::new(keys).strong());
+                ui.add(egui::Label::new(desc).wrap_mode(egui::TextWrapMode::Wrap));
+                ui.end_row();
+            }
+        });
 }
 
 fn commit_options_draft(
@@ -2002,9 +2446,84 @@ fn commit_options_draft(
     }
 }
 
-fn color_row(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3]) {
+fn parse_clipboard_color(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let hex_candidate = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix("0x"))
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex_candidate.len() == 6 && hex_candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex_candidate[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex_candidate[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex_candidate[4..6], 16).ok()?;
+        return Some([r, g, b]);
+    }
+    if hex_candidate.len() == 3 && hex_candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex_candidate[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex_candidate[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex_candidate[2..3], 16).ok()? * 17;
+        return Some([r, g, b]);
+    }
+
+    let nums: Vec<u16> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u16>().ok())
+        .collect();
+    if nums.len() >= 3 && nums[0] <= 255 && nums[1] <= 255 && nums[2] <= 255 {
+        return Some([nums[0] as u8, nums[1] as u8, nums[2] as u8]);
+    }
+    None
+}
+
+fn color_row(
+    ctx: &Context,
+    ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    label: &str,
+    rgb: &mut [u8; 3],
+) {
     ui.label(label);
-    ui.color_edit_button_srgb(rgb);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.color_edit_button_srgb(rgb);
+        if ui
+            .small_button(icon::COPY)
+            .on_hover_text("Copy colour values")
+            .clicked()
+        {
+            if let Ok(mut guard) = LAST_COPIED_RGB.lock() {
+                *guard = Some(*rgb);
+            }
+            let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            ctx.copy_text(hex.clone());
+            editor.status_notice = Some(format!("Copied colour {hex}."));
+        }
+        if ui
+            .small_button(icon::CLIPBOARD)
+            .on_hover_text("Paste colour values")
+            .clicked()
+        {
+            let parsed = read_clipboard_text_os()
+                .and_then(|txt| parse_clipboard_color(&txt))
+                .or_else(|| LAST_COPIED_RGB.lock().ok().and_then(|g| *g));
+            if let Some(c) = parsed {
+                *rgb = c;
+                editor.status_notice = Some(format!(
+                    "Pasted colour #{:02X}{:02X}{:02X}.",
+                    c[0], c[1], c[2]
+                ));
+            } else {
+                editor.status_notice =
+                    Some("Clipboard does not contain a valid colour value.".to_string());
+            }
+        }
+    });
 }
 
 fn fmt_ms(ms: u64) -> String {

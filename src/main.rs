@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod editor;
+mod ipc;
 mod midi;
 mod model;
 mod tbt;
@@ -9,6 +10,10 @@ mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub mod embedded_songs {
+    include!(concat!(env!("OUT_DIR"), "/embedded_tbts.rs"));
+}
 
 #[cfg(has_embedded_logo)]
 pub const EMBEDDED_LOGO_PNG: Option<&[u8]> = Some(include_bytes!("../assets/logo.png"));
@@ -46,6 +51,13 @@ pub fn load_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn main() -> eframe::Result<()> {
+    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
+    let ipc_handle = match ipc::startup_or_forward(&cli_paths) {
+        ipc::InstanceStartup::ForwardedToExisting => return Ok(()),
+        ipc::InstanceStartup::Primary(handle) => handle,
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("rabit")
         .with_title("Untitled — Rabit")
@@ -69,6 +81,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rabit",
         native_options,
-        Box::new(|cc| Ok(Box::new(ui::RabitApp::new(cc)))),
+        Box::new(move |cc| {
+            ipc_handle.set_egui_context(cc.egui_ctx.clone());
+            Ok(Box::new(ui::RabitApp::new(cc, cli_paths, Some(ipc_handle))))
+        }),
     )
 }

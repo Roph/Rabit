@@ -13,6 +13,13 @@ pub enum PlayWhileEditingMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadeShape {
+    Linear,
+    Accel,
+    Decel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorPos {
     pub track_idx: usize,
     pub space_idx: usize,
@@ -432,6 +439,9 @@ impl EditorState {
                     tr.plain_to_track_space(p_end)
                 }
                 .min(tr.spaces.len().saturating_sub(1));
+                if s0 > s1 || s1 >= tr.spaces.len() {
+                    continue;
+                }
                 for sp in s0..=s1 {
                     tr.spaces[sp].notes = [0; 8];
                     tr.spaces[sp].effects = [0; 8];
@@ -439,9 +449,38 @@ impl EditorState {
                     tr.spaces[sp].bottom_text = None;
                     tr.track_effects.remove(&sp);
                 }
+
+                // Spacebar also silently reverts cleanly-aligned ATR slices to normal spaces
+                if !is_backspace
+                    && (s0..=s1).any(|sp| tr.spaces[sp].atr.is_some_and(|a| !a.is_normal()))
+                {
+                    let bounds = exact_plain_boundaries(&tr.spaces);
+                    let (p0_n, p0_d) = bounds[s0];
+                    let (p1_n, p1_d) = bounds[s1 + 1];
+                    if p0_d == 1 && p1_d == 1 && p1_n > p0_n {
+                        let restored_count = (p1_n - p0_n) as usize;
+                        let old_len = s1 - s0 + 1;
+                        let delta = restored_count as isize - old_len as isize;
+                        tr.spaces
+                            .splice(s0..=s1, vec![TrackSpace::default(); restored_count]);
+                        if delta != 0 {
+                            let mut next_fx = BTreeMap::new();
+                            for (&sp, effs) in &tr.track_effects {
+                                if sp < s0 {
+                                    next_fx.insert(sp, effs.clone());
+                                } else if sp > s1 {
+                                    let moved = (sp as isize + delta).max(0) as usize;
+                                    next_fx.insert(moved, effs.clone());
+                                }
+                            }
+                            tr.track_effects = next_fx;
+                        }
+                    }
+                }
             }
             self.selection = None;
             self.selection_anchor = None;
+            self.clamp_cursor();
             return;
         }
 
@@ -598,9 +637,9 @@ impl EditorState {
         true
     }
 
-    pub fn shift_notes(&mut self, all_tracks: bool, dir: isize) {
+    pub fn shift_notes(&mut self, all_tracks: bool, dir: isize) -> Result<(), String> {
         if dir == 0 {
-            return;
+            return Ok(());
         }
         let indices: Vec<usize> = if all_tracks {
             (0..self.song.tracks.len()).collect()
@@ -613,6 +652,36 @@ impl EditorState {
             .tracks
             .get(self.cursor.track_idx)
             .map_or(0, |t| t.track_space_to_plain(anchor_sp));
+
+        // Validate before mutating: inserting/deleting inside an ATR is disallowed in TabIt
+        for &ti in &indices {
+            let Some(tr) = self.song.tracks.get(ti) else { continue };
+            let start = if ti == self.cursor.track_idx {
+                anchor_sp
+            } else {
+                tr.plain_to_track_space(anchor_plain)
+            };
+            if start >= tr.spaces.len() {
+                continue;
+            }
+            if tr.spaces[start].atr.is_some_and(|a| !a.is_normal()) {
+                return Err(
+                    "Inserting or deleting spaces inside an Alternate-Time Region is not allowed."
+                        .to_string(),
+                );
+            }
+            if dir > 0
+                && tr
+                    .spaces
+                    .last()
+                    .is_some_and(|sp| sp.atr.is_some_and(|a| !a.is_normal()))
+            {
+                return Err(
+                    "Cannot insert spaces while an Alternate-Time Region reaches the end of the track."
+                        .to_string(),
+                );
+            }
+        }
 
         self.push_undo();
         for ti in indices {
@@ -627,7 +696,7 @@ impl EditorState {
                 continue;
             }
             if dir > 0 {
-                // Shift right: duplicate blank at start, pop end
+                // Shift right: insert blank normal space at start, pop end
                 tr.spaces.insert(start, TrackSpace::default());
                 tr.spaces.pop();
                 let mut new_fx = BTreeMap::new();
@@ -653,6 +722,7 @@ impl EditorState {
                 tr.track_effects = new_fx;
             }
         }
+        Ok(())
     }
 
     pub fn shift_bar_lines(&mut self, dir: isize) {
@@ -1061,54 +1131,87 @@ impl EditorState {
         }
     }
 
-    pub fn apply_atr(&mut self, den: u8, num: u8, fallback_plain_len: usize) {
-        if den <= 1 && num <= 1 {
-            self.remove_atr();
-            return;
-        }
-        let Some(tr) = self.current_track() else { return };
-        let positions = tr.space_plain_positions();
-        let (start_plain, end_plain) = if let Some(sel) = self.selection {
-            let s = sel.start_space.min(positions.len().saturating_sub(1));
-            let e = sel.end_space.min(positions.len().saturating_sub(1));
-            let sp = (positions[s].0 + 1e-6).floor() as usize;
-            let ep = (positions[e].0 + positions[e].1 - 1e-6).ceil() as usize;
-            (sp, ep.max(sp + 1))
+    pub fn is_cursor_in_atr(&self) -> bool {
+        self.current_track().is_some_and(|tr| {
+            tr.spaces
+                .get(self.cursor.space_idx)
+                .is_some_and(|sp| sp.atr.is_some_and(|a| !a.is_normal()))
+        })
+    }
+
+    pub fn can_remove_atr(&self) -> bool {
+        if let Some(sel) = self.selection {
+            let Some(tr) = self.song.tracks.get(sel.track_idx) else {
+                return false;
+            };
+            if tr.spaces.is_empty() {
+                return false;
+            }
+            let s = sel.start_space.min(tr.spaces.len() - 1);
+            let e = sel.end_space.min(tr.spaces.len() - 1).max(s);
+            (s..=e).any(|k| tr.spaces[k].atr.is_some_and(|a| !a.is_normal()))
         } else {
-            let sp = tr.track_space_to_plain(self.cursor.space_idx);
-            (sp, sp + fallback_plain_len.max(1))
+            self.is_cursor_in_atr()
+        }
+    }
+
+    pub fn apply_atr(&mut self, den: u8, num: u8) -> Result<(), String> {
+        let Some(sel) = self.selection else {
+            return Err(
+                "You must select at least 1 space before creating an alternate-time region."
+                    .to_string(),
+            );
         };
-        let end_plain = end_plain.min(self.song.plain_space_count);
-        let plain_span = end_plain.saturating_sub(start_plain);
-        if plain_span == 0 {
-            return;
+        let ti = sel.track_idx;
+        let Some(tr) = self.song.tracks.get(ti) else {
+            return Err("Invalid track selection.".to_string());
+        };
+        if tr.spaces.is_empty() {
+            return Err("Track has no spaces.".to_string());
         }
 
-        let start_idx = positions
-            .iter()
-            .position(|&(p, _)| p + 1e-6 >= start_plain as f64)
-            .unwrap_or(tr.spaces.len());
-        let end_idx = positions
-            .iter()
-            .position(|&(p, _)| p + 1e-6 >= end_plain as f64)
-            .unwrap_or(tr.spaces.len());
-        if end_idx <= start_idx {
-            return;
+        let start_idx = sel.start_space.min(tr.spaces.len() - 1);
+        let end_idx = sel.end_space.min(tr.spaces.len() - 1).max(start_idx);
+        for k in start_idx..=end_idx {
+            if tr.spaces[k].atr.is_some_and(|a| !a.is_normal()) {
+                return Err(
+                    "Cannot create an alternate-time region over an existing alternate-time region."
+                        .to_string(),
+                );
+            }
         }
 
         let d = den.max(1) as usize;
         let n = num.max(1) as usize;
-        let target_count = ((plain_span * n + d / 2) / d).max(1);
+        if d == n {
+            return Err("1:1 is normal time; choose a different ratio.".to_string());
+        }
+
+        let sel_count = end_idx - start_idx + 1;
+        if sel_count % d != 0 {
+            if d == 2 && n == 3 {
+                return Err(
+                    "The number of selected spaces must be an even multiple of 2 in order to create a triplet region."
+                        .to_string(),
+                );
+            }
+            return Err(format!(
+                "The number of selected spaces ({sel_count}) must be an exact multiple of {d} in order to create a {n}:{d} alternate-time region."
+            ));
+        }
+
+        let target_count = (sel_count / d) * n;
         let ratio = AtrRatio {
             den: den.max(1),
             num: num.max(1),
         };
 
         self.push_undo();
-        let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
+        let tr_mut = &mut self.song.tracks[ti];
+        let splice_end = end_idx + 1;
         let mut new_spaces = Vec::with_capacity(target_count);
         for k in 0..target_count {
-            let mut sp = if start_idx + k < end_idx {
+            let mut sp = if k < sel_count {
                 tr_mut.spaces[start_idx + k].clone()
             } else {
                 TrackSpace::default()
@@ -1117,16 +1220,15 @@ impl EditorState {
             new_spaces.push(sp);
         }
 
-        let old_len = end_idx - start_idx;
-        let delta = target_count as isize - old_len as isize;
-        tr_mut.spaces.splice(start_idx..end_idx, new_spaces);
+        let delta = target_count as isize - sel_count as isize;
+        tr_mut.spaces.splice(start_idx..splice_end, new_spaces);
 
         if delta != 0 {
             let mut next_fx = BTreeMap::new();
             for (&sp, effs) in &tr_mut.track_effects {
                 if sp < start_idx {
                     next_fx.insert(sp, effs.clone());
-                } else if sp >= end_idx {
+                } else if sp >= splice_end {
                     let moved = (sp as isize + delta).max(0) as usize;
                     next_fx.insert(moved, effs.clone());
                 } else if (sp - start_idx) < target_count {
@@ -1138,42 +1240,74 @@ impl EditorState {
 
         self.selection = None;
         self.selection_anchor = None;
+        self.cursor.track_idx = ti;
         self.cursor.space_idx = start_idx;
         self.clamp_cursor();
         self.status_notice = Some(format!(
-            "Applied {den}/{num} ATR ({target_count} spaces across {plain_span} plain)."
+            "Created {n}:{d} ATR ({target_count} spaces across {sel_count} plain spaces)."
         ));
+        Ok(())
     }
 
-    pub fn remove_atr(&mut self) {
-        let Some(tr) = self.current_track() else { return };
-        let cur = self.cursor.space_idx;
-        if cur >= tr.spaces.len()
-            || !tr.spaces[cur].atr.is_some_and(|a| !a.is_normal())
-        {
-            self.status_notice = Some("Cursor is not inside an Alternate-Time Region.".to_string());
-            return;
-        }
+    pub fn remove_atr(&mut self) -> Result<(), String> {
+        let (ti, s, e) = if let Some(sel) = self.selection {
+            let ti = sel.track_idx;
+            let Some(tr) = self.song.tracks.get(ti) else {
+                return Err("Invalid track selection.".to_string());
+            };
+            if tr.spaces.is_empty() {
+                return Err("Track has no spaces.".to_string());
+            }
+            let s = sel.start_space.min(tr.spaces.len() - 1);
+            let e = sel.end_space.min(tr.spaces.len() - 1).max(s);
+            if !(s..=e).any(|k| tr.spaces[k].atr.is_some_and(|a| !a.is_normal())) {
+                return Err("Selection does not contain an Alternate-Time Region.".to_string());
+            }
+            (ti, s, e)
+        } else {
+            let ti = self.cursor.track_idx;
+            let Some(tr) = self.song.tracks.get(ti) else {
+                return Err("No active track.".to_string());
+            };
+            let cur = self.cursor.space_idx;
+            let target_atr = tr
+                .spaces
+                .get(cur)
+                .and_then(|sp| sp.atr)
+                .filter(|a| !a.is_normal());
+            let Some(ratio) = target_atr else {
+                return Err("Cursor is not inside an Alternate-Time Region.".to_string());
+            };
+            let mut s = cur;
+            while s > 0 && tr.spaces[s - 1].atr == Some(ratio) {
+                s -= 1;
+            }
+            let mut e = cur;
+            while e + 1 < tr.spaces.len() && tr.spaces[e + 1].atr == Some(ratio) {
+                e += 1;
+            }
+            (ti, s, e)
+        };
 
-        let mut s = cur;
-        while s > 0 && tr.spaces[s - 1].atr.is_some_and(|a| !a.is_normal()) {
-            s -= 1;
-        }
-        let mut e = cur;
-        while e + 1 < tr.spaces.len() && tr.spaces[e + 1].atr.is_some_and(|a| !a.is_normal()) {
-            e += 1;
-        }
+        let restored_count = {
+            let tr = &self.song.tracks[ti];
+            let bounds = exact_plain_boundaries(&tr.spaces);
+            let (p0_n, p0_d) = bounds[s];
+            let (p1_n, p1_d) = bounds[e + 1];
+            if p0_d != 1 || p1_d != 1 || p1_n <= p0_n {
+                return Err(
+                    "The selected spaces do not map cleanly to an integer number of underlying normal spaces."
+                        .to_string(),
+                );
+            }
+            (p1_n - p0_n) as usize
+        };
 
-        let mut plain_span = 0.0f64;
-        for k in s..=e {
-            plain_span += tr.spaces[k].atr.map_or(1.0, |a| a.factor());
-        }
-        let restored_count = (plain_span.round() as usize).max(1);
         let old_len = e - s + 1;
         let delta = restored_count as isize - old_len as isize;
 
         self.push_undo();
-        let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
+        let tr_mut = &mut self.song.tracks[ti];
         let mut restored = Vec::with_capacity(restored_count);
         for k in 0..restored_count {
             let mut sp = if s + k <= e {
@@ -1203,9 +1337,11 @@ impl EditorState {
 
         self.selection = None;
         self.selection_anchor = None;
+        self.cursor.track_idx = ti;
         self.cursor.space_idx = s;
         self.clamp_cursor();
         self.status_notice = Some(format!("Restored {restored_count} normal space(s)."));
+        Ok(())
     }
 
     pub fn insert_configured_track(&mut self, mut tr: Track) {
@@ -1339,6 +1475,311 @@ impl EditorState {
             map.insert(sp, effects);
         }
     }
+
+    pub fn selection_contains_atr(&self) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let tracks: Vec<usize> = if self.select_all_tracks {
+            (0..self.song.tracks.len()).collect()
+        } else {
+            vec![sel.track_idx]
+        };
+        let Some(anchor_tr) = self.song.tracks.get(sel.track_idx) else {
+            return false;
+        };
+        let p_start = anchor_tr.track_space_to_plain(sel.start_space);
+        let p_end = anchor_tr.track_space_to_plain(sel.end_space);
+        for ti in tracks {
+            let Some(tr) = self.song.tracks.get(ti) else { continue };
+            let s0 = if ti == sel.track_idx {
+                sel.start_space
+            } else {
+                tr.plain_to_track_space(p_start)
+            };
+            let s1 = if ti == sel.track_idx {
+                sel.end_space
+            } else {
+                tr.plain_to_track_space(p_end)
+            }
+            .min(tr.spaces.len().saturating_sub(1));
+            if s0 <= s1
+                && (s0..=s1).any(|k| tr.spaces[k].atr.is_some_and(|a| !a.is_normal()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_specific_track_effects_in_selection(
+        &mut self,
+        effect_ids: &[u16],
+        label: &str,
+    ) {
+        let Some(sel) = self.selection else { return };
+        let Some(anchor_tr) = self.song.tracks.get(sel.track_idx) else { return };
+        let tracks_to_clear: Vec<usize> = if self.select_all_tracks {
+            (0..self.song.tracks.len()).collect()
+        } else {
+            vec![sel.track_idx]
+        };
+        let p_start = anchor_tr.track_space_to_plain(sel.start_space);
+        let p_end = anchor_tr.track_space_to_plain(sel.end_space);
+
+        let mut any_match = false;
+        for &ti in &tracks_to_clear {
+            let Some(tr) = self.song.tracks.get(ti) else { continue };
+            let s0 = if ti == sel.track_idx {
+                sel.start_space
+            } else {
+                tr.plain_to_track_space(p_start)
+            };
+            let s1 = if ti == sel.track_idx {
+                sel.end_space
+            } else {
+                tr.plain_to_track_space(p_end)
+            }
+            .min(tr.spaces.len().saturating_sub(1));
+            for sp in s0..=s1 {
+                if let Some(list) = tr.track_effects.get(&sp) {
+                    if list.iter().any(|fx| effect_ids.contains(&fx.id)) {
+                        any_match = true;
+                        break;
+                    }
+                }
+            }
+            if any_match {
+                break;
+            }
+        }
+
+        if !any_match {
+            self.status_notice = Some(format!("No {label} effects in selection."));
+            return;
+        }
+
+        self.push_undo();
+        for ti in tracks_to_clear {
+            let Some(tr) = self.song.tracks.get_mut(ti) else { continue };
+            let s0 = if ti == sel.track_idx {
+                sel.start_space
+            } else {
+                tr.plain_to_track_space(p_start)
+            };
+            let s1 = if ti == sel.track_idx {
+                sel.end_space
+            } else {
+                tr.plain_to_track_space(p_end)
+            }
+            .min(tr.spaces.len().saturating_sub(1));
+            for sp in s0..=s1 {
+                let remove_key = if let Some(list) = tr.track_effects.get_mut(&sp) {
+                    list.retain(|fx| !effect_ids.contains(&fx.id));
+                    list.is_empty()
+                } else {
+                    false
+                };
+                if remove_key {
+                    tr.track_effects.remove(&sp);
+                }
+            }
+        }
+        self.status_notice = Some(format!("Cleared {label} effects in selection."));
+    }
+
+    pub fn apply_fade_slide(
+        &mut self,
+        effect_ids: &[u16],
+        from_val: i32,
+        to_val: i32,
+        resolution_mult: Option<u8>,
+        shape: FadeShape,
+    ) -> Result<(), String> {
+        if effect_ids.is_empty() {
+            return Err("Select at least one track effect to fade or slide.".to_string());
+        }
+        let Some(sel) = self.selection else {
+            return Err("Select at least 3 spaces before applying Fade/Slide.".to_string());
+        };
+        let Some(anchor_tr) = self.song.tracks.get(sel.track_idx) else {
+            return Err("Invalid track selection.".to_string());
+        };
+        let sel_len = sel.end_space.saturating_sub(sel.start_space) + 1;
+        if sel_len < 3 {
+            return Err("Select at least 3 spaces before applying Fade/Slide.".to_string());
+        }
+        if resolution_mult.is_some() && self.selection_contains_atr() {
+            return Err(
+                "Cannot increase resolution inside a selection that already contains an Alternate-Time Region."
+                    .to_string(),
+            );
+        }
+
+        let is_pitch_bend = effect_ids.contains(&track_fx::PITCH_BEND);
+        let tracks_to_apply: Vec<usize> = if self.select_all_tracks {
+            (0..self.song.tracks.len()).collect()
+        } else {
+            vec![sel.track_idx]
+        };
+        let p_start = anchor_tr.track_space_to_plain(sel.start_space);
+        let p_end = anchor_tr.track_space_to_plain(sel.end_space);
+
+        self.push_undo();
+        let mut new_anchor_end = sel.end_space;
+        let mut total_placed = 0usize;
+
+        for ti in tracks_to_apply {
+            let Some(tr) = self.song.tracks.get_mut(ti) else { continue };
+            let s0 = if ti == sel.track_idx {
+                sel.start_space
+            } else {
+                tr.plain_to_track_space(p_start)
+            };
+            let s1 = if ti == sel.track_idx {
+                sel.end_space
+            } else {
+                tr.plain_to_track_space(p_end)
+            }
+            .min(tr.spaces.len().saturating_sub(1));
+            if s1 < s0 || s1.saturating_sub(s0) + 1 < 2 {
+                continue;
+            }
+
+            let n_steps = if let Some(mult) = resolution_mult {
+                let m = (mult as usize).clamp(2, 10);
+                let orig_len = s1 - s0 + 1;
+                let new_len = orig_len * m;
+                let ratio = AtrRatio {
+                    den: 1,
+                    num: m as u8,
+                };
+                let orig_slice = tr.spaces[s0..=s1].to_vec();
+                let mut expanded = vec![
+                    TrackSpace {
+                        atr: Some(ratio),
+                        ..TrackSpace::default()
+                    };
+                    new_len
+                ];
+                for (k, mut orig_sp) in orig_slice.into_iter().enumerate() {
+                    orig_sp.atr = Some(ratio);
+                    expanded[k * m] = orig_sp;
+                }
+                tr.spaces.splice(s0..=s1, expanded);
+
+                let delta = new_len as isize - orig_len as isize;
+                let mut next_fx = BTreeMap::new();
+                for (&sp, effs) in &tr.track_effects {
+                    if sp < s0 {
+                        next_fx.insert(sp, effs.clone());
+                    } else if sp <= s1 {
+                        let mut filtered = effs.clone();
+                        filtered.retain(|fx| !effect_ids.contains(&fx.id));
+                        if !filtered.is_empty() {
+                            next_fx.insert(s0 + (sp - s0) * m, filtered);
+                        }
+                    } else {
+                        let moved = (sp as isize + delta).max(0) as usize;
+                        next_fx.insert(moved, effs.clone());
+                    }
+                }
+                tr.track_effects = next_fx;
+                new_len
+            } else {
+                for sp in s0..=s1 {
+                    let remove_key = if let Some(list) = tr.track_effects.get_mut(&sp) {
+                        list.retain(|fx| !effect_ids.contains(&fx.id));
+                        list.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_key {
+                        tr.track_effects.remove(&sp);
+                    }
+                }
+                s1 - s0 + 1
+            };
+
+            if ti == sel.track_idx {
+                new_anchor_end = s0 + n_steps - 1;
+            }
+
+            let denom = (n_steps.saturating_sub(1)).max(1) as f64;
+            let mut last_emitted: Option<i32> = None;
+
+            for i in 0..n_steps {
+                let t = (i as f64) / denom;
+                let progress = match shape {
+                    FadeShape::Linear => t,
+                    FadeShape::Decel => (1.0 + 15.0 * t).ln() / 16.0_f64.ln(),
+                    FadeShape::Accel => 1.0 - (1.0 + 15.0 * (1.0 - t)).ln() / 16.0_f64.ln(),
+                };
+                let raw = (from_val as f64 + (to_val - from_val) as f64 * progress).round() as i32;
+                let clamped = if is_pitch_bend {
+                    raw.clamp(-2400, 2400)
+                } else {
+                    raw.clamp(0, 127)
+                };
+
+                if i == 0 || last_emitted != Some(clamped) {
+                    last_emitted = Some(clamped);
+                    let encoded = if is_pitch_bend {
+                        (clamped as i16) as u16
+                    } else {
+                        clamped as u16
+                    };
+                    let list = tr.track_effects.entry(s0 + i).or_default();
+                    for &id in effect_ids {
+                        list.push(TrackEffectChange { id, value: encoded });
+                    }
+                    total_placed += 1;
+                }
+            }
+        }
+
+        self.last_track_fx_id = effect_ids.first().copied();
+        self.selection = Some(SelectionRange {
+            track_idx: sel.track_idx,
+            start_space: sel.start_space,
+            end_space: new_anchor_end,
+        });
+        self.clamp_cursor();
+        self.status_notice = Some(format!(
+            "Applied Fade/Slide ({total_placed} keyframe step(s))."
+        ));
+        Ok(())
+    }
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn exact_plain_boundaries(spaces: &[TrackSpace]) -> Vec<(i128, i128)> {
+    let mut out = Vec::with_capacity(spaces.len() + 1);
+    let (mut cur_n, mut cur_d) = (0i128, 1i128);
+    out.push((cur_n, cur_d));
+    for sp in spaces {
+        let (f_n, f_d) = match sp.atr {
+            Some(a) if !a.is_normal() => (a.den.max(1) as i128, a.num.max(1) as i128),
+            _ => (1i128, 1i128),
+        };
+        let next_n = cur_n * f_d + f_n * cur_d;
+        let next_d = cur_d * f_d;
+        let g = gcd_i128(next_n, next_d);
+        cur_n = next_n / g;
+        cur_d = next_d / g;
+        out.push((cur_n, cur_d));
+    }
+    out
 }
 
 #[allow(dead_code)]

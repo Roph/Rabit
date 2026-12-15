@@ -1,18 +1,19 @@
 pub mod canvas;
 pub mod dialogs;
 
-use crate::editor::{EditorState, PlayWhileEditingMode};
+use crate::editor::{EditorState, FadeShape, PlayWhileEditingMode};
+use crate::ipc::{bring_app_to_foreground, IpcCommand, IpcPrimaryHandle};
 use crate::midi::MidiEngine;
 use crate::model::{
-    string_effect_from_char, track_fx, tuning_presets_for, InstrumentKind, Track, MUTED_STRING,
-    STOPPED_STRING,
+    string_effect_from_char, track_fx, track_instrument_emoji, tuning_presets_for, InstrumentKind,
+    Song, Track, MUTED_STRING, STOPPED_STRING,
 };
 use crate::tbt::{dump_tbt_debug_report, export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
 use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
-    apply_theme_to_egui, render_active_dialog, ActiveDialog, ControllerChoice, ExitDialogDecision,
-    HelperTab, OptionsTab, TrackPropTab,
+    apply_theme_to_egui, render_active_dialog, ActiveDialog, AtrMode, ControllerChoice,
+    DialogAction, HelperTab, OptionsTab, TrackPropTab,
 };
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Event, FontId, Key, Layout, Pos2, Rect, Sense,
@@ -20,27 +21,92 @@ use egui::{
 };
 use egui_phosphor::regular as icon;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+struct TabDocument {
+    id: u64,
+    editor: EditorState,
+    scroll: CanvasScrollState,
+    title_fallback: Option<String>,
+    highlight_until: Option<Instant>,
+}
+
+impl TabDocument {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            editor: EditorState::new(),
+            scroll: CanvasScrollState::default(),
+            title_fallback: None,
+            highlight_until: None,
+        }
+    }
+
+    fn base_name(&self) -> String {
+        if let Some(path) = &self.editor.file_path {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string())
+        } else if !self.editor.song.metadata.title.trim().is_empty() {
+            self.editor.song.metadata.title.trim().to_string()
+        } else if let Some(fallback) = &self.title_fallback {
+            fallback.clone()
+        } else {
+            "Untitled".to_string()
+        }
+    }
+
+    fn display_name(&self) -> String {
+        let base = self.base_name();
+        if self.editor.dirty {
+            format!("{base} *")
+        } else {
+            base
+        }
+    }
+
+    fn first_track_emoji(&self) -> &'static str {
+        let ch_map = self.editor.song.compute_midi_channel_map();
+        if let Some(tr) = self.editor.song.tracks.first() {
+            let is_ch10 = ch_map.first().copied() == Some(9);
+            track_instrument_emoji(tr, is_ch10)
+        } else {
+            "🎵"
+        }
+    }
+}
 
 pub struct RabitApp {
-    pub editor: EditorState,
+    tabs: Vec<TabDocument>,
+    active_tab: usize,
+    next_tab_id: u64,
+    tab_scroll_offset: f32,
+    ensure_active_tab_visible: bool,
+    dragging_tab: Option<usize>,
     pub options: AppOptions,
     pub midi: MidiEngine,
     pub dialog: ActiveDialog,
-    pub scroll: CanvasScrollState,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
-    last_non_zero_metro_vol: u8,
+    playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
     playback_start_pos: Option<(usize, usize)>,
     was_playing: bool,
     allow_close: bool,
+    _ipc_handle: Option<IpcPrimaryHandle>,
+    ipc_rx: Option<mpsc::Receiver<IpcCommand>>,
 }
 
 impl RabitApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cli_paths: Vec<PathBuf>,
+        mut ipc_handle: Option<IpcPrimaryHandle>,
+    ) -> Self {
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        register_windows_emoji_fonts(&mut fonts);
         cc.egui_ctx.set_fonts(fonts);
 
         let options = AppOptions::load();
@@ -50,57 +116,131 @@ impl RabitApp {
         let _ = midi.open_port(&options.preferred_midi_port);
 
         let logo_tex = load_logo_texture(&cc.egui_ctx);
-
-        let last_non_zero_metro_vol = if options.metronome_volume > 0 {
-            options.metronome_volume
-        } else {
-            110
-        };
+        let ipc_rx = ipc_handle.as_mut().map(|h| {
+            let (_dummy_tx, dummy_rx) = mpsc::channel();
+            std::mem::replace(&mut h.rx, dummy_rx)
+        });
 
         let mut app = Self {
+            tabs: vec![TabDocument::new(1)],
+            active_tab: 0,
+            next_tab_id: 2,
+            tab_scroll_offset: 0.0,
+            ensure_active_tab_visible: false,
+            dragging_tab: None,
             last_theme_name: options.active_theme_name.clone(),
-            last_non_zero_metro_vol,
+            playback_tab_id: None,
             playback_mode_all: None,
             playback_start_pos: None,
             was_playing: false,
             allow_close: false,
-            editor: EditorState::new(),
             options,
             midi,
             dialog: ActiveDialog::None,
-            scroll: CanvasScrollState::default(),
             logo_tex,
+            _ipc_handle: ipc_handle,
+            ipc_rx,
         };
 
-        if let Some(arg_path) = std::env::args().nth(1) {
-            app.open_path(PathBuf::from(arg_path));
+        for p in cli_paths {
+            app.open_path(p);
         }
 
         app
     }
 
-    fn document_base_name(&self) -> String {
-        if let Some(path) = &self.editor.file_path {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Untitled".to_string())
-        } else if !self.editor.song.metadata.title.trim().is_empty() {
-            self.editor.song.metadata.title.trim().to_string()
-        } else {
-            "Untitled".to_string()
+    fn current_doc(&self) -> &TabDocument {
+        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    fn current_doc_mut(&mut self) -> &mut TabDocument {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[idx]
+    }
+
+    fn current_editor(&self) -> &EditorState {
+        &self.current_doc().editor
+    }
+
+    fn current_editor_mut(&mut self) -> &mut EditorState {
+        &mut self.current_doc_mut().editor
+    }
+
+    fn normalize_path_key(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(path)
+            } else {
+                path.to_path_buf()
+            }
+        });
+        let raw = resolved.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        #[cfg(target_os = "windows")]
+        {
+            clean.replace('/', "\\").to_ascii_lowercase()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            clean.to_string()
         }
     }
 
-    fn document_display_name(&self) -> String {
-        let base = self.document_base_name();
-        if self.editor.dirty {
-            format!("{base} *")
+    fn open_loaded_song(
+        &mut self,
+        song: Song,
+        file_path: Option<PathBuf>,
+        title_fallback: Option<String>,
+        notice: String,
+    ) {
+        if self.tabs.len() == 1
+            && !self.tabs[0].editor.dirty
+            && self.tabs[0].editor.file_path.is_none()
+            && self.tabs[0].editor.song.is_effectively_blank()
+        {
+            self.stop_playback_now(false);
+            self.tabs[0].editor.load_song(song, file_path);
+            self.tabs[0].scroll = CanvasScrollState::default();
+            self.tabs[0].scroll.scroll_to_cursor = true;
+            self.tabs[0].title_fallback = title_fallback;
+            self.tabs[0].highlight_until = None;
+            self.tabs[0].editor.status_notice = Some(notice);
+            self.active_tab = 0;
         } else {
-            base
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let mut doc = TabDocument::new(id);
+            doc.editor.load_song(song, file_path);
+            doc.scroll.scroll_to_cursor = true;
+            doc.title_fallback = title_fallback;
+            doc.highlight_until = Some(Instant::now() + Duration::from_millis(900));
+            doc.editor.status_notice = Some(notice);
+            self.tabs.push(doc);
+            self.active_tab = self.tabs.len() - 1;
+            self.ensure_active_tab_visible = true;
         }
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        let key = Self::normalize_path_key(&path);
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.editor
+                .file_path
+                .as_ref()
+                .is_some_and(|p| Self::normalize_path_key(p) == key)
+        }) {
+            self.active_tab = existing_idx;
+            self.ensure_active_tab_visible = true;
+            self.tabs[existing_idx].highlight_until =
+                Some(Instant::now() + Duration::from_millis(1200));
+            let name = self.tabs[existing_idx].base_name();
+            self.tabs[existing_idx].editor.status_notice =
+                Some(format!("Switched to already-open {name}"));
+            return;
+        }
+
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let dbg_path = if self.options.debug {
@@ -116,21 +256,19 @@ impl RabitApp {
 
                 match parse_tbt_file(&bytes) {
                     Ok(song) => {
-                        self.stop_playback_now(false);
-                        self.editor.load_song(song, Some(path.clone()));
                         self.options.record_recent_file(&path);
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        self.editor.status_notice = Some(match dbg_path {
+                        let notice = match dbg_path {
                             Some(dp) => format!("Opened {name} | Debug: {}", dp.display()),
                             None => format!("Opened {name}"),
-                        });
-                        self.scroll.scroll_to_cursor = true;
+                        };
+                        self.open_loaded_song(song, Some(path), None, notice);
                     }
                     Err(e) => {
-                        self.editor.status_notice = Some(match dbg_path {
+                        self.current_editor_mut().status_notice = Some(match dbg_path {
                             Some(dp) => format!("{e} | Debug: {}", dp.display()),
                             None => e,
                         });
@@ -138,9 +276,54 @@ impl RabitApp {
                 }
             }
             Err(e) => {
-                self.editor.status_notice =
+                self.current_editor_mut().status_notice =
                     Some(format!("Could not read {}: {e}", path.display()));
             }
+        }
+    }
+
+    fn open_embedded_song(&mut self, sample_idx: usize) {
+        let Some(&(rel_name, bytes)) = crate::embedded_songs::EMBEDDED_TBTS.get(sample_idx) else {
+            self.dialog = ActiveDialog::Error("Embedded sample song not found.".to_string());
+            return;
+        };
+        let display_stem = Path::new(rel_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel_name.to_string());
+        match parse_tbt_file(bytes) {
+            Ok(song) => {
+                let notice = format!("Opened sample song: {display_stem}");
+                self.open_loaded_song(song, None, Some(display_stem), notice);
+            }
+            Err(e) => {
+                self.dialog = ActiveDialog::Error(format!("Failed to parse {display_stem}: {e}"));
+            }
+        }
+    }
+
+    fn create_new_song_tab(&mut self, spaces_per_bar: usize, num_bars: usize, tempo: u16) {
+        if self.tabs.len() == 1
+            && !self.tabs[0].editor.dirty
+            && self.tabs[0].editor.file_path.is_none()
+            && self.tabs[0].editor.song.is_effectively_blank()
+        {
+            self.stop_playback_now(false);
+            self.tabs[0].editor.new_blank_song(spaces_per_bar, num_bars, tempo);
+            self.tabs[0].title_fallback = None;
+            self.tabs[0].scroll = CanvasScrollState::default();
+            self.tabs[0].scroll.scroll_to_cursor = true;
+            self.active_tab = 0;
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let mut doc = TabDocument::new(id);
+            doc.editor.new_blank_song(spaces_per_bar, num_bars, tempo);
+            doc.scroll.scroll_to_cursor = true;
+            doc.highlight_until = Some(Instant::now() + Duration::from_millis(800));
+            self.tabs.push(doc);
+            self.active_tab = self.tabs.len() - 1;
+            self.ensure_active_tab_visible = true;
         }
     }
 
@@ -153,10 +336,92 @@ impl RabitApp {
         }
     }
 
+    fn dirty_tab_indices(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| if t.editor.dirty { Some(i) } else { None })
+            .collect()
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        let Some(doc) = self.tabs.get(idx) else {
+            return;
+        };
+        if doc.editor.dirty {
+            self.active_tab = idx;
+            self.dialog = ActiveDialog::ConfirmCloseTab {
+                tab_idx: idx,
+                doc_name: doc.base_name(),
+            };
+        } else {
+            self.force_close_tab(idx);
+        }
+    }
+
+    fn force_close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if Some(self.tabs[idx].id) == self.playback_tab_id {
+            self.stop_playback_now(false);
+        }
+        if self.tabs.len() <= 1 {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs[0] = TabDocument::new(id);
+            self.active_tab = 0;
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab > idx {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() {
+            return;
+        }
+        let keep_id = self.tabs[keep_idx].id;
+        for i in (0..self.tabs.len()).rev() {
+            if self.tabs[i].id != keep_id && !self.tabs[i].editor.dirty {
+                if Some(self.tabs[i].id) == self.playback_tab_id {
+                    self.stop_playback_now(false);
+                }
+                self.tabs.remove(i);
+            }
+        }
+        if let Some(new_keep) = self.tabs.iter().position(|t| t.id == keep_id) {
+            self.active_tab = new_keep;
+        } else {
+            self.active_tab = 0;
+        }
+        if let Some(dirty_other) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id != keep_id && t.editor.dirty)
+            .map(|(i, _)| i)
+        {
+            self.active_tab = dirty_other;
+            self.dialog = ActiveDialog::ConfirmCloseTab {
+                tab_idx: dirty_other,
+                doc_name: self.tabs[dirty_other].base_name(),
+            };
+        }
+    }
+
     fn request_exit(&mut self, ctx: &Context) {
-        if !self.allow_close && self.editor.dirty {
+        let dirty = self.dirty_tab_indices();
+        if !self.allow_close && !dirty.is_empty() {
+            let first = dirty[0];
+            self.active_tab = first;
             self.dialog = ActiveDialog::ConfirmExit {
-                doc_name: self.document_base_name(),
+                doc_name: self.tabs[first].base_name(),
+                dirty_count: dirty.len(),
             };
         } else {
             self.allow_close = true;
@@ -164,14 +429,23 @@ impl RabitApp {
         }
     }
 
-    fn save_tbt(&mut self, save_as: bool) {
-        let target = if save_as || self.editor.file_path.is_none() {
-            let default_name = if let Some(p) = &self.editor.file_path {
+    fn save_tab_at(&mut self, idx: usize, save_as: bool) -> bool {
+        let Some(doc) = self.tabs.get(idx) else {
+            return false;
+        };
+        let target = if save_as || doc.editor.file_path.is_none() {
+            let default_name = if let Some(p) = &doc.editor.file_path {
                 p.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "untitled.tbt".to_string())
-            } else if !self.editor.song.metadata.title.trim().is_empty() {
-                format!("{}.tbt", self.editor.song.metadata.title.trim())
+            } else if !doc.editor.song.metadata.title.trim().is_empty() {
+                format!("{}.tbt", doc.editor.song.metadata.title.trim())
+            } else if let Some(fallback) = &doc.title_fallback {
+                if fallback.to_ascii_lowercase().ends_with(".tbt") {
+                    fallback.clone()
+                } else {
+                    format!("{fallback}.tbt")
+                }
             } else {
                 "untitled.tbt".to_string()
             };
@@ -180,11 +454,14 @@ impl RabitApp {
                 .set_file_name(&default_name)
                 .save_file()
         } else {
-            self.editor.file_path.clone()
+            doc.editor.file_path.clone()
         };
 
-        let Some(path) = target else { return };
-        match write_tbt_file(&self.editor.song) {
+        let Some(path) = target else {
+            return false;
+        };
+        let write_res = write_tbt_file(&self.tabs[idx].editor.song);
+        match write_res {
             Ok(bytes) => {
                 let dbg_path = if self.options.debug {
                     let stem = path
@@ -198,33 +475,67 @@ impl RabitApp {
                 };
                 match std::fs::write(&path, bytes) {
                     Ok(_) => {
-                        self.editor.file_path = Some(path.clone());
-                        self.editor.dirty = false;
+                        self.tabs[idx].editor.file_path = Some(path.clone());
+                        self.tabs[idx].editor.dirty = false;
+                        self.tabs[idx].title_fallback = None;
+                        self.options.record_recent_file(&path);
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        self.editor.status_notice = Some(match dbg_path {
+                        self.tabs[idx].editor.status_notice = Some(match dbg_path {
                             Some(dp) => format!("Saved {name} | Debug: {}", dp.display()),
                             None => format!("Saved {name}"),
                         });
+                        true
                     }
-                    Err(e) => self.editor.status_notice = Some(format!("Write error: {e}")),
+                    Err(e) => {
+                        self.tabs[idx].editor.status_notice = Some(format!("Write error: {e}"));
+                        false
+                    }
                 }
             }
-            Err(e) => self.editor.status_notice = Some(e),
+            Err(e) => {
+                self.tabs[idx].editor.status_notice = Some(e);
+                false
+            }
         }
     }
 
+    fn save_tbt(&mut self, save_as: bool) {
+        let idx = self.active_tab;
+        let _ = self.save_tab_at(idx, save_as);
+    }
+
+    fn save_all_tabs(&mut self) {
+        let mut saved_count = 0usize;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].editor.dirty {
+                if self.save_tab_at(i, false) {
+                    saved_count += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let msg = if saved_count == 0 {
+            "All open documents are already up to date.".to_string()
+        } else {
+            format!("Saved {saved_count} modified document(s).")
+        };
+        self.current_editor_mut().status_notice = Some(msg);
+    }
+
     fn open_track_properties(&mut self, track_idx: usize) {
-        if let Some(tr) = self.editor.song.tracks.get(track_idx) {
+        let opts = &self.options;
+        let editor = &self.current_doc().editor;
+        if let Some(tr) = editor.song.tracks.get(track_idx) {
             let matched = tuning_presets_for(tr.instrument_kind)
                 .iter()
                 .find(|p| p.offsets == tr.tuning)
                 .map(|p| p.name.to_string())
                 .or_else(|| {
-                    self.options
-                        .user_tunings
+                    opts.user_tunings
                         .iter()
                         .find(|u| u.instrument_kind == tr.instrument_kind && u.offsets == tr.tuning)
                         .map(|u| u.name.clone())
@@ -246,11 +557,11 @@ impl RabitApp {
     fn open_add_track_dialog(&mut self) {
         let kind = InstrumentKind::Guitar6;
         let space_count = self
-            .editor
+            .current_editor()
             .song
             .tracks
             .first()
-            .map_or(self.editor.song.plain_space_count, |t| t.spaces.len());
+            .map_or(self.current_editor().song.plain_space_count, |t| t.spaces.len());
         let mut draft = Track::new(kind, space_count, 0);
         draft.tuning = self.options.default_tuning_for(kind);
         let matched = tuning_presets_for(kind)
@@ -266,7 +577,7 @@ impl RabitApp {
             })
             .unwrap_or_else(|| "(Custom)".to_string());
         self.dialog = ActiveDialog::TrackProperties {
-            track_idx: self.editor.song.tracks.len(),
+            track_idx: self.current_editor().song.tracks.len(),
             is_new_track: true,
             tab: TrackPropTab::Main,
             draft,
@@ -278,10 +589,11 @@ impl RabitApp {
     }
 
     fn open_track_effects(&mut self, quick_last: bool) {
-        let ti = self.editor.cursor.track_idx;
-        let sp = self.editor.cursor.space_idx;
+        let editor = self.current_editor();
+        let ti = editor.cursor.track_idx;
+        let sp = editor.cursor.space_idx;
 
-        let mut tempo_val = self.editor.song.initial_tempo.clamp(30, 500);
+        let mut tempo_val = editor.song.initial_tempo.clamp(30, 500);
         let (
             mut prog_val,
             mut let_ring,
@@ -293,7 +605,7 @@ impl RabitApp {
             mut pan_val,
             mut reverb_val,
             mut chorus_val,
-        ) = if let Some(tr) = self.editor.song.tracks.get(ti) {
+        ) = if let Some(tr) = editor.song.tracks.get(ti) {
             (
                 tr.clean_program,
                 !tr.dont_let_ring,
@@ -321,7 +633,7 @@ impl RabitApp {
         let mut en_reverb = false;
         let mut en_chorus = false;
 
-        if let Some(tr) = self.editor.song.tracks.get(ti) {
+        if let Some(tr) = editor.song.tracks.get(ti) {
             for (&eff_sp, list) in tr.track_effects.range(..=sp) {
                 for fx in list {
                     match fx.id {
@@ -402,7 +714,7 @@ impl RabitApp {
                 || en_reverb
                 || en_chorus)
         {
-            match self.editor.last_track_fx_id.unwrap_or(track_fx::VOLUME) {
+            match editor.last_track_fx_id.unwrap_or(track_fx::VOLUME) {
                 track_fx::TEMPO => en_tempo = true,
                 track_fx::INSTRUMENT => en_instr = true,
                 track_fx::VOLUME => en_volume = true,
@@ -447,33 +759,67 @@ impl RabitApp {
         };
     }
 
+    fn open_fade_slide_dialog(&mut self) {
+        let sel_len = self
+            .current_editor()
+            .selection
+            .map_or(0, |s| s.end_space.saturating_sub(s.start_space) + 1);
+        if sel_len < 3 {
+            self.dialog = ActiveDialog::Error(
+                "Select at least 3 spaces on a track before applying a Fade/Slide Effect."
+                    .to_string(),
+            );
+            return;
+        }
+        self.dialog = ActiveDialog::FadeSlide {
+            fade_volume: false,
+            fade_pan: false,
+            fade_modulation: false,
+            fade_reverb: false,
+            fade_chorus: true,
+            fade_pitch_bend: false,
+            from_val: 0,
+            to_val: 127,
+            increase_res: false,
+            res_mult: 4,
+            shape: FadeShape::Linear,
+        };
+    }
+
     fn start_play(&mut self, current_track_only: bool) {
-        self.playback_start_pos = Some((self.editor.cursor.track_idx, self.editor.cursor.space_idx));
-        let start_plain = self
+        let doc = self.current_doc();
+        let doc_id = doc.id;
+        let start_pos = (doc.editor.cursor.track_idx, doc.editor.cursor.space_idx);
+        let start_plain = doc
             .editor
             .current_track()
-            .map_or(0, |t| t.track_space_to_plain(self.editor.cursor.space_idx));
+            .map_or(0, |t| t.track_space_to_plain(doc.editor.cursor.space_idx));
         let only = if current_track_only {
-            Some(self.editor.cursor.track_idx)
+            Some(doc.editor.cursor.track_idx)
         } else {
             None
         };
-        match self.midi.start_playback(
-            &self.editor.song,
+        let ignore_rep = doc.editor.ignore_repeats_on_playback;
+        let res = self.midi.start_playback(
+            &self.tabs[self.active_tab].editor.song,
             start_plain,
             only,
-            self.editor.ignore_repeats_on_playback,
+            ignore_rep,
             &self.options,
-        ) {
+        );
+        match res {
             Ok(()) => {
+                self.playback_tab_id = Some(doc_id);
                 self.playback_mode_all = Some(!current_track_only);
+                self.playback_start_pos = Some(start_pos);
                 self.was_playing = true;
             }
             Err(e) => {
+                self.playback_tab_id = None;
                 self.playback_mode_all = None;
                 self.playback_start_pos = None;
                 self.was_playing = false;
-                self.editor.status_notice = Some(e);
+                self.current_editor_mut().status_notice = Some(e);
             }
         }
     }
@@ -483,23 +829,30 @@ impl RabitApp {
         self.midi.stop();
         self.was_playing = false;
         self.playback_mode_all = None;
+        let target_idx = self
+            .playback_tab_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or(self.active_tab);
+        self.playback_tab_id = None;
         if apply_rewind {
-            if self.options.rewind_on_stop {
+            let rewind = self.options.rewind_on_stop;
+            let doc = &mut self.tabs[target_idx];
+            if rewind {
                 if let Some((start_ti, start_sp)) = self.playback_start_pos.take() {
-                    let ti = start_ti.min(self.editor.song.tracks.len().saturating_sub(1));
-                    self.editor
-                        .set_cursor(ti, start_sp, self.editor.cursor.visual_string);
-                    self.scroll.scroll_to_cursor = true;
+                    let ti = start_ti.min(doc.editor.song.tracks.len().saturating_sub(1));
+                    doc.editor
+                        .set_cursor(ti, start_sp, doc.editor.cursor.visual_string);
+                    doc.scroll.scroll_to_cursor = true;
                 }
             } else if snap.is_playing {
-                if let Some(tr) = self.editor.current_track() {
+                if let Some(tr) = doc.editor.current_track() {
                     let stopped_sp = tr.plain_to_track_space(snap.current_plain_space);
-                    self.editor.set_cursor(
-                        self.editor.cursor.track_idx,
+                    doc.editor.set_cursor(
+                        doc.editor.cursor.track_idx,
                         stopped_sp,
-                        self.editor.cursor.visual_string,
+                        doc.editor.cursor.visual_string,
                     );
-                    self.scroll.scroll_to_cursor = true;
+                    doc.scroll.scroll_to_cursor = true;
                 }
             }
         }
@@ -507,12 +860,7 @@ impl RabitApp {
     }
 
     fn toggle_metronome(&mut self) {
-        if self.options.metronome_volume > 0 {
-            self.last_non_zero_metro_vol = self.options.metronome_volume;
-            self.options.metronome_volume = 0;
-        } else {
-            self.options.metronome_volume = self.last_non_zero_metro_vol.max(100);
-        }
+        self.options.metronome_enabled = !self.options.metronome_enabled;
         self.options.save();
     }
 
@@ -528,9 +876,21 @@ impl RabitApp {
         self.options.zoom = next_pct as f32 / 100.0;
     }
 
+    fn try_shift_notes(&mut self, all_tracks: bool, dir: isize) {
+        if let Err(msg) = self.current_editor_mut().shift_notes(all_tracks, dir) {
+            self.dialog = ActiveDialog::Error(msg);
+        }
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
         let dialog_open = !matches!(self.dialog, ActiveDialog::None);
         if dialog_open {
+            if matches!(self.dialog, ActiveDialog::Error(_))
+                && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape))
+            {
+                self.dialog = ActiveDialog::None;
+                return;
+            }
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.dialog = ActiveDialog::None;
             }
@@ -546,8 +906,6 @@ impl RabitApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        // Discrete Ctrl+MouseWheel zoom: strictly 1 ±5% step per physical wheel event
-        // (avoids egui's multi-frame smoothed zoom_delta() jumping multiple steps).
         let mut wheel_zoom_steps = 0_i32;
         for ev in &events {
             match ev {
@@ -616,40 +974,60 @@ impl RabitApp {
                 self.save_tbt(shift);
                 return;
             }
+            if ctx.input(|i| i.key_pressed(Key::W)) {
+                if self.tabs.len() > 1 {
+                    self.request_close_tab(self.active_tab);
+                }
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(Key::Tab)) && self.tabs.len() > 1 {
+                if shift {
+                    self.active_tab = if self.active_tab == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_tab - 1
+                    };
+                } else {
+                    self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                }
+                self.ensure_active_tab_visible = true;
+                return;
+            }
             if ctx.input(|i| i.key_pressed(Key::Z)) {
-                self.editor.undo();
+                self.current_editor_mut().undo();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Y)) {
-                self.editor.redo();
+                self.current_editor_mut().redo();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::X)) {
-                self.editor.copy(true);
+                self.current_editor_mut().copy(true);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::C)) {
-                self.editor.copy(false);
+                self.current_editor_mut().copy(false);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::V)) {
-                self.editor.paste();
+                self.current_editor_mut().paste();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::D)) {
                 if shift {
-                    self.editor.paste_bar_into_next();
+                    self.current_editor_mut().paste_bar_into_next();
                 } else {
-                    self.editor.duplicate_current_bar();
+                    self.current_editor_mut().duplicate_current_bar();
                 }
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::B)) {
-                self.editor.toggle_staff_break();
+                self.current_editor_mut().toggle_staff_break();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::A)) {
-                self.open_track_properties(self.editor.cursor.track_idx);
+                let ti = self.current_editor().cursor.track_idx;
+                self.open_track_properties(ti);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::G)) {
@@ -657,31 +1035,32 @@ impl RabitApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Backspace)) {
-                self.editor.clear_track_effects_at_cursor_or_selection();
+                self.current_editor_mut()
+                    .clear_track_effects_at_cursor_or_selection();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                self.editor.shift_notes(true, -1);
+                self.try_shift_notes(true, -1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Insert)) {
-                self.editor.shift_notes(true, 1);
+                self.try_shift_notes(true, 1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                self.editor.move_note_vertical(-1);
+                self.current_editor_mut().move_note_vertical(-1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-                self.editor.move_note_vertical(1);
+                self.current_editor_mut().move_note_vertical(1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                self.editor.shift_notes(shift, -1);
+                self.try_shift_notes(shift, -1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-                self.editor.shift_notes(shift, 1);
+                self.try_shift_notes(shift, 1);
                 return;
             }
             return;
@@ -689,91 +1068,98 @@ impl RabitApp {
 
         if alt {
             if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                self.editor.shift_bar_lines(-1);
+                self.current_editor_mut().shift_bar_lines(-1);
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-                self.editor.shift_bar_lines(1);
+                self.current_editor_mut().shift_bar_lines(1);
                 return;
             }
         }
 
         if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-            self.editor.move_cursor_spaces(-1, shift);
-            self.scroll.scroll_to_cursor = true;
+            let doc = self.current_doc_mut();
+            doc.editor.move_cursor_spaces(-1, shift);
+            doc.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-            self.editor.move_cursor_spaces(1, shift);
-            self.scroll.scroll_to_cursor = true;
+            let doc = self.current_doc_mut();
+            doc.editor.move_cursor_spaces(1, shift);
+            doc.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-            self.editor.move_cursor_string(-1);
+            self.current_editor_mut().move_cursor_string(-1);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-            self.editor.move_cursor_string(1);
+            self.current_editor_mut().move_cursor_string(1);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::PageUp)) {
-            self.editor.move_cursor_bar(-1, shift);
-            self.scroll.scroll_to_cursor = true;
+            let doc = self.current_doc_mut();
+            doc.editor.move_cursor_bar(-1, shift);
+            doc.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::PageDown)) {
-            if shift && self.editor.selection.is_some() && !self.editor.select_all_tracks {
-                self.editor.select_all_tracks = true;
-                self.editor.status_notice = Some("Selection Mode: All Tracks".to_string());
+            let doc = self.current_doc_mut();
+            if shift && doc.editor.selection.is_some() && !doc.editor.select_all_tracks {
+                doc.editor.select_all_tracks = true;
+                doc.editor.status_notice = Some("Selection Mode: All Tracks".to_string());
             } else {
-                self.editor.move_cursor_bar(1, shift);
-                self.scroll.scroll_to_cursor = true;
+                doc.editor.move_cursor_bar(1, shift);
+                doc.scroll.scroll_to_cursor = true;
             }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Home)) {
-            self.editor
-                .set_cursor(self.editor.cursor.track_idx, 0, self.editor.cursor.visual_string);
-            self.scroll.scroll_to_cursor = true;
+            let doc = self.current_doc_mut();
+            doc.editor
+                .set_cursor(doc.editor.cursor.track_idx, 0, doc.editor.cursor.visual_string);
+            doc.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::End)) {
-            let last = self
+            let doc = self.current_doc_mut();
+            let last = doc
                 .editor
                 .current_track()
                 .map_or(0, |t| t.spaces.len().saturating_sub(1));
-            self.editor
-                .set_cursor(self.editor.cursor.track_idx, last, self.editor.cursor.visual_string);
-            self.scroll.scroll_to_cursor = true;
+            doc.editor
+                .set_cursor(doc.editor.cursor.track_idx, last, doc.editor.cursor.visual_string);
+            doc.scroll.scroll_to_cursor = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Backspace)) {
-            self.editor.clear_at_cursor_or_selection(true);
+            self.current_editor_mut().clear_at_cursor_or_selection(true);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Delete)) {
             if shift {
-                self.editor.shift_bar_lines(-1);
+                self.current_editor_mut().shift_bar_lines(-1);
             } else {
-                self.editor.shift_notes(false, -1);
+                self.try_shift_notes(false, -1);
             }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Insert)) {
             if shift {
-                self.editor.shift_bar_lines(1);
+                self.current_editor_mut().shift_bar_lines(1);
             } else {
-                self.editor.shift_notes(false, 1);
+                self.try_shift_notes(false, 1);
             }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Space)) {
-            let on_text_row = self.editor.current_track().is_some_and(|t| {
-                self.editor.cursor.visual_string == -1
-                    || self.editor.cursor.visual_string == t.string_count as isize
+            let doc = self.current_doc_mut();
+            let on_text_row = doc.editor.current_track().is_some_and(|t| {
+                doc.editor.cursor.visual_string == -1
+                    || doc.editor.cursor.visual_string == t.string_count as isize
             });
             if !on_text_row {
-                self.editor.clear_at_cursor_or_selection(false);
+                doc.editor.clear_at_cursor_or_selection(false);
                 return;
             }
         }
@@ -781,47 +1167,53 @@ impl RabitApp {
         for ev in events {
             if let Event::Text(text) = ev {
                 for ch in text.chars() {
-                    let on_text_row = self.editor.current_track().is_some_and(|t| {
-                        self.editor.cursor.visual_string == -1
-                            || self.editor.cursor.visual_string == t.string_count as isize
+                    let on_text_row = self.current_editor().current_track().is_some_and(|t| {
+                        self.current_editor().cursor.visual_string == -1
+                            || self.current_editor().cursor.visual_string == t.string_count as isize
                     });
                     if on_text_row {
-                        self.editor.enter_text_char(ch);
+                        self.current_editor_mut().enter_text_char(ch);
                         continue;
                     }
 
                     if let Some(digit) = ch.to_digit(10) {
-                        if self.editor.enter_fret_digit(digit as u8) {
+                        if self.current_editor_mut().enter_fret_digit(digit as u8) {
+                            let doc = &self.tabs[self.active_tab];
                             self.midi.preview_space(
-                                &self.editor.song,
-                                self.editor.cursor.track_idx,
-                                self.editor.cursor.space_idx,
-                                self.editor.play_while_editing,
+                                &doc.editor.song,
+                                doc.editor.cursor.track_idx,
+                                doc.editor.cursor.space_idx,
+                                doc.editor.play_while_editing,
                                 &self.options,
                             );
                         }
                     } else if ch == 'x' || ch == 'X' {
-                        if self.editor.enter_muted_or_stopped(MUTED_STRING) {
+                        if self
+                            .current_editor_mut()
+                            .enter_muted_or_stopped(MUTED_STRING)
+                        {
+                            let doc = &self.tabs[self.active_tab];
                             self.midi.preview_space(
-                                &self.editor.song,
-                                self.editor.cursor.track_idx,
-                                self.editor.cursor.space_idx,
-                                self.editor.play_while_editing,
+                                &doc.editor.song,
+                                doc.editor.cursor.track_idx,
+                                doc.editor.cursor.space_idx,
+                                doc.editor.play_while_editing,
                                 &self.options,
                             );
                         }
                     } else if ch == '*' {
-                        self.editor.enter_muted_or_stopped(STOPPED_STRING);
+                        self.current_editor_mut()
+                            .enter_muted_or_stopped(STOPPED_STRING);
                     } else if ch == 'f' || ch == 'F' {
                         self.open_track_effects(shift);
                     } else if ch == '|' {
-                        self.editor.toggle_barline_at_cursor();
+                        self.current_editor_mut().toggle_barline_at_cursor();
                     } else if ch == '[' {
-                        self.editor.toggle_open_repeat();
+                        self.current_editor_mut().toggle_open_repeat();
                     } else if ch == ']' {
                         self.dialog = ActiveDialog::RepeatClose { count: 2 };
                     } else if let Some(eff_code) = string_effect_from_char(ch) {
-                        self.editor.toggle_string_effect(eff_code);
+                        self.current_editor_mut().toggle_string_effect(eff_code);
                     }
                 }
             }
@@ -848,6 +1240,12 @@ impl RabitApp {
             }
             if ui.button("Save As .tbt... (Ctrl+Shift+S)").clicked() {
                 self.save_tbt(true);
+                ui.close_menu();
+            }
+            if self.tabs.len() > 1 && ui.button("Save All...").clicked() {
+                self.dialog = ActiveDialog::ConfirmSaveAll {
+                    count: self.tabs.len(),
+                };
                 ui.close_menu();
             }
             ui.separator();
@@ -885,8 +1283,8 @@ impl RabitApp {
                 ui.close_menu();
             }
             if ui.button("Export ASCII Text (.txt)...").clicked() {
-                let indices: Vec<usize> = (0..self.editor.song.tracks.len()).collect();
-                let preview = export_ascii_text(&self.editor.song, 80, true, &indices);
+                let indices: Vec<usize> = (0..self.current_editor().song.tracks.len()).collect();
+                let preview = export_ascii_text(&self.current_editor().song, 80, true, &indices);
                 self.dialog = ActiveDialog::ExportText {
                     all_tracks: true,
                     line_width: 80,
@@ -912,28 +1310,25 @@ impl RabitApp {
         });
 
         ui.menu_button("Edit", |ui| {
+            let can_undo = !self.current_editor().undo_stack.is_empty();
             if ui
-                .add_enabled(
-                    !self.editor.undo_stack.is_empty(),
-                    egui::Button::new("Undo (Ctrl+Z)"),
-                )
+                .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
                 .clicked()
             {
-                self.editor.undo();
+                self.current_editor_mut().undo();
                 ui.close_menu();
             }
+            let can_redo = !self.current_editor().redo_stack.is_empty();
             if ui
-                .add_enabled(
-                    !self.editor.redo_stack.is_empty(),
-                    egui::Button::new("Redo (Ctrl+Y)"),
-                )
+                .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
                 .clicked()
             {
-                self.editor.redo();
+                self.current_editor_mut().redo();
                 ui.close_menu();
             }
             ui.separator();
-            let can_sel_all = self.editor.selection.is_some() && !self.editor.select_all_tracks;
+            let can_sel_all = self.current_editor().selection.is_some()
+                && !self.current_editor().select_all_tracks;
             if ui
                 .add_enabled(
                     can_sel_all,
@@ -941,102 +1336,110 @@ impl RabitApp {
                 )
                 .clicked()
             {
-                self.editor.select_all_tracks = true;
-                self.editor.status_notice = Some("Selection Mode: All Tracks".to_string());
+                let ed = self.current_editor_mut();
+                ed.select_all_tracks = true;
+                ed.status_notice = Some("Selection Mode: All Tracks".to_string());
+                ui.close_menu();
+            }
+            let can_copy = self.current_editor().has_copyable_content();
+            if ui
+                .add_enabled(can_copy, egui::Button::new("Cut (Ctrl+X)"))
+                .clicked()
+            {
+                self.current_editor_mut().copy(true);
                 ui.close_menu();
             }
             if ui
-                .add_enabled(
-                    self.editor.has_copyable_content(),
-                    egui::Button::new("Cut (Ctrl+X)"),
-                )
+                .add_enabled(can_copy, egui::Button::new("Copy (Ctrl+C)"))
                 .clicked()
             {
-                self.editor.copy(true);
+                self.current_editor_mut().copy(false);
                 ui.close_menu();
             }
+            let can_paste = self.current_editor().has_valid_clipboard();
             if ui
-                .add_enabled(
-                    self.editor.has_copyable_content(),
-                    egui::Button::new("Copy (Ctrl+C)"),
-                )
+                .add_enabled(can_paste, egui::Button::new("Paste (Ctrl+V)"))
                 .clicked()
             {
-                self.editor.copy(false);
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(
-                    self.editor.has_valid_clipboard(),
-                    egui::Button::new("Paste (Ctrl+V)"),
-                )
-                .clicked()
-            {
-                self.editor.paste();
+                self.current_editor_mut().paste();
                 ui.close_menu();
             }
             ui.separator();
             if ui.button("Clear (Space)").clicked() {
-                self.editor.clear_at_cursor_or_selection(false);
+                self.current_editor_mut().clear_at_cursor_or_selection(false);
                 ui.close_menu();
             }
             if ui.button("Clear Track Effects (Ctrl+BkSp)").clicked() {
-                self.editor.clear_track_effects_at_cursor_or_selection();
+                self.current_editor_mut()
+                    .clear_track_effects_at_cursor_or_selection();
+                ui.close_menu();
+            }
+            let sel_len = self
+                .current_editor()
+                .selection
+                .map_or(0, |s| s.end_space.saturating_sub(s.start_space) + 1);
+            if ui
+                .add_enabled(sel_len >= 3, egui::Button::new("Fade/Slide Effect..."))
+                .on_disabled_hover_text("Select at least 3 spaces on a track")
+                .clicked()
+            {
+                self.open_fade_slide_dialog();
                 ui.close_menu();
             }
             ui.separator();
             ui.menu_button("Shift", |ui| {
                 if ui.button("Shift Notes Left (Del)").clicked() {
-                    self.editor.shift_notes(false, -1);
+                    self.try_shift_notes(false, -1);
                     ui.close_menu();
                 }
                 if ui.button("Shift Notes Right (Ins)").clicked() {
-                    self.editor.shift_notes(false, 1);
+                    self.try_shift_notes(false, 1);
                     ui.close_menu();
                 }
                 ui.separator();
                 if ui.button("Shift Notes Left on All Tracks (Ctrl+Del)").clicked() {
-                    self.editor.shift_notes(true, -1);
+                    self.try_shift_notes(true, -1);
                     ui.close_menu();
                 }
                 if ui.button("Shift Notes Right on All Tracks (Ctrl+Ins)").clicked() {
-                    self.editor.shift_notes(true, 1);
+                    self.try_shift_notes(true, 1);
                     ui.close_menu();
                 }
                 ui.separator();
                 if ui.button("Shift Bar Lines Left (Shift+Del)").clicked() {
-                    self.editor.shift_bar_lines(-1);
+                    self.current_editor_mut().shift_bar_lines(-1);
                     ui.close_menu();
                 }
                 if ui.button("Shift Bar Lines Right (Shift+Ins)").clicked() {
-                    self.editor.shift_bar_lines(1);
+                    self.current_editor_mut().shift_bar_lines(1);
                     ui.close_menu();
                 }
             });
             if ui.button("Move Note Up (Ctrl+Up)").clicked() {
-                self.editor.move_note_vertical(-1);
+                self.current_editor_mut().move_note_vertical(-1);
                 ui.close_menu();
             }
             if ui.button("Move Note Down (Ctrl+Down)").clicked() {
-                self.editor.move_note_vertical(1);
+                self.current_editor_mut().move_note_vertical(1);
                 ui.close_menu();
             }
             ui.separator();
             if ui.button("Duplicate Current Bar (Ctrl+D)").clicked() {
-                self.editor.duplicate_current_bar();
+                self.current_editor_mut().duplicate_current_bar();
                 ui.close_menu();
             }
             if ui.button("Copy Bar Into Next Bar (Ctrl+Shift+D)").clicked() {
-                self.editor.paste_bar_into_next();
+                self.current_editor_mut().paste_bar_into_next();
                 ui.close_menu();
             }
             if ui.button("Insert Chord / Scale Helper...").clicked() {
+                let start_vs = self.current_editor().cursor.visual_string.max(0) as usize;
                 self.dialog = ActiveDialog::ChordScaleHelper {
                     tab: HelperTab::Chord,
                     root_fret: 0,
                     chord_idx: 0,
                     scale_idx: 2,
-                    start_visual_str: self.editor.cursor.visual_string.max(0) as usize,
+                    start_visual_str: start_vs,
                     step_spaces: 2,
                 };
                 ui.close_menu();
@@ -1050,12 +1453,13 @@ impl RabitApp {
 
         ui.menu_button("Song", |ui| {
             if ui.button("Title & Comments...").clicked() {
-                self.dialog = ActiveDialog::TitleComments(self.editor.song.metadata.clone());
+                self.dialog =
+                    ActiveDialog::TitleComments(self.current_editor().song.metadata.clone());
                 ui.close_menu();
             }
             if ui.button("Tempo & Tap Tempo...").clicked() {
                 self.dialog = ActiveDialog::Tempo {
-                    bpm: self.editor.song.initial_tempo.clamp(30, 500),
+                    bpm: self.current_editor().song.initial_tempo.clamp(30, 500),
                     apply_initial: true,
                     last_tap: None,
                     tap_intervals: Vec::new(),
@@ -1076,27 +1480,46 @@ impl RabitApp {
                 ui.close_menu();
             }
             if ui.button("Toggle Bar Line at Cursor (|)").clicked() {
-                self.editor.toggle_barline_at_cursor();
+                self.current_editor_mut().toggle_barline_at_cursor();
                 ui.close_menu();
             }
             if ui.button("Toggle Double Bar / Staff Break (Ctrl+B)").clicked() {
-                self.editor.toggle_staff_break();
+                self.current_editor_mut().toggle_staff_break();
                 ui.close_menu();
             }
             if ui.button("Toggle Open Repeat ([)").clicked() {
-                self.editor.toggle_open_repeat();
+                self.current_editor_mut().toggle_open_repeat();
                 ui.close_menu();
             }
             if ui.button("Repeat Close (])...").clicked() {
                 self.dialog = ActiveDialog::RepeatClose { count: 2 };
                 ui.close_menu();
             }
-            if ui.button("Alternate-Time Region (ATR)...").clicked() {
+            let has_selection = self.current_editor().selection.is_some();
+            if ui
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Create Alternate-Time Region..."),
+                )
+                .on_disabled_hover_text("Select at least 1 space first")
+                .clicked()
+            {
                 self.dialog = ActiveDialog::Atr {
-                    den: 2,
-                    num: 3,
-                    fallback_plain_len: 2,
+                    mode: AtrMode::Triplet,
+                    custom_num: 3,
+                    custom_den: 2,
                 };
+                ui.close_menu();
+            }
+            let can_rm_atr = self.current_editor().can_remove_atr();
+            if ui
+                .add_enabled(can_rm_atr, egui::Button::new("Remove Alternate-Time Region"))
+                .on_disabled_hover_text("Place cursor inside or select an Alternate-Time Region")
+                .clicked()
+            {
+                if let Err(msg) = self.current_editor_mut().remove_atr() {
+                    self.dialog = ActiveDialog::Error(msg);
+                }
                 ui.close_menu();
             }
             ui.separator();
@@ -1108,7 +1531,8 @@ impl RabitApp {
 
         ui.menu_button("Track", |ui| {
             if ui.button("Track Properties... (Ctrl+A)").clicked() {
-                self.open_track_properties(self.editor.cursor.track_idx);
+                let ti = self.current_editor().cursor.track_idx;
+                self.open_track_properties(ti);
                 ui.close_menu();
             }
             if ui.button("Track Effects at Cursor (F)...").clicked() {
@@ -1126,57 +1550,510 @@ impl RabitApp {
             }
         });
     }
+
+    fn render_tab_bar(
+        &mut self,
+        ctx: &Context,
+        bg_chrome: Color32,
+        surface: Color32,
+        border_c: Color32,
+        accent_c: Color32,
+        text_fg: Color32,
+        muted_fg: Color32,
+    ) {
+        let show_tab_bar = self.tabs.len() > 1;
+        let anim_t = ctx.animate_value_with_time(
+            egui::Id::new("rabit_tab_bar_anim"),
+            if show_tab_bar { 1.0 } else { 0.0 },
+            0.14,
+        );
+        if anim_t <= 0.01 {
+            return;
+        }
+        if anim_t < 0.999 && show_tab_bar {
+            ctx.request_repaint();
+        } else if anim_t > 0.01 && !show_tab_bar {
+            ctx.request_repaint();
+        }
+
+        let bar_h = (28.0 * anim_t).round().max(1.0);
+        let tab_bg_inactive = Color32::from_rgb(
+            surface.r().saturating_sub(8),
+            surface.g().saturating_sub(8),
+            surface.b().saturating_sub(8),
+        );
+
+        enum TabBarAction {
+            None,
+            Select(usize),
+            Close(usize),
+            CloseOthers(usize),
+            Swap(usize, usize),
+        }
+
+        let mut pending = TabBarAction::None;
+
+        egui::TopBottomPanel::top("rabit_tab_bar")
+            .exact_height(bar_h)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_chrome)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .inner_margin(egui::Margin::symmetric(6, 0)),
+            )
+            .show(ctx, |ui| {
+                if anim_t < 0.5 {
+                    return;
+                }
+                let avail_rect = ui.max_rect();
+                let tab_gap = 4.0_f32;
+                let min_tab_w = 112.0_f32;
+                let max_tab_w = 192.0_f32;
+
+                let tab_widths: Vec<f32> = self
+                    .tabs
+                    .iter()
+                    .map(|doc| {
+                        let label = format!("{} {}", doc.first_track_emoji(), doc.display_name());
+                        let g = ui.painter().layout_no_wrap(
+                            label,
+                            FontId::proportional(12.0),
+                            text_fg,
+                        );
+                        (g.size().x + 36.0).clamp(min_tab_w, max_tab_w)
+                    })
+                    .collect();
+
+                let total_tabs_w: f32 = tab_widths.iter().sum::<f32>()
+                    + (self.tabs.len().saturating_sub(1) as f32) * tab_gap;
+                let arrow_w = 22.0_f32;
+                let needs_scroll = total_tabs_w > avail_rect.width();
+                let strip_left = if needs_scroll {
+                    avail_rect.left() + arrow_w + 2.0
+                } else {
+                    avail_rect.left()
+                };
+                let strip_right = if needs_scroll {
+                    avail_rect.right() - arrow_w - 2.0
+                } else {
+                    avail_rect.right()
+                };
+                let strip_w = (strip_right - strip_left).max(1.0);
+                let max_scroll = (total_tabs_w - strip_w).max(0.0);
+                if self.ensure_active_tab_visible {
+                    self.ensure_active_tab_visible = false;
+                    let mut acc = 0.0_f32;
+                    for (i, &tw) in tab_widths.iter().enumerate() {
+                        if i == self.active_tab {
+                            let tab_left = acc;
+                            let tab_right = acc + tw;
+                            if tab_left < self.tab_scroll_offset {
+                                self.tab_scroll_offset = tab_left;
+                            } else if tab_right > self.tab_scroll_offset + strip_w {
+                                self.tab_scroll_offset = tab_right - strip_w;
+                            }
+                            break;
+                        }
+                        acc += tw + tab_gap;
+                    }
+                }
+                self.tab_scroll_offset = self.tab_scroll_offset.clamp(0.0, max_scroll);
+
+                if needs_scroll {
+                    let left_rect = Rect::from_min_max(
+                        Pos2::new(avail_rect.left(), avail_rect.top() + 3.0),
+                        Pos2::new(avail_rect.left() + arrow_w, avail_rect.bottom() - 3.0),
+                    );
+                    let l_resp = ui.allocate_rect(left_rect, Sense::click());
+                    let l_en = self.tab_scroll_offset > 0.5;
+                    if l_resp.hovered() && l_en {
+                        ui.painter().rect_filled(left_rect, CornerRadius::same(3), surface);
+                    }
+                    ui.painter().text(
+                        left_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icon::CARET_LEFT,
+                        FontId::proportional(13.0),
+                        if l_en { text_fg } else { muted_fg },
+                    );
+                    if l_resp.clicked() && l_en {
+                        self.tab_scroll_offset = (self.tab_scroll_offset - 120.0).max(0.0);
+                    }
+
+                    let right_rect = Rect::from_min_max(
+                        Pos2::new(avail_rect.right() - arrow_w, avail_rect.top() + 3.0),
+                        Pos2::new(avail_rect.right(), avail_rect.bottom() - 3.0),
+                    );
+                    let r_resp = ui.allocate_rect(right_rect, Sense::click());
+                    let r_en = self.tab_scroll_offset < max_scroll - 0.5;
+                    if r_resp.hovered() && r_en {
+                        ui.painter().rect_filled(right_rect, CornerRadius::same(3), surface);
+                    }
+                    ui.painter().text(
+                        right_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icon::CARET_RIGHT,
+                        FontId::proportional(13.0),
+                        if r_en { text_fg } else { muted_fg },
+                    );
+                    if r_resp.clicked() && r_en {
+                        self.tab_scroll_offset =
+                            (self.tab_scroll_offset + 120.0).min(max_scroll);
+                    }
+                }
+
+                let strip_rect = Rect::from_min_max(
+                    Pos2::new(strip_left, avail_rect.top()),
+                    Pos2::new(strip_right, avail_rect.bottom()),
+                );
+                if ui.rect_contains_pointer(strip_rect) {
+                    let wheel = ctx.input(|i| i.raw_scroll_delta.y + i.raw_scroll_delta.x);
+                    if wheel.abs() > 0.1 && max_scroll > 0.0 {
+                        self.tab_scroll_offset =
+                            (self.tab_scroll_offset - wheel * 0.8).clamp(0.0, max_scroll);
+                    }
+                }
+
+                let clip_painter = ui.painter().with_clip_rect(strip_rect);
+                let now = Instant::now();
+                let mut x_cursor = strip_left - self.tab_scroll_offset;
+                let mut tab_ranges: Vec<(usize, f32, f32)> = Vec::with_capacity(self.tabs.len());
+
+                for idx in 0..self.tabs.len() {
+                    let w = tab_widths[idx];
+                    let x0 = x_cursor;
+                    let x1 = x0 + w;
+                    x_cursor = x1 + tab_gap;
+                    tab_ranges.push((idx, x0, x1));
+
+                    if x1 < strip_left || x0 > strip_right {
+                        continue;
+                    }
+
+                    let tab_rect = Rect::from_min_max(
+                        Pos2::new(x0, avail_rect.top() + 3.0),
+                        Pos2::new(x1, avail_rect.bottom()),
+                    );
+                    let close_rect = Rect::from_center_size(
+                        Pos2::new(tab_rect.right() - 12.0, tab_rect.center().y),
+                        Vec2::new(16.0, 16.0),
+                    );
+                    let body_rect = Rect::from_min_max(
+                        tab_rect.min,
+                        Pos2::new(close_rect.left() - 2.0, tab_rect.max.y),
+                    );
+
+                    let vis_tab = tab_rect.intersect(strip_rect);
+                    let vis_body = body_rect.intersect(strip_rect);
+                    let vis_close = close_rect.intersect(strip_rect);
+
+                    let close_resp = ui.interact(
+                        vis_close,
+                        ui.id().with(("tab_close", self.tabs[idx].id)),
+                        Sense::click(),
+                    );
+                    let tab_resp = ui.interact(
+                        vis_body,
+                        ui.id().with(("tab_body", self.tabs[idx].id)),
+                        Sense::click_and_drag(),
+                    );
+
+                    let is_active = idx == self.active_tab;
+                    let is_hovered = tab_resp.hovered() || close_resp.hovered();
+                    let flash_alpha = self.tabs[idx]
+                        .highlight_until
+                        .and_then(|until| {
+                            if until > now {
+                                ctx.request_repaint();
+                                Some((until - now).as_secs_f32() / 1.2)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0.0);
+
+                    let fill = if is_active {
+                        surface
+                    } else if is_hovered {
+                        Color32::from_rgb(
+                            tab_bg_inactive.r().saturating_add(10),
+                            tab_bg_inactive.g().saturating_add(10),
+                            tab_bg_inactive.b().saturating_add(10),
+                        )
+                    } else {
+                        tab_bg_inactive
+                    };
+
+                    let tab_rounding = CornerRadius {
+                        nw: 5,
+                        ne: 5,
+                        sw: 0,
+                        se: 0,
+                    };
+                    clip_painter.rect_filled(vis_tab, tab_rounding, fill);
+                    clip_painter.rect_stroke(
+                        vis_tab,
+                        tab_rounding,
+                        Stroke::new(1.0_f32, border_c),
+                        StrokeKind::Inside,
+                    );
+
+                    if is_active {
+                        let top_bar = Rect::from_min_max(
+                            Pos2::new(vis_tab.left() + 1.0, vis_tab.top()),
+                            Pos2::new(vis_tab.right() - 1.0, vis_tab.top() + 2.5),
+                        );
+                        clip_painter.rect_filled(top_bar, CornerRadius::ZERO, accent_c);
+                    }
+                    if flash_alpha > 0.01 {
+                        let a = (flash_alpha.clamp(0.0, 1.0) * 140.0) as u8;
+                        let flash_col = Color32::from_rgba_unmultiplied(
+                            accent_c.r(),
+                            accent_c.g(),
+                            accent_c.b(),
+                            a,
+                        );
+                        clip_painter.rect_stroke(
+                            vis_tab,
+                            tab_rounding,
+                            Stroke::new(2.0_f32, flash_col),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    let title_str = format!(
+                        "{} {}",
+                        self.tabs[idx].first_track_emoji(),
+                        self.tabs[idx].display_name()
+                    );
+                    let fg = if is_active { text_fg } else { muted_fg };
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new((tab_rect.left() + 8.0).max(strip_rect.left()), tab_rect.top()),
+                        Pos2::new((close_rect.left() - 4.0).min(strip_rect.right()), tab_rect.bottom()),
+                    );
+                    let galley = clip_painter.layout_no_wrap(
+                        title_str,
+                        FontId::proportional(12.0),
+                        fg,
+                    );
+                    let text_pos = Pos2::new(
+                        tab_rect.left() + 8.0,
+                        tab_rect.center().y - galley.size().y * 0.5,
+                    );
+                    let clipped = galley.size().x > text_clip.width().max(1.0);
+                    clip_painter
+                        .with_clip_rect(text_clip)
+                        .galley(text_pos, galley, fg);
+
+                    // Fade overflowing title text gracefully into tab fill instead of hard clipping
+                    if clipped && text_clip.width() > 24.0 {
+                        let fade_w = 18.0_f32.min(text_clip.width() * 0.45);
+                        let f_left = text_clip.right() - fade_w;
+                        let f_right = text_clip.right();
+                        let f_top = text_clip.top() + 3.0;
+                        let f_bot = text_clip.bottom() - 1.0;
+
+                        let mut mesh = egui::Mesh::default();
+                        let t_left = Color32::TRANSPARENT;
+                        let t_right = fill;
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(f_left, f_top),
+                            uv: egui::epaint::WHITE_UV,
+                            color: t_left,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(f_right, f_top),
+                            uv: egui::epaint::WHITE_UV,
+                            color: t_right,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(f_right, f_bot),
+                            uv: egui::epaint::WHITE_UV,
+                            color: t_right,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(f_left, f_bot),
+                            uv: egui::epaint::WHITE_UV,
+                            color: t_left,
+                        });
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(0, 2, 3);
+                        clip_painter
+                            .with_clip_rect(text_clip)
+                            .add(egui::Shape::mesh(mesh));
+                    }
+
+                    if close_resp.hovered() {
+                        clip_painter.rect_filled(
+                            vis_close,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 48),
+                        );
+                    }
+                    clip_painter.text(
+                        close_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icon::X,
+                        FontId::proportional(10.5),
+                        if close_resp.hovered() {
+                            Color32::from_rgb(0xEF, 0x44, 0x44)
+                        } else if is_active {
+                            text_fg
+                        } else {
+                            muted_fg
+                        },
+                    );
+
+                    let close_mid = close_resp.middle_clicked();
+                    let close_clicked = close_resp.on_hover_text("Close tab (Ctrl+W)").clicked();
+                    if close_clicked || tab_resp.middle_clicked() || close_mid {
+                        pending = TabBarAction::Close(idx);
+                    } else if tab_resp.clicked() {
+                        pending = TabBarAction::Select(idx);
+                    }
+
+                    if tab_resp.drag_started_by(egui::PointerButton::Primary) {
+                        self.dragging_tab = Some(idx);
+                        self.active_tab = idx;
+                    }
+
+                    tab_resp.context_menu(|ui| {
+                        if ui.button("Close").clicked() {
+                            pending = TabBarAction::Close(idx);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(self.tabs.len() > 1, egui::Button::new("Close Other Tabs"))
+                            .clicked()
+                        {
+                            pending = TabBarAction::CloseOthers(idx);
+                            ui.close_menu();
+                        }
+                    });
+                }
+
+                if let Some(drag_idx) = self.dragging_tab {
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                            for &(target_idx, x0, x1) in &tab_ranges {
+                                if target_idx != drag_idx && pos.x >= x0 && pos.x <= x1 {
+                                    let mid = (x0 + x1) * 0.5;
+                                    let cross = (target_idx < drag_idx && pos.x < mid + 6.0)
+                                        || (target_idx > drag_idx && pos.x > mid - 6.0);
+                                    if cross {
+                                        pending = TabBarAction::Swap(drag_idx, target_idx);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.dragging_tab = None;
+                    }
+                }
+            });
+
+        match pending {
+            TabBarAction::None => {}
+            TabBarAction::Select(idx) => {
+                if idx < self.tabs.len() {
+                    self.active_tab = idx;
+                }
+            }
+            TabBarAction::Close(idx) => self.request_close_tab(idx),
+            TabBarAction::CloseOthers(idx) => self.close_other_tabs(idx),
+            TabBarAction::Swap(a, b) => {
+                if a < self.tabs.len() && b < self.tabs.len() && a != b {
+                    self.tabs.swap(a, b);
+                    self.active_tab = b;
+                    self.dragging_tab = Some(b);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for RabitApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.ipc_rx {
+            let mut incoming = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                incoming.push(cmd);
+            }
+            if !incoming.is_empty() {
+                let mut should_focus = false;
+                let mut paths_to_open = Vec::new();
+                for cmd in incoming {
+                    if cmd.focus {
+                        should_focus = true;
+                    }
+                    paths_to_open.extend(cmd.paths);
+                }
+                if should_focus {
+                    bring_app_to_foreground(ctx);
+                }
+                for p in paths_to_open {
+                    self.open_path(p);
+                }
+            }
+        }
+
         if self.last_theme_name != self.options.active_theme_name {
             apply_theme_to_egui(ctx, &self.options.active_colors());
             self.last_theme_name = self.options.active_theme_name.clone();
-        }
-        if self.options.metronome_volume > 0 {
-            self.last_non_zero_metro_vol = self.options.metronome_volume;
         }
 
         let playback = self.midi.snapshot();
         if playback.is_playing {
             ctx.request_repaint_after(Duration::from_millis(20));
         } else if self.was_playing {
-            // Natural end of song playback
             self.was_playing = false;
             self.playback_mode_all = None;
+            let target_idx = self
+                .playback_tab_id
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+                .unwrap_or(self.active_tab);
+            self.playback_tab_id = None;
             if self.options.rewind_on_stop {
                 if let Some((start_ti, start_sp)) = self.playback_start_pos.take() {
-                    let ti = start_ti.min(self.editor.song.tracks.len().saturating_sub(1));
-                    self.editor
-                        .set_cursor(ti, start_sp, self.editor.cursor.visual_string);
-                    self.scroll.scroll_to_cursor = true;
+                    let doc = &mut self.tabs[target_idx];
+                    let ti = start_ti.min(doc.editor.song.tracks.len().saturating_sub(1));
+                    doc.editor
+                        .set_cursor(ti, start_sp, doc.editor.cursor.visual_string);
+                    doc.scroll.scroll_to_cursor = true;
                 }
             } else {
-                if let Some(tr) = self.editor.current_track() {
+                let doc = &mut self.tabs[target_idx];
+                if let Some(tr) = doc.editor.current_track() {
                     let end_sp = tr.plain_to_track_space(playback.current_plain_space);
-                    self.editor.set_cursor(
-                        self.editor.cursor.track_idx,
+                    doc.editor.set_cursor(
+                        doc.editor.cursor.track_idx,
                         end_sp,
-                        self.editor.cursor.visual_string,
+                        doc.editor.cursor.visual_string,
                     );
-                    self.scroll.scroll_to_cursor = true;
+                    doc.scroll.scroll_to_cursor = true;
                 }
                 self.playback_start_pos = None;
             }
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.editor.dirty {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = ActiveDialog::ConfirmExit {
-                doc_name: self.document_base_name(),
-            };
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            let dirty = self.dirty_tab_indices();
+            if !dirty.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let first = dirty[0];
+                self.active_tab = first;
+                self.dialog = ActiveDialog::ConfirmExit {
+                    doc_name: self.tabs[first].base_name(),
+                    dirty_count: dirty.len(),
+                };
+            }
         }
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         handle_borderless_window_resize(ctx, is_maximized);
 
-        let doc_name = self.document_display_name();
+        let doc_name = self.current_doc().display_name();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{doc_name} — Rabit")));
 
         self.handle_global_shortcuts(ctx);
@@ -1212,7 +2089,6 @@ impl eframe::App for RabitApp {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space(10.0);
 
-                        // Inert, draggable / double-click brand block (logo + bold larger "Rabit")
                         let brand_font = FontId::proportional(15.5);
                         let brand_galley = ui.painter().layout_no_wrap(
                             "Rabit".to_string(),
@@ -1254,7 +2130,6 @@ impl eframe::App for RabitApp {
                             title_fg,
                         );
 
-                        // Top-level menus (vertically centered with spacious horizontal padding)
                         let menu_scope = ui.scope(|ui| {
                             ui.visuals_mut().button_frame = false;
                             ui.style_mut().text_styles.insert(
@@ -1270,7 +2145,6 @@ impl eframe::App for RabitApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
 
-                            // Close button
                             let (close_r, close_resp) =
                                 ui.allocate_exact_size(Vec2::new(40.0, bar_h), Sense::click());
                             if close_resp.hovered() {
@@ -1291,7 +2165,6 @@ impl eframe::App for RabitApp {
                                 self.request_exit(ctx);
                             }
 
-                            // Maximize / Restore button
                             let (max_r, max_resp) =
                                 ui.allocate_exact_size(Vec2::new(38.0, bar_h), Sense::click());
                             if max_resp.hovered() {
@@ -1313,7 +2186,6 @@ impl eframe::App for RabitApp {
                                 ));
                             }
 
-                            // Minimize button
                             let (min_r, min_resp) =
                                 ui.allocate_exact_size(Vec2::new(38.0, bar_h), Sense::click());
                             if min_resp.hovered() {
@@ -1330,7 +2202,6 @@ impl eframe::App for RabitApp {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                             }
 
-                            // Draggable / Double-click title strip spanning the remaining middle gap
                             let controls_left_x = ui.cursor().max.x;
                             let drag_w = (controls_left_x - menus_right_x).max(0.0);
                             let (drag_r, drag_resp) = ui.allocate_exact_size(
@@ -1345,7 +2216,6 @@ impl eframe::App for RabitApp {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                             }
 
-                            // Centered document filename that gracefully joins right of Help when narrow
                             if drag_r.width() > 24.0 {
                                 let galley = ui.painter().layout_no_wrap(
                                     doc_name.clone(),
@@ -1386,7 +2256,6 @@ impl eframe::App for RabitApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
 
-                    // 1. New file
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1415,7 +2284,6 @@ impl eframe::App for RabitApp {
                         };
                     }
 
-                    // 2. Open (folder-open duotone #ebe6a9)
                     let open_tint = Color32::from_rgb(0xEB, 0xE6, 0xA9);
                     if toolbar_icon_btn(
                         ui,
@@ -1427,7 +2295,14 @@ impl eframe::App for RabitApp {
                         border_c,
                         "Open .tbt (Ctrl+O)",
                         |p, rect, _| {
-                            paint_duotone_icon(p, rect.center(), icon::FOLDER_OPEN, 15.0, open_tint, true);
+                            paint_duotone_icon(
+                                p,
+                                rect.center(),
+                                icon::FOLDER_OPEN,
+                                15.0,
+                                open_tint,
+                                true,
+                            );
                         },
                     )
                     .clicked()
@@ -1435,7 +2310,6 @@ impl eframe::App for RabitApp {
                         self.open_tbt_dialog();
                     }
 
-                    // 3. Save (floppy-disk duotone #5454e9)
                     let save_tint = Color32::from_rgb(0x54, 0x54, 0xE9);
                     if toolbar_icon_btn(
                         ui,
@@ -1447,7 +2321,14 @@ impl eframe::App for RabitApp {
                         border_c,
                         "Save .tbt (Ctrl+S)",
                         |p, rect, _| {
-                            paint_duotone_icon(p, rect.center(), icon::FLOPPY_DISK, 15.0, save_tint, false);
+                            paint_duotone_icon(
+                                p,
+                                rect.center(),
+                                icon::FLOPPY_DISK,
+                                15.0,
+                                save_tint,
+                                false,
+                            );
                         },
                     )
                     .clicked()
@@ -1457,7 +2338,6 @@ impl eframe::App for RabitApp {
 
                     ui.separator();
 
-                    // 4. Title & Comments
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1479,13 +2359,13 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.dialog = ActiveDialog::TitleComments(self.editor.song.metadata.clone());
+                        self.dialog =
+                            ActiveDialog::TitleComments(self.current_editor().song.metadata.clone());
                     }
 
                     ui.separator();
 
-                    // 5. Cut, Copy, Paste, Undo, Redo (greyed out when unavailable)
-                    let can_copy = self.editor.has_copyable_content();
+                    let can_copy = self.current_editor().has_copyable_content();
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1507,7 +2387,7 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.copy(true);
+                        self.current_editor_mut().copy(true);
                     }
 
                     if toolbar_icon_btn(
@@ -1531,10 +2411,10 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.copy(false);
+                        self.current_editor_mut().copy(false);
                     }
 
-                    let can_paste = self.editor.has_valid_clipboard();
+                    let can_paste = self.current_editor().has_valid_clipboard();
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1556,10 +2436,10 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.paste();
+                        self.current_editor_mut().paste();
                     }
 
-                    let can_undo = !self.editor.undo_stack.is_empty();
+                    let can_undo = !self.current_editor().undo_stack.is_empty();
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1581,10 +2461,10 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.undo();
+                        self.current_editor_mut().undo();
                     }
 
-                    let can_redo = !self.editor.redo_stack.is_empty();
+                    let can_redo = !self.current_editor().redo_stack.is_empty();
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1606,15 +2486,17 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.redo();
+                        self.current_editor_mut().redo();
                     }
 
                     ui.separator();
 
-                    // 6. Play (single green triangle), Play All (double green triangles), Stop (red / greyed)
                     let green_play = Color32::from_rgb(0x22, 0xC5, 0x5E);
                     let green_active_bg = Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 42);
-                    let play_track_active = playback.is_playing && self.playback_mode_all == Some(false);
+                    let active_is_playing =
+                        playback.is_playing && Some(self.current_doc().id) == self.playback_tab_id;
+                    let play_track_active =
+                        active_is_playing && self.playback_mode_all == Some(false);
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
@@ -1639,7 +2521,8 @@ impl eframe::App for RabitApp {
                         self.start_play(true);
                     }
 
-                    let play_all_active = playback.is_playing && self.playback_mode_all == Some(true);
+                    let play_all_active =
+                        active_is_playing && self.playback_mode_all == Some(true);
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(32.0, 24.0),
@@ -1699,9 +2582,9 @@ impl eframe::App for RabitApp {
 
                     ui.separator();
 
-                    // 7. Preview While Editing (Ear icon + dropdown popup)
-                    let preview_on = !matches!(self.editor.play_while_editing, PlayWhileEditingMode::Off);
-                    let preview_tip = match self.editor.play_while_editing {
+                    let preview_mode = self.current_editor().play_while_editing;
+                    let preview_on = !matches!(preview_mode, PlayWhileEditingMode::Off);
+                    let preview_tip = match preview_mode {
                         PlayWhileEditingMode::Off => "Preview While Editing: Off (click to change)",
                         PlayWhileEditingMode::CurrentTrack => {
                             "Preview While Editing: Current Track (click to change)"
@@ -1746,40 +2629,41 @@ impl eframe::App for RabitApp {
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
                             ui.set_min_width(145.0);
+                            let ed = self.current_editor_mut();
                             if ui
                                 .selectable_label(
-                                    matches!(self.editor.play_while_editing, PlayWhileEditingMode::Off),
+                                    matches!(ed.play_while_editing, PlayWhileEditingMode::Off),
                                     "Preview: Off",
                                 )
                                 .clicked()
                             {
-                                self.editor.play_while_editing = PlayWhileEditingMode::Off;
+                                ed.play_while_editing = PlayWhileEditingMode::Off;
                                 ui.memory_mut(|mem| mem.close_popup());
                             }
                             if ui
                                 .selectable_label(
                                     matches!(
-                                        self.editor.play_while_editing,
+                                        ed.play_while_editing,
                                         PlayWhileEditingMode::CurrentTrack
                                     ),
                                     "Preview: Current Track",
                                 )
                                 .clicked()
                             {
-                                self.editor.play_while_editing = PlayWhileEditingMode::CurrentTrack;
+                                ed.play_while_editing = PlayWhileEditingMode::CurrentTrack;
                                 ui.memory_mut(|mem| mem.close_popup());
                             }
                             if ui
                                 .selectable_label(
                                     matches!(
-                                        self.editor.play_while_editing,
+                                        ed.play_while_editing,
                                         PlayWhileEditingMode::AllTracks
                                     ),
                                     "Preview: All Tracks",
                                 )
                                 .clicked()
                             {
-                                self.editor.play_while_editing = PlayWhileEditingMode::AllTracks;
+                                ed.play_while_editing = PlayWhileEditingMode::AllTracks;
                                 ui.memory_mut(|mem| mem.close_popup());
                             }
                         },
@@ -1787,9 +2671,9 @@ impl eframe::App for RabitApp {
 
                     ui.separator();
 
-                    // 8. Current BPM (only text button on toolbar)
+                    let cur_bpm = self.current_editor().song.initial_tempo;
                     let bpm_btn = egui::Button::new(
-                        egui::RichText::new(format!("{} BPM", self.editor.song.initial_tempo))
+                        egui::RichText::new(format!("{cur_bpm} BPM"))
                             .size(12.0)
                             .strong()
                             .color(text_fg),
@@ -1802,15 +2686,14 @@ impl eframe::App for RabitApp {
                         .clicked()
                     {
                         self.dialog = ActiveDialog::Tempo {
-                            bpm: self.editor.song.initial_tempo.clamp(30, 500),
+                            bpm: cur_bpm.clamp(30, 500),
                             apply_initial: true,
                             last_tap: None,
                             tap_intervals: Vec::new(),
                         };
                     }
 
-                    // 9. Metronome toggle
-                    let metro_on = self.options.metronome_volume > 0;
+                    let metro_on = self.options.metronome_enabled;
                     let metro_tip = if metro_on {
                         "Metronome: On (click to mute)"
                     } else {
@@ -1845,7 +2728,6 @@ impl eframe::App for RabitApp {
                         self.toggle_metronome();
                     }
 
-                    // 10. Rewind on Stop toggle
                     let rewind_on = self.options.rewind_on_stop;
                     let rewind_tip = if rewind_on {
                         "Rewind on Stop: On (cursor returns to playback start)"
@@ -1882,8 +2764,7 @@ impl eframe::App for RabitApp {
                         self.options.save();
                     }
 
-                    // 11. Ignore Repeats During Playback toggle
-                    let ignore_rep = self.editor.ignore_repeats_on_playback;
+                    let ignore_rep = self.current_editor().ignore_repeats_on_playback;
                     let rep_tip = if ignore_rep {
                         "Ignore Repeats During Playback: On (click to play repeats)"
                     } else {
@@ -1915,13 +2796,24 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.editor.ignore_repeats_on_playback =
-                            !self.editor.ignore_repeats_on_playback;
+                        let ed = self.current_editor_mut();
+                        ed.ignore_repeats_on_playback = !ed.ignore_repeats_on_playback;
                     }
                 });
             });
 
-        // Bottom Status Bar (Note at cursor on left; Zoom controls aligned bottom-right)
+        // Second top row: smoothly animated Multi-Tab Bar (only visible when tabs.len() > 1)
+        self.render_tab_bar(
+            ctx,
+            bg_chrome,
+            surface,
+            border_c,
+            accent_c,
+            text_fg,
+            title_muted,
+        );
+
+        // Bottom Status Bar
         egui::TopBottomPanel::bottom("rabit_status_bar")
             .frame(
                 egui::Frame::new()
@@ -1931,31 +2823,30 @@ impl eframe::App for RabitApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let plain = self
-                        .editor
+                    let ed = self.current_editor();
+                    let plain = ed
                         .current_track()
-                        .map_or(0, |t| t.track_space_to_plain(self.editor.cursor.space_idx));
-                    let bar = self.editor.song.bar_number_for_plain(plain);
+                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                    let bar = ed.song.bar_number_for_plain(plain);
 
                     ui.label(format!(
                         "Track {}  |  Bar {}",
-                        self.editor.cursor.track_idx + 1,
+                        ed.cursor.track_idx + 1,
                         bar,
                     ));
                     ui.separator();
 
-                    let note_readout = self
-                        .editor
+                    let note_readout = ed
                         .current_track()
                         .and_then(|tr| {
-                            if self.editor.cursor.visual_string >= 0
-                                && self.editor.cursor.visual_string < tr.string_count as isize
+                            if ed.cursor.visual_string >= 0
+                                && ed.cursor.visual_string < tr.string_count as isize
                             {
                                 let ls = EditorState::visual_to_logical(
                                     tr,
-                                    self.editor.cursor.visual_string,
+                                    ed.cursor.visual_string,
                                 );
-                                tr.format_cell_note_label(self.editor.cursor.space_idx, ls)
+                                tr.format_cell_note_label(ed.cursor.space_idx, ls)
                             } else {
                                 None
                             }
@@ -1986,12 +2877,11 @@ impl eframe::App for RabitApp {
                             ),
                         );
                     }
-                    if let Some(msg) = &self.editor.status_notice {
+                    if let Some(msg) = &ed.status_notice {
                         ui.separator();
                         ui.weak(msg);
                     }
 
-                    // Bottom-Right Zoom Controls
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
@@ -2041,66 +2931,119 @@ impl eframe::App for RabitApp {
                 });
             });
 
+        let dialog_open = !matches!(self.dialog, ActiveDialog::None);
+
         // Main Central Tablature Canvas
+        let mut canvas_action = CanvasAction::None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                let action = render_tab_canvas(
-                    ui,
-                    &mut self.editor,
-                    &self.options,
-                    playback,
-                    &mut self.scroll,
-                );
-                match action {
-                    CanvasAction::None => {}
-                    CanvasAction::PreviewSpace => {
-                        self.midi.preview_space(
-                            &self.editor.song,
-                            self.editor.cursor.track_idx,
-                            self.editor.cursor.space_idx,
-                            self.editor.play_while_editing,
+                let active_idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+                let tab_id = self.tabs[active_idx].id;
+                let playback_for_tab = if self.playback_tab_id == Some(tab_id) {
+                    playback
+                } else {
+                    crate::midi::PlaybackShared::default()
+                };
+                let doc = &mut self.tabs[active_idx];
+                canvas_action = ui
+                    .push_id(tab_id, |ui| {
+                        render_tab_canvas(
+                            ui,
+                            &mut doc.editor,
                             &self.options,
-                        );
-                    }
-                    CanvasAction::OpenTrackEffects => {
-                        self.open_track_effects(false);
-                    }
-                    CanvasAction::OpenTrackProperties(ti) => {
-                        self.open_track_properties(ti);
-                    }
-                    CanvasAction::OpenAddTrack => {
-                        self.open_add_track_dialog();
-                    }
-                }
+                            playback_for_tab,
+                            &mut doc.scroll,
+                            dialog_open,
+                        )
+                    })
+                    .inner;
             });
 
-        // Modals & Unsaved Changes Exit Prompt
-        let exit_decision = render_active_dialog(
-            ctx,
-            &mut self.dialog,
-            &mut self.editor,
-            &mut self.options,
-            &mut self.midi,
-            &mut self.scroll,
-            self.logo_tex.as_ref(),
-        );
-        match exit_decision {
-            ExitDialogDecision::None => {}
-            ExitDialogDecision::SaveAndExit => {
-                self.save_tbt(false);
-                if !self.editor.dirty {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+        match canvas_action {
+            CanvasAction::None => {}
+            CanvasAction::PreviewSpace => {
+                let doc = &self.tabs[self.active_tab];
+                self.midi.preview_space(
+                    &doc.editor.song,
+                    doc.editor.cursor.track_idx,
+                    doc.editor.cursor.space_idx,
+                    doc.editor.play_while_editing,
+                    &self.options,
+                );
             }
-            ExitDialogDecision::DiscardAndExit => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            CanvasAction::OpenTrackEffects => {
+                self.open_track_effects(false);
+            }
+            CanvasAction::OpenFadeSlide => {
+                self.open_fade_slide_dialog();
+            }
+            CanvasAction::OpenTrackProperties(ti) => {
+                self.open_track_properties(ti);
+            }
+            CanvasAction::OpenAddTrack => {
+                self.open_add_track_dialog();
             }
         }
 
-        // Crisp 1px outer frame around borderless window when not maximized
+        // Modals & Unsaved Changes / Multi-Tab Prompts
+        let active_idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        let doc = &mut self.tabs[active_idx];
+        let dialog_action = render_active_dialog(
+            ctx,
+            &mut self.dialog,
+            &mut doc.editor,
+            &mut self.options,
+            &mut self.midi,
+            &mut doc.scroll,
+            self.logo_tex.as_ref(),
+        );
+        match dialog_action {
+            DialogAction::None => {}
+            DialogAction::SaveAndExit => {
+                let idx = self.active_tab;
+                if self.save_tab_at(idx, false) {
+                    let dirty = self.dirty_tab_indices();
+                    if dirty.is_empty() {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        let next = dirty[0];
+                        self.active_tab = next;
+                        self.dialog = ActiveDialog::ConfirmExit {
+                            doc_name: self.tabs[next].base_name(),
+                            dirty_count: dirty.len(),
+                        };
+                    }
+                }
+            }
+            DialogAction::DiscardAndExit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            DialogAction::ConfirmSaveAll => {
+                self.save_all_tabs();
+            }
+            DialogAction::CloseTabSaveAndClose(idx) => {
+                if self.save_tab_at(idx, false) {
+                    self.force_close_tab(idx);
+                }
+            }
+            DialogAction::CloseTabDiscardAndClose(idx) => {
+                self.force_close_tab(idx);
+            }
+            DialogAction::OpenEmbeddedSong(sample_idx) => {
+                self.open_embedded_song(sample_idx);
+            }
+            DialogAction::CreateNewSong {
+                spaces_per_bar,
+                num_bars,
+                tempo,
+            } => {
+                self.create_new_song_tab(spaces_per_bar, num_bars, tempo);
+            }
+        }
+
         if !is_maximized {
             let fg_painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -2118,6 +3061,37 @@ impl eframe::App for RabitApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.midi.stop();
         self.options.save();
+    }
+}
+
+fn register_windows_emoji_fonts(fonts: &mut egui::FontDefinitions) {
+    #[cfg(target_os = "windows")]
+    {
+        let win_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let font_dir = win_dir.join("Fonts");
+        let candidates = [
+            ("win_segoe_emoji", font_dir.join("seguiemj.ttf")),
+            ("win_segoe_symbol", font_dir.join("seguisym.ttf")),
+        ];
+        for (name, path) in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts
+                    .font_data
+                    .insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    prop.push(name.to_string());
+                }
+                if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                    mono.push(name.to_string());
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = fonts;
     }
 }
 

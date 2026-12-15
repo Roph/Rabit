@@ -1,6 +1,9 @@
 use crate::editor::{EditorState, SelectionRange};
 use crate::midi::PlaybackShared;
-use crate::model::{Song, Track, MUTED_STRING, STOPPED_STRING};
+use crate::model::{
+    track_fx, track_instrument_emoji, track_instrument_name, Song, Track, MUTED_STRING,
+    STOPPED_STRING,
+};
 use crate::theme::{AppOptions, ThemeColors};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -12,6 +15,7 @@ pub enum CanvasAction {
     None,
     PreviewSpace,
     OpenTrackEffects,
+    OpenFadeSlide,
     OpenTrackProperties(usize),
     OpenAddTrack,
 }
@@ -97,8 +101,8 @@ impl PlainTimeGrid {
                 };
                 if is_atr || badge_px > base_col_w {
                     let needed_slot = badge_px.max((11.5 + h_pad * 0.55) * zoom);
-                    let req_plain_w = (needed_slot / factor.max(0.05) as f32)
-                        .min(base_col_w * 8.0)
+                    let req_plain_w = (needed_slot / factor.max(0.03) as f32)
+                        .min(base_col_w * 16.0)
                         .max(base_col_w);
                     let p0 = (plain_start + 1e-6).floor() as usize;
                     let p1 = ((plain_start + factor - 1e-6).floor() as usize).max(p0);
@@ -162,6 +166,7 @@ pub fn render_tab_canvas(
     options: &AppOptions,
     playback: PlaybackShared,
     scroll: &mut CanvasScrollState,
+    dialog_open: bool,
 ) -> CanvasAction {
     let colors = options.active_colors();
     let zoom = options.zoom.clamp(0.6, 2.2);
@@ -295,12 +300,13 @@ pub fn render_tab_canvas(
     let mut secondary_click_track: Option<usize> = None;
 
     // Convert vertical mouse-wheel scrolling into horizontal scrolling when mouse_wheel_vertical is false
+    // (Skip whenever any modal dialog is open so modal scroll areas keep vertical mouse-wheel scrolling!)
     let canvas_avail = ui.available_rect_before_wrap();
     let pointer_in_canvas = ui
         .ctx()
         .pointer_hover_pos()
         .is_some_and(|p| canvas_avail.contains(p));
-    if !options.mouse_wheel_vertical && pointer_in_canvas {
+    if !dialog_open && !options.mouse_wheel_vertical && pointer_in_canvas {
         ui.ctx().input_mut(|i| {
             if !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift {
                 if i.smooth_scroll_delta.y.abs() > 0.0 && i.smooth_scroll_delta.x.abs() < 0.01 {
@@ -508,7 +514,7 @@ pub fn render_tab_canvas(
                             painter.text(
                                 Pos2::new((run_x0 + run_x1) * 0.5, atr_y - 1.0),
                                 Align2::CENTER_BOTTOM,
-                                format!("{}/{}", atr.den, atr.num),
+                                format!("{}:{}", atr.num, atr.den),
                                 FontId::monospace((small_font * 0.85).max(7.0)),
                                 fx_color,
                             );
@@ -651,16 +657,11 @@ pub fn render_tab_canvas(
             let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
             let ch_zero = ch_map.get(tl.track_idx).copied().unwrap_or(0);
             let ch_disp = ch_zero + 1;
-            let instr_name = if ch_zero == 9 || tr.is_drum {
-                crate::model::gm_drum_kit_name(tr.clean_program).unwrap_or("Drum Kit")
-            } else {
-                crate::model::GM_INSTRUMENTS
-                    .get(tr.clean_program as usize)
-                    .copied()
-                    .unwrap_or("Instrument")
-            };
+            let instr_emoji = track_instrument_emoji(tr, ch_zero == 9);
+            let instr_name = track_instrument_name(tr, ch_zero == 9);
             let hdr_text = format!(
-                "Track {} · {} · Ch {} · Vol {}{}{}",
+                "{} Track {} · {} · Ch {} · Vol {}{}{}",
+                instr_emoji,
                 tl.track_idx + 1,
                 instr_name,
                 ch_disp,
@@ -825,12 +826,61 @@ pub fn render_tab_canvas(
             }
         }
 
-        // 4. Sticky Top Bar-Number Ruler with Beat & Space Ticks
+        // 4. Sticky Top Bar-Number Ruler with Active-Track ATR Shading & Ticks
         let ruler_rect = Rect::from_min_max(
             Pos2::new(clip.left(), clip.top()),
             Pos2::new(clip.right(), clip.top() + ruler_h),
         );
         painter.rect_filled(ruler_rect, CornerRadius::ZERO, chrome_surface);
+
+        // Shade ATR regions belonging to the currently selected track
+        if let (Some(active_tr), Some(active_tl)) = (
+            editor.song.tracks.get(editor.cursor.track_idx),
+            layouts.get(editor.cursor.track_idx),
+        ) {
+            let surface_lum = colors.chrome_surface[0] as u16
+                + colors.chrome_surface[1] as u16
+                + colors.chrome_surface[2] as u16;
+            let atr_shade = if surface_lum > 384 {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 36)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    accent_color.r(),
+                    accent_color.g(),
+                    accent_color.b(),
+                    38,
+                )
+            };
+
+            let mut idx = 0usize;
+            while idx < active_tr.spaces.len() {
+                if active_tr.spaces[idx].atr.is_some_and(|a| !a.is_normal()) {
+                    let start_idx = idx;
+                    while idx + 1 < active_tr.spaces.len()
+                        && active_tr.spaces[idx + 1].atr.is_some_and(|a| !a.is_normal())
+                    {
+                        idx += 1;
+                    }
+                    let end_idx = idx;
+                    if let (Some(s_l), Some(e_l)) = (
+                        active_tl.spaces.get(start_idx),
+                        active_tl.spaces.get(end_idx),
+                    ) {
+                        let x0 = (grid_origin_x + s_l.x).max(clip.left() + gutter_w);
+                        let x1 = (grid_origin_x + e_l.x + e_l.w).min(clip.right());
+                        if x1 > x0 {
+                            let band_rect = Rect::from_min_max(
+                                Pos2::new(x0, ruler_rect.top()),
+                                Pos2::new(x1, ruler_rect.bottom()),
+                            );
+                            painter.rect_filled(band_rect, CornerRadius::ZERO, atr_shade);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+
         painter.line_segment(
             [
                 Pos2::new(clip.left(), ruler_rect.bottom()),
@@ -839,48 +889,81 @@ pub fn render_tab_canvas(
             Stroke::new(1.0_f32, chrome_border),
         );
 
-        for plain_sp in vis_start_col..=vis_end_col {
-            let col_x = grid_origin_x + time_grid.plain_col_x(plain_sp);
-            let col_w = time_grid.plain_col_w(plain_sp);
-            let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
-            let bar_start = bars.iter().copied().rfind(|&b| b <= plain_sp).unwrap_or(0);
-            let pos_in_bar = plain_sp.saturating_sub(bar_start);
-            let is_beat = pos_in_bar % 4 == 0;
-            let is_eighth = pos_in_bar % 2 == 0;
-
-            let tick_x = if is_bar { col_x } else { col_x + col_w * 0.5 };
-            if tick_x < clip.left() + gutter_w - 2.0 || tick_x > clip.right() + 2.0 {
+        // Bar lines & bar numbers (song-wide)
+        for (b_idx, &bar_plain) in bars.iter().enumerate() {
+            if bar_plain + 1 < vis_start_col || bar_plain > vis_end_col + 1 {
                 continue;
             }
-
-            let (tick_h, tick_color, tick_w) = if is_bar {
-                (ruler_h - 3.0, bar_color, 1.3_f32)
-            } else if is_beat {
-                (ruler_h * 0.54, ThemeColors::ca(colors.tuning_text, 165), 1.0_f32)
-            } else if is_eighth {
-                (ruler_h * 0.34, ThemeColors::ca(colors.tuning_text, 105), 1.0_f32)
-            } else {
-                (ruler_h * 0.19, ThemeColors::ca(colors.tuning_text, 65), 1.0_f32)
-            };
-
+            let col_x = grid_origin_x + time_grid.plain_col_x(bar_plain);
+            if col_x < clip.left() + gutter_w - 2.0 || col_x > clip.right() + 2.0 {
+                continue;
+            }
             painter.line_segment(
                 [
-                    Pos2::new(tick_x, ruler_rect.bottom() - tick_h),
-                    Pos2::new(tick_x, ruler_rect.bottom()),
+                    Pos2::new(col_x, ruler_rect.top() + 3.0),
+                    Pos2::new(col_x, ruler_rect.bottom()),
                 ],
-                Stroke::new(tick_w, tick_color),
+                Stroke::new(1.3_f32, bar_color),
             );
+            if bar_plain < editor.song.plain_space_count {
+                painter.text(
+                    Pos2::new(col_x + 4.0, ruler_rect.top() + ruler_h * 0.36),
+                    Align2::LEFT_CENTER,
+                    format!("{}", b_idx + 1),
+                    FontId::monospace(small_font),
+                    ThemeColors::ca(colors.tuning_text, 220),
+                );
+            }
+        }
 
-            if is_bar && plain_sp < editor.song.plain_space_count {
-                if let Some(b_idx) = bars.iter().position(|&b| b == plain_sp) {
-                    painter.text(
-                        Pos2::new(col_x + 4.0, ruler_rect.top() + ruler_h * 0.36),
-                        Align2::LEFT_CENTER,
-                        format!("{}", b_idx + 1),
-                        FontId::monospace(small_font),
-                        ThemeColors::ca(colors.tuning_text, 220),
-                    );
+        // Subdivision ticks driven by the active track's spaces (including ATR notches)
+        if let (Some(active_tr), Some(active_tl)) = (
+            editor.song.tracks.get(editor.cursor.track_idx),
+            layouts.get(editor.cursor.track_idx),
+        ) {
+            for (sp_idx, sp_l) in active_tl.spaces.iter().enumerate() {
+                if sp_l.x + sp_l.w < vis_min_x || sp_l.x > vis_max_x {
+                    continue;
                 }
+                let tick_x = grid_origin_x + sp_l.x + sp_l.w * 0.5;
+                if tick_x < clip.left() + gutter_w - 2.0 || tick_x > clip.right() + 2.0 {
+                    continue;
+                }
+                let Some(space) = active_tr.spaces.get(sp_idx) else { continue };
+                let is_atr = space.atr.is_some_and(|a| !a.is_normal());
+                let cur_plain_floor = (sp_l.plain_start + 1e-6).floor() as usize;
+                let bar_start = bars
+                    .iter()
+                    .copied()
+                    .rfind(|&b| b <= cur_plain_floor)
+                    .unwrap_or(0);
+                let rel_bar = sp_l.plain_start - bar_start as f64;
+                let is_bar_start =
+                    rel_bar.abs() < 1e-4 && editor.song.bar_lines.contains_key(&bar_start);
+                if is_bar_start {
+                    continue;
+                }
+
+                let is_beat = ((rel_bar / 4.0) - (rel_bar / 4.0).round()).abs() < 1e-4;
+                let is_eighth = ((rel_bar / 2.0) - (rel_bar / 2.0).round()).abs() < 1e-4;
+
+                let (tick_h, tick_color) = if is_beat {
+                    (ruler_h * 0.54, ThemeColors::ca(colors.tuning_text, 165))
+                } else if is_eighth {
+                    (ruler_h * 0.34, ThemeColors::ca(colors.tuning_text, 105))
+                } else if is_atr {
+                    (ruler_h * 0.22, ThemeColors::ca(colors.tuning_text, 100))
+                } else {
+                    (ruler_h * 0.19, ThemeColors::ca(colors.tuning_text, 65))
+                };
+
+                painter.line_segment(
+                    [
+                        Pos2::new(tick_x, ruler_rect.bottom() - tick_h),
+                        Pos2::new(tick_x, ruler_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, tick_color),
+                );
             }
         }
 
@@ -998,7 +1081,7 @@ pub fn render_tab_canvas(
             .on_hover_text(tip);
         }
 
-        // Track right-click detection for context menu
+        // Track right-click detection for context menu (preserves existing selection if right-clicked inside)
         if response.secondary_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let rel_y = pos.y - origin.y;
@@ -1013,10 +1096,39 @@ pub fn render_tab_canvas(
                         row_h,
                         gutter_rect.right(),
                     ) {
-                        if vs >= -1 {
-                            editor.set_cursor(tl.track_idx, sp, vs);
+                        let inside_sel = editor.selection.is_some_and(|sel| {
+                            sp >= sel.start_space
+                                && sp <= sel.end_space
+                                && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
+                        });
+                        if !inside_sel {
+                            editor.selection = None;
+                            editor.selection_anchor = None;
+                            editor.select_all_tracks = false;
+                            if vs >= -1 {
+                                editor.set_cursor(tl.track_idx, sp, vs);
+                            }
                         }
-                    } else {
+                    } else if let Some((sp, _)) = hit_test_drag(
+                        pos,
+                        tl.track_idx,
+                        &layouts,
+                        origin,
+                        grid_origin_x,
+                        gutter_rect.right(),
+                    ) {
+                        let inside_sel = editor.selection.is_some_and(|sel| {
+                            sp >= sel.start_space
+                                && sp <= sel.end_space
+                                && (editor.select_all_tracks || tl.track_idx == sel.track_idx)
+                        });
+                        if !inside_sel {
+                            editor.selection = None;
+                            editor.selection_anchor = None;
+                            editor.select_all_tracks = false;
+                            editor.set_cursor(tl.track_idx, sp, 0);
+                        }
+                    } else if editor.selection.is_none() {
                         editor.set_cursor(tl.track_idx, editor.cursor.space_idx, 0);
                     }
                 }
@@ -1028,15 +1140,59 @@ pub fn render_tab_canvas(
         }
 
         let ctx_ti = scroll.context_track_idx.unwrap_or(editor.cursor.track_idx);
+        let ctx_ch = ch_map.get(ctx_ti).copied().unwrap_or(0);
         response.context_menu(|ui| {
             let track_state = editor
                 .song
                 .tracks
                 .get(ctx_ti)
-                .map(|tr| (tr.ui_muted, tr.ui_solo));
-            if let Some((is_muted, is_solo)) = track_state {
-                ui.label(egui::RichText::new(format!("Track {}", ctx_ti + 1)).strong());
+                .map(|tr| (tr.ui_muted, tr.ui_solo, track_instrument_emoji(tr, ctx_ch == 9)));
+            if let Some((is_muted, is_solo, emoji)) = track_state {
+                ui.label(egui::RichText::new(format!("{emoji} Track {}", ctx_ti + 1)).strong());
                 ui.separator();
+                if let Some(sel) = editor.selection {
+                    let sel_len = sel.end_space.saturating_sub(sel.start_space) + 1;
+                    if ui
+                        .add_enabled(
+                            sel_len >= 3,
+                            egui::Button::new("Fade/Slide Effect..."),
+                        )
+                        .on_disabled_hover_text("Select at least 3 spaces to create a Fade/Slide effect")
+                        .clicked()
+                    {
+                        action = CanvasAction::OpenFadeSlide;
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Clear...", |ui| {
+                        let fx_choices: &[(&str, &[u16])] = &[
+                            ("Volume", &[track_fx::VOLUME]),
+                            ("Pan", &[track_fx::PAN]),
+                            ("Modulation", &[track_fx::MODULATION]),
+                            ("Reverb", &[track_fx::REVERB]),
+                            ("Chorus", &[track_fx::CHORUS]),
+                            ("Pitch Bend", &[track_fx::PITCH_BEND]),
+                            ("Tempo", &[track_fx::TEMPO]),
+                            ("Instrument", &[track_fx::INSTRUMENT]),
+                            ("Strokes (U/D)", &[track_fx::STROKE_UP, track_fx::STROKE_DOWN]),
+                        ];
+                        for &(lbl, ids) in fx_choices {
+                            if ui.button(lbl).clicked() {
+                                editor.clear_specific_track_effects_in_selection(ids, lbl);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("All Track Effects").clicked() {
+                            editor.clear_track_effects_at_cursor_or_selection();
+                            ui.close_menu();
+                        }
+                        if ui.button("Spaces & Notes (Space)").clicked() {
+                            editor.clear_at_cursor_or_selection(false);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.separator();
+                }
                 if ui.button("Track Properties...").clicked() {
                     action = CanvasAction::OpenTrackProperties(ctx_ti);
                     ui.close_menu();

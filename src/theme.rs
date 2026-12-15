@@ -122,6 +122,8 @@ pub struct AppOptions {
     pub rewind_on_stop: bool,
     #[serde(default)]
     pub preferred_midi_port: String,
+    #[serde(default)]
+    pub metronome_enabled: bool,
     #[serde(default = "default_metro_vol")]
     pub metronome_volume: u8,
     #[serde(default = "default_true")]
@@ -250,6 +252,7 @@ impl Default for AppOptions {
             enable_bank_selection: true,
             rewind_on_stop: true,
             preferred_midi_port: String::new(),
+            metronome_enabled: false,
             metronome_volume: 96,
             accent_first_beat: true,
             metronome_drum: 37,

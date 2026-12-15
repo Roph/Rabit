@@ -130,12 +130,11 @@ impl TrackEffectChange {
                 let bank_flag = (self.value & 0x8000) != 0;
                 let bank = (self.value >> 8) & 0x7F;
                 let dont_ring = (self.value & 0x80) != 0;
-                let prog = (self.value & 0x7F) as usize;
-                let name = GM_INSTRUMENTS.get(prog).copied().unwrap_or("Instrument");
+                let prog = (self.value & 0x7F) as u8;
+                let emoji = gm_instrument_emoji(prog);
+                let name = GM_INSTRUMENTS.get(prog as usize).copied().unwrap_or("Instrument");
                 format!(
-                    "Instrument: {} - {}{}{}",
-                    prog,
-                    name,
+                    "Instrument: {emoji} {prog} - {name}{}{}",
                     if bank_flag { format!(" (Bank {bank})") } else { String::new() },
                     if dont_ring { " [Stop Prev]" } else { "" }
                 )
@@ -470,6 +469,35 @@ impl Song {
             .collect()
     }
 
+    pub fn is_effectively_blank(&self) -> bool {
+        if !self.metadata.title.trim().is_empty()
+            || !self.metadata.artist.trim().is_empty()
+            || !self.metadata.album.trim().is_empty()
+            || !self.metadata.transcribed_by.trim().is_empty()
+            || !self.metadata.comment.trim().is_empty()
+        {
+            return false;
+        }
+        if self.tracks.len() != 1 {
+            return false;
+        }
+        let tr = &self.tracks[0];
+        if !tr.track_effects.is_empty() {
+            return false;
+        }
+        for sp in &tr.spaces {
+            if sp.notes.iter().any(|&n| n != 0)
+                || sp.effects.iter().any(|&e| e != 0)
+                || sp.top_text.is_some()
+                || sp.bottom_text.is_some()
+                || sp.atr.is_some_and(|a| !a.is_normal())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn bar_number_for_plain(&self, plain_space: usize) -> usize {
         let mut bar = 1usize;
         for (idx, pos) in self.sorted_bar_starts().into_iter().enumerate() {
@@ -731,4 +759,106 @@ pub fn gm_drum_kit_name(program: u8) -> Option<&'static str> {
         .iter()
         .find(|&&(p, _)| p == program)
         .map(|&(_, name)| name)
+}
+
+pub fn gm_drum_kit_emoji(program: u8) -> &'static str {
+    match program {
+        24 | 25 => "🎛️",
+        56 => "💥",
+        _ => "🥁",
+    }
+}
+
+pub fn gm_instrument_emoji(program: u8) -> &'static str {
+    match program {
+        // 0..=7 Piano
+        0..=7 => "🎹",
+        // 8..=15 Chromatic Percussion
+        8 | 9 | 14 => "🔔",
+        10 | 11 => "🎶",
+        12 | 13 => "🪵",
+        15 => "🎵",
+        // 16..=23 Organ
+        16..=20 => "🎹",
+        21 | 23 => "🪗",
+        22 => "👄",
+        // 24..=31 Guitar (paired emoji format)
+        24 => "🎸",
+        25 => "🎸✨",
+        26 => "🎸🎷",
+        27 => "🎸💎",
+        28 => "🎸🔇",
+        29 => "🎸🔥",
+        30 => "🎸⚡",
+        31 => "🎸🔔",
+        // 32..=39 Bass
+        32 => "🎻",
+        33..=37 => "🎸",
+        38 | 39 => "🎛️",
+        // 40..=47 Strings
+        40..=45 => "🎻",
+        46 => "🎶",
+        47 => "🥁",
+        // 48..=55 Ensemble
+        48..=51 => "🎻",
+        52..=54 => "🎤",
+        55 => "💥",
+        // 56..=63 Brass
+        56..=63 => "🎺",
+        // 64..=71 Reed
+        64..=67 => "🎷",
+        68..=71 => "🎵",
+        // 72..=79 Pipe
+        72..=79 => "🎶",
+        // 80..=87 Synth Lead
+        80..=87 => "🎛️",
+        // 88..=95 Synth Pad
+        88..=95 => "🌌",
+        // 96..=103 Synth Effects
+        96 => "🌧️",
+        97 => "🎬",
+        98 => "💎",
+        99 => "☁️",
+        100 => "✨",
+        101 => "👺",
+        102 => "🔊",
+        103 => "🚀",
+        // 104..=111 Ethnic
+        104..=108 => "🎶",
+        109 => "🐑",
+        110 => "🎻",
+        111 => "🎵",
+        // 112..=119 Percussive
+        112 | 113 | 119 => "🔔",
+        114..=118 => "🥁",
+        // 120..=127 Sound Effects
+        120 => "🎸",
+        121 => "💨",
+        122 => "🌊",
+        123 => "🐦",
+        124 => "☎️",
+        125 => "🚁",
+        126 => "👏",
+        127 => "🔫",
+        _ => "🎵",
+    }
+}
+
+pub fn track_instrument_emoji(tr: &Track, is_ch10: bool) -> &'static str {
+    if is_ch10 || tr.is_drum {
+        gm_drum_kit_emoji(tr.clean_program)
+    } else {
+        gm_instrument_emoji(tr.clean_program)
+    }
+}
+
+pub fn track_instrument_name(tr: &Track, is_ch10: bool) -> &'static str {
+    if is_ch10 || tr.is_drum {
+        gm_drum_kit_name(tr.clean_program).unwrap_or("Drum Kit")
+    } else {
+        GM_INSTRUMENTS
+            .get(tr.clean_program as usize)
+            .copied()
+            .unwrap_or("Instrument")
+    }
 }
