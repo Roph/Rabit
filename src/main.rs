@@ -3,6 +3,7 @@
 mod editor;
 mod ipc;
 mod midi;
+mod midi2tab;
 mod model;
 mod tbt;
 mod theme;

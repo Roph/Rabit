@@ -2126,7 +2126,11 @@ pub fn render_active_dialog(
                         );
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("MIDI File", &["mid", "midi"])
+<<<<<<< Updated upstream
                             .set_file_name("song.mid")
+=======
+                            .set_file_name(default_file_name.as_str())
+>>>>>>> Stashed changes
                             .save_file()
                         {
                             match std::fs::write(&path, bytes) {
