@@ -1,47 +1,53 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Roph/Rabit/refs/heads/main/assets/logo.png" alt="Rabit Logo" />
+</p>
+
 # Rabit v1.0
 
-**Rabit** is a fast, native Windows guitar tablature workstation and MIDI player written in Rust (`egui` / `eframe`), built for full **TabIt (`.tbt`)** compatibility alongside Standard MIDI import/export, cross-track smart paste, and direct named-pipe MIDI streaming to **rSynth**.
+**Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import with auto string/fret placement, and a tabbed UI.
 
 ![Rabit Main Workspace](screenshots/main-workspace.png)
 
-> **Looking for the full manual?** Open [`USER_GUIDE.html`](USER_GUIDE.html) in any browser for a complete, searchable walkthrough of every editor feature, dialog, MIDI controller tool, and keyboard shortcut.
-
 ---
 
-## Key Features
+## Main Features
 
-- **Full TabIt (`.tbt`) Compatibility & Smart MIDI Import** — Reads and writes `.tbt` (`0x68`–`0x72`) tablature files, imports `.mid`/`.midi` files (**As a new song...** with 7-string percussion, Free-Form 7-string range fitting, and non-ringing detection, or **To current song...** with per-track routing up to 16 tracks), detects muted (`x`) hits and duration-matching stops (`*`), exports Standard MIDI (`.mid`) and ASCII tablature (`.txt`), and links to [TabArea](https://tabarea.net/) plus bundled sample songs.
-- **Smart Cross-Track Copy & Paste** — When pasting (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`) between tracks with different string counts or tunings, Rabit automatically offers to retarget notes to preserve sounding pitches or fall back to TabIt's raw string-index paste.
-- **Multi-Tab Workspace & Quick Track Controls** — Open multiple `.tbt` or imported songs simultaneously in an animated tab strip with track instrument emojis, drag-to-reorder tabs, sticky track banner buttons to **Mute** (silencing ringing notes immediately), **Solo**, **Hide/Show Text Lines**, and smoothly **Collapse/Expand** tracks, plus Windows single-instance IPC forwarding.
-- **Fast Tablature Entry** — Supports 6/7-string guitars, 4/5-string basses, 5-string banjos, and 6/7-line GM percussion tracks (Channel 10 drum kit bank selection), smart two-digit fret input, muted (`x`) / stop (`*`) markers, custom tuning presets, and a Chord / Scale insertion helper.
-- **Full String & Track Effects** — Hammer-ons, pull-offs, bends, slides, vibrato, harmonics, tremolo, slap, tap, whammy, plus unified per-space Track Effects (Tempo + Tap Tempo, Instrument + Bank Select, Volume, Stroke Up/Down cues, Pitch Bend, Modulation, Pan, Reverb, and Chorus).
-- **Fade/Slide Controller Automation** — Smoothly ramp Volume, Pan, Modulation, Reverb, Chorus, or Pitch Bend across a selection with Linear, Accel, or Decel curves and optional up to `10x` resolution subdivision.
-- **Alternate-Time Regions (ATRs)** — Fit arbitrary tuplets (`3:2` triplets, `2:1` 32nds, or custom `X:Y` ratios) into underlying spaces with track-specific guide-bar markers and clean partial ATR clearing via `Spacebar`.
-- **Direct rSynth Audio & MIDI Playback** — Play single tracks or full songs through standard Windows MIDI devices or zero-driver **rSynth (Direct Link)** (`\\.\pipe\rsynth-midi`) with automatic fallback prompt if rSynth isn't running, configurable metronome with beat-1 accenting, and vertical track scrolling while playing.
-- **Custom Themes & Live Scaling** — Customize all 14 UI/canvas colors (with Copy/Paste color buttons), font sizes, and column padding; share themes and custom tunings as JSON files under `%APPDATA%\rabit\`.
+- **Full TabIt (`.tbt`) Compatibility** - Reads and writes `.tbt` files that remain compatible with the original TabIt. Some exciting extensions to the format are planned, but comptaibility will never be broken.
+- **MIDI import** - Import regular MIDI files, either as a whole new song or pick and choose tracks from a MIDI to add to your existing Rabit song - either replacing tracks, adding as new ones, or even appending in-place.
+- **Smart Tab writing algorithm** - Rabit will scan your imported midi and try to write the most faithful guitarist finger and fret-accurate tab from its notes for you. If you don't care about it being playable IRL and just want the raw notes or to write MIDI songs, this algorithm can be customised with looser restrictions that near-guarantee successful input. If a note is ever dropped or breaks fret boundaries, you are told where and why.
+- **Smart Cross-Track Copy & Paste** - When pasting between tracks with different string counts or tunings, Rabit offers to retarget notes to preserve sounding pitches or replicate TabIt's raw paste behaviour.
+- - **Fade/Slide Controller Automation** - SuperTabit, right inside Rabit! Smoothly write a range of Volume, Pan, Modulation, Reverb, Chorus, or Pitch Bend markers across a selection. *But additionally*, you can increase the resolution (places an alternate time region and fills it) and choose a plain linear or a logarithmic accelerating or decelerating curve ♥.
+- **Tabbed UI** - Open multiple songs simultaneously and flick between them, reorder them, close them etc just as you would with web browser tabs.
+- **Extra info, but less info, or more info?** - Tracks receive sticky headers that scroll with you; no more scrolling back to the beginning or checking properties to remember what's what. Tracks can also be individually soloed or muted. Hide the top/bottom text lines to save space, or collapse tracks entirely to fit more useful tracks on screen. Zoom is also supported, as is customisable horizontal padding. 
+- **Direct rSynth Audio & MIDI Playback** - Standard MIDI output a la TabIt, but if you also use [my free rSynth synthesizer](https://github.com/Roph/rSynth), the two apps can connect to each other directly and negate the need for installing a virtual MIDI device when you want fancier samples.
 
-![Rabit Multi-Tab Workspace and Track Effects](screenshots/track-effects.png)
+## More Screenshots
+<p align="center">
 
----
 
-## Essential Keyboard Shortcuts
+Some sample .tbt songs are embedded to get you started:
+<br><img width="551" height="468" alt="image" src="https://github.com/user-attachments/assets/6523196b-8032-48d8-ac6f-fd989398e645" />
 
-| Shortcut | Action |
-| :--- | :--- |
-| `0` – `9` | Enter fret number or drum key (two digits combine automatically) |
-| `x` / `*` | Enter muted string (`x`) or stop-ring (`*`) |
-| `Space` / `BkSp` | Clear note, text, or cleanly aligned ATR slice / Clear fret & effect |
-| `F` / `Shift+F` | Open Track Effects at cursor (`Shift+F` pre-selects last effect) |
-| `Ctrl+Backspace` | Clear Track Effects at cursor or across selection |
-| `Ins` / `Del` | Shift notes right / left (`Ctrl` applies across all tracks) |
-| `Shift+Ins` / `Shift+Del` | Shift bar lines right / left across the song |
-| `Ctrl+Up` / `Ctrl+Down` | Move note to adjacent string while preserving pitch |
-| `\|` / `[` / `]` | Toggle Bar Line / Open Repeat / Close Repeat |
-| `Ctrl+B` / `Ctrl+D` | Toggle Staff Break (double bar) / Duplicate current bar |
-| `Ctrl+A` / `Ctrl+G` / `Ctrl+#` | Track Properties / Go to Bar / Time at Cursor & Song Duration |
-| `F5` / `F6` / `F8` | Play Current Track / Play All Tracks / Stop Playback (click Guide Bar while playing to seek) |
-| `Ctrl+MouseWheel` / `Ctrl+0` | Zoom (`60%`–`220%` in `5%` steps) / Reset zoom to `100%` |
-| `Ctrl+Tab` / `Ctrl+W` | Switch between open song tabs / Close active tab |
+The MIDI import algorithm can be tweaked:
+<br><img width="552" height="386" alt="image" src="https://github.com/user-attachments/assets/e92e069b-942e-4426-bfd4-ea4ee2f9cf77" />
+
+Alternate Time Regions display their ratios right on tracks:
+<br><img width="343" height="148" alt="alternate-time-region" src="https://github.com/user-attachments/assets/71f1fd95-52b4-4bfe-a5a4-c6cd59633fdb" />
+
+Track effects all show at once:
+<br><img width="721" height="292" alt="track-effects" src="https://github.com/user-attachments/assets/c0b1166c-c097-47aa-8538-0abe327c6cea" />
+
+Full theme support, in a shareable format:
+<br><img width="835" height="494" alt="options-themes-songs" src="https://github.com/user-attachments/assets/238155b6-62f5-46fc-9593-4e0dc0ddc347" />
+
+Yes, a blinding TabIt inspired theme is included...
+<br><img width="608" height="245" alt="multi-tab-bar" src="https://github.com/user-attachments/assets/187b6951-f7f0-463a-92ac-804811b2dcf1" />
+
+SuperTabit, built in and enhanced.
+<br><img width="459" height="251" alt="fade-slide-effect" src="https://github.com/user-attachments/assets/c490a4dc-bb1c-4fea-86c9-7410f98e5d59" />
+</p>
+
+
 
 ---
 
