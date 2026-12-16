@@ -31,6 +31,9 @@ Some sample .tbt songs are embedded to get you started:
 The MIDI import algorithm can be tweaked:
 <br><img width="552" height="386" alt="image" src="https://github.com/user-attachments/assets/e92e069b-942e-4426-bfd4-ea4ee2f9cf77" />
 
+Remap notes for pastes between incompatible tracks:
+<br><img width="459" height="133" alt="image" src="https://github.com/user-attachments/assets/fdb60ddb-dede-4e94-88c5-7fe801473317" />
+
 Alternate Time Regions display their ratios right on tracks:
 <br><img width="343" height="148" alt="alternate-time-region" src="https://github.com/user-attachments/assets/71f1fd95-52b4-4bfe-a5a4-c6cd59633fdb" />
 
@@ -45,6 +48,9 @@ Yes, a blinding TabIt inspired theme is included...
 
 SuperTabit, built in and enhanced.
 <br><img width="459" height="251" alt="fade-slide-effect" src="https://github.com/user-attachments/assets/c490a4dc-bb1c-4fea-86c9-7410f98e5d59" />
+
+[Connect directly with rSynth](https://github.com/Roph/rSynth) for MIDI driver/device-free fancier playback:
+<br><img width="2301" height="700" alt="image" src="https://github.com/user-attachments/assets/44c93c3f-5662-4464-b270-170097c41aca" />
 </p>
 
 
