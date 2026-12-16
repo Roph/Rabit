@@ -8,3 +8,5 @@
 !build.rs
 !src/
 !assets/
+!screenshots/
+!USER_GUIDE.html
