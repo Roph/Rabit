@@ -1,18 +1,24 @@
-use crate::editor::{EditorState, FadeShape};
+use crate::editor::{
+    EditorState, FadeShape, MidiExistingPlacement, MidiImportDest, MidiImportMapping,
+};
 use crate::ipc::read_clipboard_text_os;
 use crate::midi::{probe_rsynth_pipe, MidiEngine, RSYNTH_PIPE_PORT_NAME};
+use crate::midi2tab::{MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS};
 use crate::model::{
     gm_drum_kit_emoji, gm_drum_kit_name, gm_instrument_emoji, track_fx, track_instrument_emoji,
     track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, Track, TrackEffectChange,
     CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS, SCALE_TEMPLATES,
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
-use crate::theme::{builtin_themes, AppOptions, Theme, ThemeColors, UserTuningPreset};
+use crate::theme::{
+    builtin_themes, AppOptions, MidiImportTuningMode, Theme, ThemeColors, UserTuningPreset,
+};
 use crate::ui::canvas::CanvasScrollState;
 use egui::Context;
 use egui_phosphor::regular as icon;
+use midly::Smf;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static LAST_COPIED_RGB: Mutex<Option<[u8; 3]>> = Mutex::new(None);
 
@@ -49,6 +55,7 @@ pub enum OptionsTab {
     General,
     Colors,
     Play,
+    MidiImport,
     Songs,
 }
 
@@ -72,6 +79,12 @@ pub enum DialogAction {
         num_bars: usize,
         tempo: u16,
     },
+    SwitchFromRsynthToDefault {
+        play_after: bool,
+        current_track_only: bool,
+        start_plain: usize,
+        preserve_start_pos: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +92,44 @@ pub enum AtrMode {
     Half32nd,
     Triplet,
     Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportRowDest {
+    Nothing,
+    Existing(usize),
+    NewTrack,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportMidiRow {
+    pub info: SmfTrackInfo,
+    pub checked: bool,
+    pub dest: ImportRowDest,
+    pub import_fx: bool,
+    pub new_track: Option<Track>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewTrackEditorState {
+    pub row_idx: usize,
+    pub lock_drum_mode: bool,
+    pub tab: TrackPropTab,
+    pub draft: Track,
+    pub selected_preset: String,
+    pub selected_controller: ControllerChoice,
+    pub save_as_open: bool,
+    pub save_as_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportMidiState {
+    pub file_name: String,
+    pub raw_bytes: Vec<u8>,
+    pub rows: Vec<ImportMidiRow>,
+    pub existing_placement: MidiExistingPlacement,
+    pub editing_new_track: Option<NewTrackEditorState>,
+    pub conflict_flash: Option<(usize, usize, Instant)>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +236,8 @@ pub enum ActiveDialog {
         all_tracks: bool,
         include_muted: bool,
         include_bank_selects: bool,
+        include_repeats: bool,
+        default_file_name: String,
     },
     ExportText {
         all_tracks: bool,
@@ -205,6 +258,19 @@ pub enum ActiveDialog {
         doc_name: String,
         dirty_count: usize,
     },
+    RsynthNotDetected {
+        current_track_only: bool,
+        start_plain: usize,
+        preserve_start_pos: bool,
+    },
+    PasteMismatchConfirm,
+    ConversionWarning {
+        title: String,
+        out_of_bounds_count: usize,
+        discarded_count: usize,
+        details: Vec<String>,
+    },
+    ImportMidi(ImportMidiState),
 }
 
 impl Default for ActiveDialog {
@@ -225,6 +291,7 @@ pub fn render_active_dialog(
     let mut close = false;
     let mut open_help_shortcuts = false;
     let mut next_error: Option<String> = None;
+    let mut next_dialog: Option<ActiveDialog> = None;
     let mut dialog_action = DialogAction::None;
 
     match dlg {
@@ -286,456 +353,21 @@ pub fn render_active_dialog(
                 .resizable(true)
                 .default_width(470.0)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(tab, TrackPropTab::Main, "Main");
-                        ui.selectable_value(tab, TrackPropTab::Tuning, "Tuning");
-                        ui.selectable_value(tab, TrackPropTab::Playback, "Playback");
-                    });
-                    ui.separator();
-
-                    match tab {
-                        TrackPropTab::Main => {
-                            ui.add_space(4.0);
-                            ui.strong("Instrument");
-                            ui.separator();
-                            ui.columns(2, |cols| {
-                                let pairs = [
-                                    [
-                                        InstrumentKind::Bass4,
-                                        InstrumentKind::Bass5,
-                                        InstrumentKind::Banjo5,
-                                    ],
-                                    [
-                                        InstrumentKind::Guitar6,
-                                        InstrumentKind::Drums6,
-                                        InstrumentKind::Guitar7,
-                                    ],
-                                ];
-                                for (col_idx, group) in pairs.iter().enumerate() {
-                                    for &k in group {
-                                        if cols[col_idx]
-                                            .radio_value(&mut draft.instrument_kind, k, k.label())
-                                            .changed()
-                                        {
-                                            let was_drum = draft.is_drum;
-                                            draft.string_count = k.string_count();
-                                            draft.is_drum = k.is_drum();
-                                            draft.tuning = options.default_tuning_for(k);
-                                            *selected_preset = "(Standard)".to_string();
-                                            if *is_new_track || was_drum != draft.is_drum {
-                                                let def_prog = k.default_program();
-                                                draft.clean_program = def_prog;
-                                                draft.muted_program = def_prog;
-                                                draft.midi_channel_cfg =
-                                                    if draft.is_drum { 9 } else { -1 };
-                                                draft.highest_note =
-                                                    if draft.is_drum { 99 } else { 24 };
-                                                draft.display_midi_notes = draft.is_drum;
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            ui.strong("Text Lines");
-                            ui.separator();
-                            ui.checkbox(&mut draft.show_top_line_text, "Text Line on Top");
-                            ui.checkbox(&mut draft.show_bottom_line_text, "Text Line on Bottom");
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Highest number that may be entered:");
-                                ui.add(egui::DragValue::new(&mut draft.highest_note).range(1..=99));
-                            });
-                            ui.add_space(4.0);
-                        }
-                        TrackPropTab::Tuning => {
-                            let builtin_presets = tuning_presets_for(draft.instrument_kind);
-                            let matching_user: Vec<UserTuningPreset> = options
-                                .user_tunings
-                                .iter()
-                                .filter(|u| u.instrument_kind == draft.instrument_kind)
-                                .cloned()
-                                .collect();
-
-                            ui.columns(2, |cols| {
-                                // Left column: Tuning steppers (TabIt style)
-                                cols[0].strong("Tuning");
-                                cols[0].separator();
-                                cols[0].add_space(4.0);
-                                for vs in 0..(draft.string_count as usize) {
-                                    let ls = EditorState::visual_to_logical(draft, vs as isize);
-                                    let (base_lbl, rel) = draft.tuning_display_pair(ls);
-                                    let disp = if rel == 0 {
-                                        format!("{base_lbl:<3}")
-                                    } else if rel > 0 {
-                                        format!("{base_lbl:<2} +{rel}")
-                                    } else {
-                                        format!("{base_lbl:<2} {rel}")
-                                    };
-                                    cols[0].horizontal(|ui| {
-                                        if ui.button(icon::CARET_LEFT).on_hover_text("Tune down 1 semitone").clicked() {
-                                            draft.tuning[ls] = (draft.tuning[ls] - 1).clamp(-64, 64);
-                                        }
-                                        ui.add_sized(
-                                            [74.0, 22.0],
-                                            egui::Button::new(egui::RichText::new(disp).monospace().strong())
-                                                .frame(true),
-                                        );
-                                        if ui.button(icon::CARET_RIGHT).on_hover_text("Tune up 1 semitone").clicked() {
-                                            draft.tuning[ls] = (draft.tuning[ls] + 1).clamp(-64, 64);
-                                        }
-                                    });
-                                }
-
-                                // Right column: Presets list & management
-                                cols[1].strong("Presets");
-                                cols[1].separator();
-                                egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("tuning_presets_scroll")
-                                        .max_height(148.0)
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            for p in builtin_presets {
-                                                let sel = *selected_preset == p.name;
-                                                if ui.selectable_label(sel, p.name).clicked() {
-                                                    *selected_preset = p.name.to_string();
-                                                    draft.tuning = p.offsets;
-                                                }
-                                            }
-                                            for up in &matching_user {
-                                                let sel = *selected_preset == up.name;
-                                                let lbl = if up.is_default {
-                                                    format!("{} [Default]", up.name)
-                                                } else {
-                                                    up.name.clone()
-                                                };
-                                                if ui.selectable_label(sel, lbl).clicked() {
-                                                    *selected_preset = up.name.clone();
-                                                    draft.tuning = up.offsets;
-                                                }
-                                            }
-                                        });
-                                });
-
-                                cols[1].add_space(4.0);
-                                let is_user_selected = matching_user.iter().any(|u| u.name == *selected_preset);
-                                cols[1].horizontal_wrapped(|ui| {
-                                    if ui.button("Save As...").clicked() {
-                                        *save_as_open = !*save_as_open;
-                                        if save_as_name.is_empty() {
-                                            *save_as_name = if is_user_selected {
-                                                selected_preset.clone()
-                                            } else {
-                                                "Custom Tuning".to_string()
-                                            };
-                                        }
-                                    }
-                                    if ui.add_enabled(is_user_selected, egui::Button::new("Delete")).clicked() {
-                                        options.delete_user_tuning(draft.instrument_kind, selected_preset);
-                                        *selected_preset = "(Standard)".to_string();
-                                    }
-                                    if ui.button("Set Default").clicked() {
-                                        let target_name = if selected_preset.trim().is_empty() {
-                                            "(Custom Default)".to_string()
-                                        } else {
-                                            selected_preset.clone()
-                                        };
-                                        options.save_user_tuning(UserTuningPreset {
-                                            name: target_name.clone(),
-                                            instrument_kind: draft.instrument_kind,
-                                            offsets: draft.tuning,
-                                            is_default: true,
-                                        });
-                                        *selected_preset = target_name;
-                                        editor.status_notice = Some(format!(
-                                            "Saved default {} tuning preset to tuning folder.",
-                                            draft.instrument_kind.label()
-                                        ));
-                                    }
-                                    if ui.button("Reset...").clicked() {
-                                        draft.tuning = draft.instrument_kind.default_tuning();
-                                        *selected_preset = "(Standard)".to_string();
-                                    }
-                                });
-
-                                if *save_as_open {
-                                    cols[1].add_space(4.0);
-                                    cols[1].horizontal(|ui| {
-                                        ui.label("Name:");
-                                        ui.text_edit_singleline(save_as_name);
-                                        if ui.button("Save").clicked() {
-                                            let trimmed = save_as_name.trim();
-                                            let name = if trimmed.is_empty() {
-                                                format!("Custom {}", matching_user.len() + 1)
-                                            } else {
-                                                trimmed.to_string()
-                                            };
-                                            options.save_user_tuning(UserTuningPreset {
-                                                name: name.clone(),
-                                                instrument_kind: draft.instrument_kind,
-                                                offsets: draft.tuning,
-                                                is_default: false,
-                                            });
-                                            *selected_preset = name;
-                                            *save_as_open = false;
-                                        }
-                                    });
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.strong("Options");
-                            ui.separator();
-                            ui.checkbox(
-                                &mut draft.display_midi_notes,
-                                "Display MIDI key numbers instead of note names",
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("When playing, transpose");
-                                let mut abs_val = draft.transpose_half_steps.unsigned_abs().min(24);
-                                let mut up = draft.transpose_half_steps > 0;
-                                let changed_val = ui
-                                    .add(egui::DragValue::new(&mut abs_val).range(0..=24))
-                                    .changed();
-                                ui.label("half-steps");
-                                let dir_lbl = if up { "up" } else { "down" };
-                                let mut changed_dir = false;
-                                egui::ComboBox::from_id_salt("tp_transpose_dir")
-                                    .selected_text(dir_lbl)
-                                    .width(68.0)
-                                    .show_ui(ui, |ui| {
-                                        changed_dir |= ui.selectable_value(&mut up, false, "down").changed();
-                                        changed_dir |= ui.selectable_value(&mut up, true, "up").changed();
-                                    });
-                                if changed_val || changed_dir {
-                                    let s = abs_val as i8;
-                                    draft.transpose_half_steps = if up { s } else { -s };
-                                }
-                            });
-                        }
-                        TrackPropTab::Playback => {
-                            let auto_ch = {
-                                let mut temp_song = editor.song.clone();
-                                let mut temp_tr = draft.clone();
-                                temp_tr.midi_channel_cfg = -1;
-                                if *is_new_track {
-                                    temp_song.tracks.push(temp_tr);
-                                    let map = temp_song.compute_midi_channel_map();
-                                    map.last().copied().unwrap_or(0) + 1
-                                } else if ti < temp_song.tracks.len() {
-                                    temp_song.tracks[ti] = temp_tr;
-                                    let map = temp_song.compute_midi_channel_map();
-                                    map.get(ti).copied().unwrap_or(0) + 1
-                                } else {
-                                    1
-                                }
-                            };
-                            let auto_label = format!("Automatically assign - {auto_ch}");
-
-                            let effective_ch = if draft.midi_channel_cfg >= 0 {
-                                draft.midi_channel_cfg as u8
-                            } else {
-                                auto_ch.saturating_sub(1)
-                            };
-                            let is_ch10 = effective_ch == 9;
-
-                            egui::Grid::new("tp_pb")
-                                .num_columns(2)
-                                .spacing([14.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Instrument");
-                                    let clean_emoji = if is_ch10 {
-                                        gm_drum_kit_emoji(draft.clean_program)
-                                    } else {
-                                        gm_instrument_emoji(draft.clean_program)
-                                    };
-                                    let clean_name = if is_ch10 {
-                                        gm_drum_kit_name(draft.clean_program)
-                                            .unwrap_or("Custom Drum Kit")
-                                    } else {
-                                        GM_INSTRUMENTS
-                                            .get(draft.clean_program as usize)
-                                            .copied()
-                                            .unwrap_or("Program")
-                                    };
-                                    egui::ComboBox::from_id_salt("tp_clean_prog")
-                                        .width(290.0)
-                                        .selected_text(format!(
-                                            "{clean_emoji} {}: {clean_name}",
-                                            draft.clean_program
-                                        ))
-                                        .show_ui(ui, |ui| {
-                                            if is_ch10 {
-                                                for &(idx, name) in GM_DRUM_KITS {
-                                                    let em = gm_drum_kit_emoji(idx);
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut draft.clean_program,
-                                                            idx,
-                                                            format!("{em} {idx}: {name}"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        draft.muted_program = draft.clean_program;
-                                                    }
-                                                }
-                                            } else {
-                                                for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
-                                                    let em = gm_instrument_emoji(idx as u8);
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut draft.clean_program,
-                                                            idx as u8,
-                                                            format!("{em} {idx}: {name}"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        draft.muted_program = draft.clean_program;
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label("Bank");
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::DragValue::new(&mut draft.midi_bank).range(0..=127));
-                                        if draft.midi_bank == 0 {
-                                            ui.weak("(Default)");
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("");
-                                    let mut let_notes_ring = !draft.dont_let_ring;
-                                    if ui.checkbox(&mut let_notes_ring, "Let Notes Ring").changed() {
-                                        draft.dont_let_ring = !let_notes_ring;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Volume");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut draft.volume, 0..=127)
-                                                .show_value(false),
-                                        );
-                                        ui.add(egui::DragValue::new(&mut draft.volume).range(0..=127));
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("Controllers");
-                                    ui.vertical(|ui| {
-                                        egui::ComboBox::from_id_salt("tp_ctrl_sel")
-                                            .width(180.0)
-                                            .selected_text(selected_controller.label())
-                                            .show_ui(ui, |ui| {
-                                                for c in [
-                                                    ControllerChoice::PitchBend,
-                                                    ControllerChoice::Modulation,
-                                                    ControllerChoice::Pan,
-                                                    ControllerChoice::Reverb,
-                                                    ControllerChoice::Chorus,
-                                                ] {
-                                                    ui.selectable_value(
-                                                        selected_controller,
-                                                        c,
-                                                        c.label(),
-                                                    );
-                                                }
-                                            });
-                                        ui.horizontal(|ui| match selected_controller {
-                                            ControllerChoice::PitchBend => {
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut draft.pitch_bend,
-                                                        -2400..=2400,
-                                                    )
-                                                    .show_value(false),
-                                                );
-                                                ui.add(
-                                                    egui::DragValue::new(&mut draft.pitch_bend)
-                                                        .range(-2400..=2400),
-                                                );
-                                                ui.weak("cents");
-                                            }
-                                            ControllerChoice::Modulation => {
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut draft.modulation,
-                                                        0..=127,
-                                                    )
-                                                    .show_value(false),
-                                                );
-                                                ui.add(
-                                                    egui::DragValue::new(&mut draft.modulation)
-                                                        .range(0..=127),
-                                                );
-                                            }
-                                            ControllerChoice::Pan => {
-                                                ui.add(
-                                                    egui::Slider::new(&mut draft.pan, 0..=127)
-                                                        .show_value(false),
-                                                );
-                                                ui.add(
-                                                    egui::DragValue::new(&mut draft.pan)
-                                                        .range(0..=127),
-                                                );
-                                                ui.weak("(64 C)");
-                                            }
-                                            ControllerChoice::Reverb => {
-                                                ui.add(
-                                                    egui::Slider::new(&mut draft.reverb, 0..=127)
-                                                        .show_value(false),
-                                                );
-                                                ui.add(
-                                                    egui::DragValue::new(&mut draft.reverb)
-                                                        .range(0..=127),
-                                                );
-                                            }
-                                            ControllerChoice::Chorus => {
-                                                ui.add(
-                                                    egui::Slider::new(&mut draft.chorus, 0..=127)
-                                                        .show_value(false),
-                                                );
-                                                ui.add(
-                                                    egui::DragValue::new(&mut draft.chorus)
-                                                        .range(0..=127),
-                                                );
-                                            }
-                                        });
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("Channel");
-                                    let ch_lbl = if draft.midi_channel_cfg < 0 {
-                                        auto_label.clone()
-                                    } else {
-                                        format!("Channel {}", draft.midi_channel_cfg + 1)
-                                    };
-                                    egui::ComboBox::from_id_salt("tp_midi_ch")
-                                        .width(210.0)
-                                        .selected_text(ch_lbl)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut draft.midi_channel_cfg,
-                                                -1,
-                                                &auto_label,
-                                            );
-                                            for ch in 0..16i8 {
-                                                ui.selectable_value(
-                                                    &mut draft.midi_channel_cfg,
-                                                    ch,
-                                                    format!("Channel {}", ch + 1),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                });
-                        }
-                    }
+                    render_track_properties_tabs(
+                        ui,
+                        "tp",
+                        ti,
+                        *is_new_track,
+                        None,
+                        tab,
+                        draft,
+                        selected_preset,
+                        selected_controller,
+                        save_as_open,
+                        save_as_name,
+                        editor,
+                        options,
+                    );
 
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -1110,20 +742,34 @@ pub fn render_active_dialog(
                             } else {
                                 0..=127
                             };
+                            let drag_speed = if *fade_pitch_bend { 50.0 } else { 0.5 };
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.strong("From:");
-                                    ui.add(
+                                    let from_resp = ui.add(
                                         egui::DragValue::new(from_val)
-                                            .range(val_range.clone()),
+                                            .range(val_range.clone())
+                                            .speed(drag_speed),
                                     );
+                                    if *fade_pitch_bend && from_resp.drag_stopped() {
+                                        *from_val = ((*from_val as f32 / 50.0).round() as i32 * 50)
+                                            .clamp(-2400, 2400);
+                                    }
                                 });
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new("->").strong());
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.strong("To:");
-                                    ui.add(egui::DragValue::new(to_val).range(val_range));
+                                    let to_resp = ui.add(
+                                        egui::DragValue::new(to_val)
+                                            .range(val_range)
+                                            .speed(drag_speed),
+                                    );
+                                    if *fade_pitch_bend && to_resp.drag_stopped() {
+                                        *to_val = ((*to_val as f32 / 50.0).round() as i32 * 50)
+                                            .clamp(-2400, 2400);
+                                    }
                                 });
                             });
 
@@ -1132,6 +778,9 @@ pub fn render_active_dialog(
                                 .add_enabled(
                                     !has_atr,
                                     egui::Checkbox::new(increase_res, "Increase Resolution by:"),
+                                )
+                                .on_hover_text(
+                                    "Creates an Alternate-Time Region subdividing the selection for smoother steps",
                                 )
                                 .on_disabled_hover_text(
                                     "Disabled because selection already contains an Alternate-Time Region",
@@ -1151,9 +800,12 @@ pub fn render_active_dialog(
                             ui.add_space(10.0);
                             ui.strong("Shape:");
                             ui.horizontal(|ui| {
-                                ui.radio_value(shape, FadeShape::Linear, "Linear");
-                                ui.radio_value(shape, FadeShape::Accel, "Accel");
-                                ui.radio_value(shape, FadeShape::Decel, "Decel");
+                                ui.radio_value(shape, FadeShape::Linear, "Linear")
+                                    .on_hover_text("Constant rate of change from start to end");
+                                ui.radio_value(shape, FadeShape::Accel, "Accel")
+                                    .on_hover_text("Starts gradually and changes faster toward the end");
+                                ui.radio_value(shape, FadeShape::Decel, "Decel")
+                                    .on_hover_text("Changes quickly at first and eases smoothly into the end");
                             });
                         });
                     });
@@ -1281,11 +933,12 @@ pub fn render_active_dialog(
                     ui.horizontal_top(|ui| {
                         // Left Pane: Settings Tabs
                         let left_resp = ui.vertical(|ui| {
-                            ui.set_width(515.0);
+                            ui.set_width(535.0);
                             ui.horizontal(|ui| {
                                 ui.selectable_value(tab, OptionsTab::General, "General");
                                 ui.selectable_value(tab, OptionsTab::Colors, "Colors & Themes");
                                 ui.selectable_value(tab, OptionsTab::Play, "Playback");
+                                ui.selectable_value(tab, OptionsTab::MidiImport, "MIDI Import");
                                 ui.selectable_value(tab, OptionsTab::Songs, "Songs");
                             });
                             ui.separator();
@@ -1626,6 +1279,91 @@ pub fn render_active_dialog(
                                             ui.end_row();
                                         });
                                 }
+                                OptionsTab::MidiImport => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            "Please keep in mind that importing MIDI is not an exact science: MIDI only defines notes, without the concept of strings and frets. Please experiment - these options may help you achieve better imports.",
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    ui.add_space(10.0);
+
+                                    ui.strong("On import to a new song");
+                                    ui.separator();
+                                    ui.label("Strings & Tuning for imported tracks:");
+                                    ui.indent("midi_import_tuning_modes", |ui| {
+                                        ui.radio_value(
+                                            &mut draft.midi_import_tuning_mode,
+                                            MidiImportTuningMode::Standard,
+                                            "Standard Guitar/Bass",
+                                        );
+                                        ui.radio_value(
+                                            &mut draft.midi_import_tuning_mode,
+                                            MidiImportTuningMode::Smart,
+                                            "Smart (Guitar for fretted instruments, Free-Form for wide-range/keys)",
+                                        );
+                                        ui.radio_value(
+                                            &mut draft.midi_import_tuning_mode,
+                                            MidiImportTuningMode::AlwaysFreeForm,
+                                            "Always Free-Form (7-string range fit)",
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.checkbox(
+                                        &mut draft.midi_import_detect_non_ringing,
+                                        "Attempt to detect a non-ringing track",
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.weak("e.g. for bass tracks - any new note on the track always stops all previous ones");
+                                    });
+
+                                    ui.add_space(10.0);
+                                    ui.strong("On all imports");
+                                    ui.separator();
+                                    ui.checkbox(
+                                        &mut draft.midi_import_detect_muted_strings,
+                                        "Attempt to detect muted (x) strings",
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.weak("May interfere with genuine staccato notes");
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut draft.midi_import_place_stops,
+                                        "Attempt to match MIDI note duration with stops (*)",
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.add_enabled_ui(draft.midi_import_place_stops, |ui| {
+                                            ui.checkbox(
+                                                &mut draft.midi_import_skip_close_stops,
+                                                "Do not place stops if the next note on that string is within",
+                                            );
+                                            let gap_enabled = draft.midi_import_place_stops
+                                                && draft.midi_import_skip_close_stops;
+                                            ui.add_enabled_ui(gap_enabled, |ui| {
+                                                egui::ComboBox::from_id_salt("opt_midi_stop_gap")
+                                                    .width(44.0)
+                                                    .selected_text(format!(
+                                                        "{}",
+                                                        draft.midi_import_stop_gap_spaces
+                                                    ))
+                                                    .show_ui(ui, |ui| {
+                                                        for v in 1u8..=3u8 {
+                                                            ui.selectable_value(
+                                                                &mut draft.midi_import_stop_gap_spaces,
+                                                                v,
+                                                                format!("{v}"),
+                                                            );
+                                                        }
+                                                    });
+                                            });
+                                            ui.label("spaces");
+                                        });
+                                    });
+                                }
                                 OptionsTab::Songs => {
                                     ui.strong("TabIt Compatibility & Community Tabs");
                                     ui.separator();
@@ -1708,7 +1446,7 @@ pub fn render_active_dialog(
                             let title_resp = ui
                                 .add(
                                     egui::Label::new(
-                                        egui::RichText::new("Rabit 0.6").size(18.0).strong(),
+                                        egui::RichText::new("Rabit 1.0").size(18.0).strong(),
                                     )
                                     .sense(egui::Sense::click()),
                                 )
@@ -1915,9 +1653,11 @@ pub fn render_active_dialog(
         ActiveDialog::RepeatClose { count } => {
             egui::Window::new("Repeat Close").collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Total Repeat Plays (1..=32):");
-                    ui.add(egui::DragValue::new(count).range(1..=32));
+                    ui.label("Repeat Times (jumps back, 1..=99):");
+                    ui.add(egui::DragValue::new(count).range(1..=99));
                 });
+                ui.weak("1 = jump back once (plays section twice).");
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Set Close Repeat").clicked() {
                         editor.set_close_repeat(Some(*count));
@@ -2105,12 +1845,15 @@ pub fn render_active_dialog(
             all_tracks,
             include_muted,
             include_bank_selects,
+            include_repeats,
+            default_file_name,
         } => {
             egui::Window::new("Export Standard MIDI (.mid)").collapsible(false).show(ctx, |ui| {
                 ui.radio_value(all_tracks, true, "All Tracks");
                 ui.radio_value(all_tracks, false, "Current Track Only");
                 ui.checkbox(include_muted, "Include muted string ('x') events");
                 ui.checkbox(include_bank_selects, "Include Bank Select (CC0)");
+                ui.checkbox(include_repeats, "Include repeats");
                 ui.horizontal(|ui| {
                     if ui.button("Save MIDI...").clicked() {
                         let indices: Vec<usize> = if *all_tracks {
@@ -2123,14 +1866,11 @@ pub fn render_active_dialog(
                             &indices,
                             *include_muted,
                             *include_bank_selects,
+                            *include_repeats,
                         );
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("MIDI File", &["mid", "midi"])
-<<<<<<< Updated upstream
-                            .set_file_name("song.mid")
-=======
                             .set_file_name(default_file_name.as_str())
->>>>>>> Stashed changes
                             .save_file()
                         {
                             match std::fs::write(&path, bytes) {
@@ -2204,15 +1944,40 @@ pub fn render_active_dialog(
         }
         ActiveDialog::TimeAtCursor => {
             egui::Window::new("Time at Cursor").collapsible(false).show(ctx, |ui| {
-                let plain = editor
+                let exact_plain = editor
                     .current_track()
-                    .map_or(0, |t| t.track_space_to_plain(editor.cursor.space_idx));
-                let ms_rep = editor.song.time_at_cursor_ms(plain, false);
-                let ms_norep = editor.song.time_at_cursor_ms(plain, true);
-                let bar = editor.song.bar_number_for_plain(plain);
-                ui.label(format!("Track: {} | Bar: {} | Space: {}", editor.cursor.track_idx + 1, bar, editor.cursor.space_idx + 1));
-                ui.label(format!("Time (with repeats): {}", fmt_ms(ms_rep)));
-                ui.label(format!("Time (linear / no repeats): {}", fmt_ms(ms_norep)));
+                    .map_or(0.0, |t| t.track_space_to_plain_exact(editor.cursor.space_idx));
+                let plain_int = (exact_plain + 1e-6).floor() as usize;
+                let bar = editor.song.bar_number_for_plain(plain_int);
+                let ignore_rep = editor.ignore_repeats_on_playback;
+                let cur_ms = editor.song.time_at_cursor_ms(exact_plain, ignore_rep);
+                let dur_ms = editor.song.song_duration_ms(ignore_rep);
+                let ms_rep = editor.song.time_at_cursor_ms(exact_plain, false);
+                let dur_rep = editor.song.song_duration_ms(false);
+                let ms_norep = editor.song.time_at_cursor_ms(exact_plain, true);
+                let dur_norep = editor.song.song_duration_ms(true);
+                ui.label(format!(
+                    "Track: {}  |  Bar: {}  |  Space: {}",
+                    editor.cursor.track_idx + 1,
+                    bar,
+                    editor.cursor.space_idx + 1
+                ));
+                ui.label(format!(
+                    "Repeats mode: {}",
+                    if ignore_rep { "Ignoring repeats" } else { "Playing repeats" }
+                ));
+                ui.separator();
+                ui.strong(format!("Time at cursor: {}", fmt_ms(cur_ms)));
+                ui.strong(format!("Song duration: {}", fmt_ms(dur_ms)));
+                ui.add_space(4.0);
+                ui.weak(format!(
+                    "With repeats: {} / {}  |  Ignoring repeats: {} / {}",
+                    fmt_ms(ms_rep),
+                    fmt_ms(dur_rep),
+                    fmt_ms(ms_norep),
+                    fmt_ms(dur_norep)
+                ));
+                ui.add_space(6.0);
                 if ui.button("Close").clicked() {
                     close = true;
                 }
@@ -2285,6 +2050,7 @@ pub fn render_active_dialog(
                                 &[
                                     ("| (Pipe) / Ctrl+B", "Toggle Bar Line / Toggle Double Bar (Staff Break)"),
                                     ("[ / ]", "Toggle Open Repeat / Set Close Repeat count"),
+                                    ("Ctrl+#", "Time at Cursor & Song Duration"),
                                     ("F5 / F6 / F8", "Play Current Track / Play All Tracks / Stop Playback"),
                                     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom In / Zoom Out / Reset Zoom to 100% (or Ctrl+MouseWheel)"),
                                 ],
@@ -2390,16 +2156,1243 @@ pub fn render_active_dialog(
                     });
                 });
         }
+        ActiveDialog::RsynthNotDetected {
+            current_track_only,
+            start_plain,
+            preserve_start_pos,
+        } => {
+            egui::Window::new("rSynth Not Detected")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(icon::WARNING)
+                                .size(24.0)
+                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    "rSynth (Direct Link) is selected as your MIDI output, but rSynth was not detected on this system.",
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                            ui.add_space(4.0);
+                            ui.weak("Start rSynth to stream via Direct Link, or switch Rabit back to the default MIDI output device.");
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Switch to Default Output & Play").clicked() {
+                            dialog_action = DialogAction::SwitchFromRsynthToDefault {
+                                play_after: true,
+                                current_track_only: *current_track_only,
+                                start_plain: *start_plain,
+                                preserve_start_pos: *preserve_start_pos,
+                            };
+                            close = true;
+                        }
+                        if ui.button("Switch to Default Output").clicked() {
+                            dialog_action = DialogAction::SwitchFromRsynthToDefault {
+                                play_after: false,
+                                current_track_only: *current_track_only,
+                                start_plain: *start_plain,
+                                preserve_start_pos: *preserve_start_pos,
+                            };
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::PasteMismatchConfirm => {
+            egui::Window::new("Track Tuning / String Mismatch")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            "You're attempting to paste to a track that has different strings or tuning - What would you like to do?",
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Attempt to map notes to new track").clicked() {
+                            let res = editor.paste_mapped();
+                            if res.out_of_bounds_count > 0 || res.discarded_count > 0 {
+                                next_dialog = Some(ActiveDialog::ConversionWarning {
+                                    title: "Paste Conversion Notice".to_string(),
+                                    out_of_bounds_count: res.out_of_bounds_count,
+                                    discarded_count: res.discarded_count,
+                                    details: res.details,
+                                });
+                            } else {
+                                close = true;
+                            }
+                        }
+                        if ui.button("Raw paste (TabIt behavior)").clicked() {
+                            editor.paste_raw();
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::ConversionWarning {
+            title,
+            out_of_bounds_count,
+            discarded_count,
+            details,
+        } => {
+            let win_title = title.clone();
+            egui::Window::new(win_title)
+                .collapsible(false)
+                .resizable(true)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(icon::WARNING)
+                                .size(24.0)
+                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            if *discarded_count > 0 && *out_of_bounds_count > 0 {
+                                ui.strong(format!(
+                                    "{discarded_count} note(s) had to be discarded and {out_of_bounds_count} note(s) required ignoring fret boundaries."
+                                ));
+                            } else if *discarded_count > 0 {
+                                ui.strong(format!(
+                                    "{discarded_count} note(s) could not fit on the available strings/tuning and were discarded."
+                                ));
+                            } else if *out_of_bounds_count > 0 {
+                                ui.strong(format!(
+                                    "{out_of_bounds_count} note(s) exceeded track fret boundaries and were placed above the normal fret limit."
+                                ));
+                            }
+                            if !details.is_empty() {
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("conv_warn_details")
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        for line in details {
+                                            ui.add(
+                                                egui::Label::new(format!("• {line}"))
+                                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        if ui.button("   OK   ").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::ImportMidi(state) => {
+            let now = Instant::now();
+            if let Some((_, _, until)) = state.conflict_flash {
+                if now >= until {
+                    state.conflict_flash = None;
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+
+            let song_track_count = editor.song.tracks.len();
+            let ch_map = editor.song.compute_midi_channel_map();
+            let track_labels: Vec<(bool, &'static str, &'static str)> = editor
+                .song
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(ti, tr)| {
+                    let is_ch10 = ch_map.get(ti).copied() == Some(9);
+                    (
+                        tr.is_drum,
+                        track_instrument_emoji(tr, is_ch10),
+                        track_instrument_name(tr, is_ch10),
+                    )
+                })
+                .collect();
+
+            let mut open_new_track_for: Option<usize> = None;
+
+            egui::Window::new(format!("Import MIDI to Current Song — {}", state.file_name))
+                .id(egui::Id::new("import_midi_to_song_win"))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(740.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Choose which MIDI tracks to import and where each track should go.");
+                    });
+                    ui.separator();
+
+                    // Dual-pane aligned headers
+                    ui.columns(2, |cols| {
+                        cols[0].strong("Source MIDI Tracks");
+                        cols[1].strong("Destination in Current Song");
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("import_midi_rows_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            let row_count = state.rows.len();
+                            for row_idx in 0..row_count {
+                                let info = state.rows[row_idx].info.clone();
+                                let gm_em = if info.is_drum {
+                                    gm_drum_kit_emoji(info.program)
+                                } else {
+                                    gm_instrument_emoji(info.program)
+                                };
+                                let gm_name = if info.is_drum {
+                                    gm_drum_kit_name(info.program).unwrap_or("Drum Kit")
+                                } else {
+                                    GM_INSTRUMENTS
+                                        .get(info.program as usize)
+                                        .copied()
+                                        .unwrap_or("Instrument")
+                                };
+
+                                // Existing owners map: which active row owns each existing track index
+                                let existing_owners: Vec<Option<usize>> = (0..track_labels.len())
+                                    .map(|ti| {
+                                        state.rows.iter().enumerate().find_map(|(oi, r)| {
+                                            if oi != row_idx
+                                                && r.checked
+                                                && r.dest == ImportRowDest::Existing(ti)
+                                            {
+                                                Some(oi)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                                    .collect();
+
+                                let other_new_count = state
+                                    .rows
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(oi, r)| {
+                                        oi != row_idx
+                                            && r.checked
+                                            && r.dest == ImportRowDest::NewTrack
+                                    })
+                                    .count();
+                                let can_add_new =
+                                    song_track_count + other_new_count < MAX_RABIT_TRACKS;
+
+                                let flash_until = state
+                                    .conflict_flash
+                                    .and_then(|(ri, _, until)| {
+                                        (ri == row_idx && now < until).then_some(until)
+                                    });
+
+                                let existing_drum_indices: Vec<usize> = track_labels
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(ti, &(is_d, _, _))| is_d.then_some(ti))
+                                    .collect();
+
+                                ui.columns(2, |cols| {
+                                    // Left pane: MIDI track info + checkbox
+                                    cols[0].horizontal(|ui| {
+                                        if ui
+                                            .checkbox(&mut state.rows[row_idx].checked, "")
+                                            .changed()
+                                        {
+                                            if state.rows[row_idx].checked {
+                                                if info.is_drum
+                                                    && state.rows[row_idx].dest
+                                                        == ImportRowDest::Nothing
+                                                {
+                                                    if let Some(&sole_ti) = existing_drum_indices
+                                                        .iter()
+                                                        .find(|&&ti| {
+                                                            existing_owners
+                                                                .get(ti)
+                                                                .copied()
+                                                                .flatten()
+                                                                .is_none()
+                                                        })
+                                                    {
+                                                        state.rows[row_idx].dest =
+                                                            ImportRowDest::Existing(sole_ti);
+                                                    } else if existing_drum_indices.is_empty()
+                                                        && can_add_new
+                                                    {
+                                                        if state.rows[row_idx].new_track.is_none() {
+                                                            let mut tr = Track::new(
+                                                                InstrumentKind::Drums6,
+                                                                16,
+                                                                0,
+                                                            );
+                                                            tr.tuning = options.default_tuning_for(
+                                                                InstrumentKind::Drums6,
+                                                            );
+                                                            tr.clean_program = info.program;
+                                                            tr.muted_program = info.program;
+                                                            tr.midi_channel_cfg = 9;
+                                                            tr.highest_note = 99;
+                                                            tr.display_midi_notes = true;
+                                                            state.rows[row_idx].new_track =
+                                                                Some(tr);
+                                                        }
+                                                        state.rows[row_idx].dest =
+                                                            ImportRowDest::NewTrack;
+                                                    }
+                                                }
+                                            } else if matches!(
+                                                state.rows[row_idx].dest,
+                                                ImportRowDest::Existing(_)
+                                            ) || (info.is_drum
+                                                && state.rows[row_idx].dest
+                                                    == ImportRowDest::NewTrack)
+                                            {
+                                                state.rows[row_idx].dest = ImportRowDest::Nothing;
+                                            }
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.strong(format!(
+                                                "{}. {}",
+                                                row_idx + 1,
+                                                info.name
+                                            ));
+                                            let drum_tag = if info.is_drum {
+                                                " [Drums / Ch 10]"
+                                            } else {
+                                                ""
+                                            };
+                                            ui.weak(format!(
+                                                "{gm_em} {gm_name} · {} note(s){drum_tag}",
+                                                info.note_count
+                                            ));
+                                        });
+                                    });
+
+                                    // Right pane: Destination dropdown + Edit New Track + FX checkbox
+                                    cols[1].vertical(|ui| {
+                                        if flash_until.is_some() {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 158, 11),
+                                                "Already assigned",
+                                            );
+                                        }
+
+                                        ui.horizontal(|ui| {
+                                            let cur_dest = state.rows[row_idx].dest;
+                                            let selected_text = match cur_dest {
+                                                ImportRowDest::Nothing => "(Nothing)".to_string(),
+                                                ImportRowDest::Existing(ti) => {
+                                                    if let Some((_, em, nm)) = track_labels.get(ti)
+                                                    {
+                                                        format!("Track {}: {em} {nm}", ti + 1)
+                                                    } else {
+                                                        format!("Track {}", ti + 1)
+                                                    }
+                                                }
+                                                ImportRowDest::NewTrack => {
+                                                    if let Some(nt) =
+                                                        &state.rows[row_idx].new_track
+                                                    {
+                                                        format!(
+                                                            "New Track ({})",
+                                                            nt.instrument_kind.label()
+                                                        )
+                                                    } else {
+                                                        "New Track...".to_string()
+                                                    }
+                                                }
+                                            };
+
+                                            let frame_stroke = if let Some(until) = flash_until {
+                                                let blink = ((until
+                                                    .saturating_duration_since(now)
+                                                    .as_millis()
+                                                    / 160)
+                                                    % 2)
+                                                    == 0;
+                                                let col = if blink {
+                                                    egui::Color32::from_rgb(239, 68, 68)
+                                                } else {
+                                                    egui::Color32::from_rgb(245, 158, 11)
+                                                };
+                                                egui::Stroke::new(1.5_f32, col)
+                                            } else {
+                                                egui::Stroke::NONE
+                                            };
+
+                                            let drum_dest_locked = info.is_drum
+                                                && state.rows[row_idx].checked
+                                                && ((existing_drum_indices.len() == 1
+                                                    && matches!(
+                                                        cur_dest,
+                                                        ImportRowDest::Existing(_)
+                                                    ))
+                                                    || (existing_drum_indices.is_empty()
+                                                        && cur_dest == ImportRowDest::NewTrack));
+
+                                            ui.add_enabled_ui(!drum_dest_locked, |ui| {
+                                                egui::Frame::NONE
+                                                    .stroke(frame_stroke)
+                                                    .corner_radius(egui::CornerRadius::same(4))
+                                                    .show(ui, |ui| {
+                                                        egui::ComboBox::from_id_salt((
+                                                            "import_midi_dest",
+                                                            row_idx,
+                                                        ))
+                                                        .width(210.0)
+                                                        .selected_text(selected_text)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    cur_dest == ImportRowDest::Nothing,
+                                                                    "(Nothing)",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                state.rows[row_idx].dest =
+                                                                    ImportRowDest::Nothing;
+                                                            }
+
+                                                            ui.separator();
+                                                            for (ti, &(tr_is_drum, em, ref nm)) in
+                                                                track_labels.iter().enumerate()
+                                                            {
+                                                                let drum_ok =
+                                                                    info.is_drum == tr_is_drum;
+                                                                let owner = existing_owners
+                                                                    .get(ti)
+                                                                    .copied()
+                                                                    .flatten();
+                                                                let mut lbl = format!(
+                                                                    "Track {}: {em} {nm}",
+                                                                    ti + 1
+                                                                );
+                                                                if let Some(oi) = owner {
+                                                                    lbl.push_str(&format!(
+                                                                        " [Assigned to #{}]",
+                                                                        oi + 1
+                                                                    ));
+                                                                }
+                                                                let is_sel = cur_dest
+                                                                    == ImportRowDest::Existing(ti);
+                                                                let resp = ui
+                                                                    .add_enabled_ui(drum_ok, |ui| {
+                                                                        ui.selectable_label(is_sel, lbl)
+                                                                    })
+                                                                    .inner
+                                                                    .on_disabled_hover_text(
+                                                                        if info.is_drum {
+                                                                            "MIDI drum tracks can only map to Drum tracks"
+                                                                        } else {
+                                                                            "Non-drum MIDI tracks cannot map to Drum tracks"
+                                                                        },
+                                                                    );
+                                                                if resp.clicked() {
+                                                                    if let Some(holder) = owner {
+                                                                        state.conflict_flash = Some((
+                                                                            holder,
+                                                                            ti,
+                                                                            Instant::now()
+                                                                                + Duration::from_secs(2),
+                                                                        ));
+                                                                    } else {
+                                                                        state.rows[row_idx].dest =
+                                                                            ImportRowDest::Existing(ti);
+                                                                        state.rows[row_idx].checked =
+                                                                            true;
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            ui.separator();
+                                                            let new_btn = ui
+                                                                .add_enabled_ui(
+                                                                    can_add_new
+                                                                        || cur_dest
+                                                                            == ImportRowDest::NewTrack,
+                                                                    |ui| {
+                                                                        ui.selectable_label(
+                                                                            cur_dest
+                                                                                == ImportRowDest::NewTrack,
+                                                                            "New Track...",
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .inner
+                                                                .on_disabled_hover_text(
+                                                                    "Maximum of 16 tracks reached",
+                                                                );
+                                                            if new_btn.clicked() {
+                                                                open_new_track_for = Some(row_idx);
+                                                            }
+                                                        });
+                                                    });
+                                            })
+                                            .response
+                                            .on_disabled_hover_text(
+                                                "Locked to drum track destination (uncheck to clear)",
+                                            );
+
+                                            if state.rows[row_idx].dest == ImportRowDest::NewTrack {
+                                                if ui
+                                                    .small_button("Edit...")
+                                                    .on_hover_text(
+                                                        "Configure instrument & tuning for this new track",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_new_track_for = Some(row_idx);
+                                                }
+                                            }
+
+                                            ui.checkbox(&mut state.rows[row_idx].import_fx, "FX")
+                                                .on_hover_text(
+                                                    "Import MIDI tempo, instrument, controller, and pitch-bend effects",
+                                                );
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    if let Some(ri) = open_new_track_for {
+                        let row = &state.rows[ri];
+                        let draft = row.new_track.clone().unwrap_or_else(|| {
+                            let kind = if row.info.is_drum {
+                                InstrumentKind::Drums6
+                            } else {
+                                row.info.suggested_kind
+                            };
+                            let mut tr = Track::new(kind, 16, 0);
+                            tr.tuning = options.default_tuning_for(kind);
+                            tr.clean_program = row.info.program;
+                            tr.muted_program = row.info.program;
+                            tr.midi_channel_cfg = if row.info.is_drum { 9 } else { -1 };
+                            tr.highest_note = if row.info.is_drum { 99 } else { 24 };
+                            tr.display_midi_notes = row.info.is_drum;
+                            tr
+                        });
+                        let preset = match_tuning_preset_name(options, &draft);
+                        state.editing_new_track = Some(NewTrackEditorState {
+                            row_idx: ri,
+                            lock_drum_mode: row.info.is_drum,
+                            tab: TrackPropTab::Main,
+                            draft,
+                            selected_preset: preset,
+                            selected_controller: ControllerChoice::PitchBend,
+                            save_as_open: false,
+                            save_as_name: String::new(),
+                        });
+                    }
+
+                    ui.separator();
+
+                    // Bottom spanning pane: Placement + Track Budget + Import / Cancel
+                    ui.strong("Existing Track Placement");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut state.existing_placement,
+                            MidiExistingPlacement::ReplaceFromStart,
+                            "Replace existing track(s) from start",
+                        );
+                        ui.radio_value(
+                            &mut state.existing_placement,
+                            MidiExistingPlacement::InsertAtCursor,
+                            "Insert at current cursor position",
+                        );
+                    });
+
+                    let new_count = state
+                        .rows
+                        .iter()
+                        .filter(|r| r.checked && r.dest == ImportRowDest::NewTrack)
+                        .count();
+                    let active_count = state
+                        .rows
+                        .iter()
+                        .filter(|r| r.checked && !matches!(r.dest, ImportRowDest::Nothing))
+                        .count();
+                    let checked_missing_dest = state
+                        .rows
+                        .iter()
+                        .any(|r| r.checked && r.dest == ImportRowDest::Nothing);
+                    let total_after = song_track_count + new_count;
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.weak(format!(
+                            "Tracks after import: {total_after} / {MAX_RABIT_TRACKS}  |  Selected streams: {active_count}"
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                            let can_import = active_count > 0
+                                && !checked_missing_dest
+                                && total_after <= MAX_RABIT_TRACKS;
+                            let import_tip = if active_count == 0 {
+                                "Assign at least one MIDI track to an existing or new track"
+                            } else if checked_missing_dest {
+                                "Choose a destination (or uncheck) for every checked MIDI track"
+                            } else if total_after > MAX_RABIT_TRACKS {
+                                "Maximum of 16 tracks exceeded"
+                            } else {
+                                "Import selected MIDI tracks into the current song"
+                            };
+                            if ui
+                                .add_enabled(can_import, egui::Button::new("Import"))
+                                .on_disabled_hover_text(import_tip)
+                                .clicked()
+                            {
+                                match Smf::parse(&state.raw_bytes) {
+                                    Ok(smf) => {
+                                        let mut new_tracks = Vec::new();
+                                        let mut mappings = Vec::new();
+                                        for row in &state.rows {
+                                            if !row.checked {
+                                                continue;
+                                            }
+                                            let dest = match row.dest {
+                                                ImportRowDest::Nothing => continue,
+                                                ImportRowDest::Existing(ti) => {
+                                                    MidiImportDest::ExistingTrack(ti)
+                                                }
+                                                ImportRowDest::NewTrack => {
+                                                    let nt_idx = new_tracks.len();
+                                                    let tr = row.new_track.clone().unwrap_or_else(
+                                                        || {
+                                                            let kind = if row.info.is_drum {
+                                                                InstrumentKind::Drums6
+                                                            } else {
+                                                                row.info.suggested_kind
+                                                            };
+                                                            let mut t = Track::new(kind, 16, 0);
+                                                            t.tuning =
+                                                                options.default_tuning_for(kind);
+                                                            t.clean_program = row.info.program;
+                                                            t.muted_program = row.info.program;
+                                                            t.midi_channel_cfg =
+                                                                if row.info.is_drum { 9 } else { -1 };
+                                                            t
+                                                        },
+                                                    );
+                                                    new_tracks.push(tr);
+                                                    MidiImportDest::NewTrack(nt_idx)
+                                                }
+                                            };
+                                            mappings.push(MidiImportMapping {
+                                                info: row.info.clone(),
+                                                dest,
+                                                import_fx: row.import_fx,
+                                            });
+                                        }
+
+                                        let import_settings =
+                                            MidiImportSettings::from_options(options);
+                                        match editor.apply_midi_import_to_current_song(
+                                            &smf,
+                                            &mappings,
+                                            &new_tracks,
+                                            state.existing_placement,
+                                            &import_settings,
+                                        ) {
+                                            Ok(summary) => {
+                                                scroll.scroll_to_cursor = true;
+                                                if summary.out_of_bounds_count > 0
+                                                    || summary.discarded_count > 0
+                                                {
+                                                    next_dialog = Some(
+                                                        ActiveDialog::ConversionWarning {
+                                                            title: "MIDI Import Notice".to_string(),
+                                                            out_of_bounds_count: summary
+                                                                .out_of_bounds_count,
+                                                            discarded_count: summary
+                                                                .discarded_count,
+                                                            details: summary.details,
+                                                        },
+                                                    );
+                                                } else {
+                                                    close = true;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                next_error = Some(e);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        next_error =
+                                            Some(format!("Failed to parse MIDI file: {e}"));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+
+            // Nested "New Track..." Configuration Window
+            let ImportMidiState {
+                rows,
+                editing_new_track,
+                ..
+            } = state;
+            if let Some(nt) = editing_new_track.as_mut() {
+                let row_name = rows
+                    .get(nt.row_idx)
+                    .map_or_else(|| "MIDI Track".to_string(), |r| r.info.name.clone());
+                let mut finish_sub: Option<bool> = None;
+                egui::Window::new(format!("Configure New Track — {row_name}"))
+                    .id(egui::Id::new("import_midi_new_track_win"))
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(470.0)
+                    .show(ctx, |ui| {
+                        render_track_properties_tabs(
+                            ui,
+                            "nt",
+                            song_track_count,
+                            true,
+                            Some(nt.lock_drum_mode),
+                            &mut nt.tab,
+                            &mut nt.draft,
+                            &mut nt.selected_preset,
+                            &mut nt.selected_controller,
+                            &mut nt.save_as_open,
+                            &mut nt.save_as_name,
+                            editor,
+                            options,
+                        );
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                finish_sub = Some(true);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                finish_sub = Some(false);
+                            }
+                        });
+                    });
+                if let Some(accept) = finish_sub {
+                    let ri = nt.row_idx;
+                    if accept {
+                        let configured = nt.draft.clone();
+                        if let Some(row) = rows.get_mut(ri) {
+                            row.new_track = Some(configured);
+                            row.dest = ImportRowDest::NewTrack;
+                            row.checked = true;
+                        }
+                    } else if let Some(row) = rows.get_mut(ri) {
+                        if row.new_track.is_none() && row.dest == ImportRowDest::NewTrack {
+                            row.dest = ImportRowDest::Nothing;
+                        }
+                    }
+                    *editing_new_track = None;
+                }
+            }
+        }
     }
 
     if let Some(err) = next_error {
         *dlg = ActiveDialog::Error(err);
+    } else if let Some(nd) = next_dialog {
+        *dlg = nd;
     } else if open_help_shortcuts {
         *dlg = ActiveDialog::HelpShortcuts;
     } else if close {
         *dlg = ActiveDialog::None;
     }
     dialog_action
+}
+
+pub fn match_tuning_preset_name(options: &AppOptions, tr: &Track) -> String {
+    tuning_presets_for(tr.instrument_kind)
+        .iter()
+        .find(|p| p.offsets == tr.tuning)
+        .map(|p| p.name.to_string())
+        .or_else(|| {
+            options
+                .user_tunings
+                .iter()
+                .find(|u| u.instrument_kind == tr.instrument_kind && u.offsets == tr.tuning)
+                .map(|u| u.name.clone())
+        })
+        .unwrap_or_else(|| "(Custom)".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_track_properties_tabs(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    ti: usize,
+    is_new_track: bool,
+    drum_filter: Option<bool>,
+    tab: &mut TrackPropTab,
+    draft: &mut Track,
+    selected_preset: &mut String,
+    selected_controller: &mut ControllerChoice,
+    save_as_open: &mut bool,
+    save_as_name: &mut String,
+    editor: &mut EditorState,
+    options: &mut AppOptions,
+) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(tab, TrackPropTab::Main, "Main");
+        ui.selectable_value(tab, TrackPropTab::Tuning, "Tuning");
+        ui.selectable_value(tab, TrackPropTab::Playback, "Playback");
+    });
+    ui.separator();
+
+    match tab {
+        TrackPropTab::Main => {
+            ui.add_space(4.0);
+            ui.strong("Instrument");
+            ui.separator();
+            ui.columns(2, |cols| {
+                let pairs = [
+                    [
+                        InstrumentKind::Bass4,
+                        InstrumentKind::Bass5,
+                        InstrumentKind::Banjo5,
+                    ],
+                    [
+                        InstrumentKind::Guitar6,
+                        InstrumentKind::Drums6,
+                        InstrumentKind::Guitar7,
+                    ],
+                ];
+                for (col_idx, group) in pairs.iter().enumerate() {
+                    for &k in group {
+                        let allowed = drum_filter.is_none_or(|want| k.is_drum() == want);
+                        let resp = cols[col_idx]
+                            .add_enabled(
+                                allowed,
+                                egui::RadioButton::new(draft.instrument_kind == k, k.label()),
+                            )
+                            .on_disabled_hover_text(if drum_filter == Some(true) {
+                                "MIDI drum tracks can only map to a Drum track"
+                            } else {
+                                "Non-drum MIDI tracks cannot map to a Drum track"
+                            });
+                        if resp.clicked() && draft.instrument_kind != k {
+                            let was_drum = draft.is_drum;
+                            draft.instrument_kind = k;
+                            draft.string_count = k.string_count();
+                            draft.is_drum = k.is_drum();
+                            draft.tuning = options.default_tuning_for(k);
+                            *selected_preset = "(Standard)".to_string();
+                            if is_new_track || was_drum != draft.is_drum {
+                                let def_prog = k.default_program();
+                                draft.clean_program = def_prog;
+                                draft.muted_program = def_prog;
+                                draft.midi_channel_cfg = if draft.is_drum { 9 } else { -1 };
+                                draft.highest_note = if draft.is_drum { 99 } else { 24 };
+                                draft.display_midi_notes = draft.is_drum;
+                            }
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.strong("Text Lines");
+            ui.separator();
+            ui.checkbox(&mut draft.show_top_line_text, "Text Line on Top");
+            ui.checkbox(&mut draft.show_bottom_line_text, "Text Line on Bottom");
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Highest number that may be entered:");
+                ui.add(egui::DragValue::new(&mut draft.highest_note).range(1..=99));
+            });
+            ui.add_space(4.0);
+        }
+        TrackPropTab::Tuning => {
+            let builtin_presets = tuning_presets_for(draft.instrument_kind);
+            let matching_user: Vec<UserTuningPreset> = options
+                .user_tunings
+                .iter()
+                .filter(|u| u.instrument_kind == draft.instrument_kind)
+                .cloned()
+                .collect();
+
+            ui.columns(2, |cols| {
+                cols[0].strong("Tuning");
+                cols[0].separator();
+                cols[0].add_space(4.0);
+                for vs in 0..(draft.string_count as usize) {
+                    let ls = EditorState::visual_to_logical(draft, vs as isize);
+                    let (base_lbl, rel) = draft.tuning_display_pair(ls);
+                    let disp = if rel == 0 {
+                        format!("{base_lbl:<3}")
+                    } else if rel > 0 {
+                        format!("{base_lbl:<2} +{rel}")
+                    } else {
+                        format!("{base_lbl:<2} {rel}")
+                    };
+                    cols[0].horizontal(|ui| {
+                        if ui
+                            .button(icon::CARET_LEFT)
+                            .on_hover_text("Tune down 1 semitone")
+                            .clicked()
+                        {
+                            draft.tuning[ls] = (draft.tuning[ls] - 1).clamp(-64, 64);
+                        }
+                        ui.add_sized(
+                            [74.0, 22.0],
+                            egui::Button::new(egui::RichText::new(disp).monospace().strong())
+                                .frame(true),
+                        );
+                        if ui
+                            .button(icon::CARET_RIGHT)
+                            .on_hover_text("Tune up 1 semitone")
+                            .clicked()
+                        {
+                            draft.tuning[ls] = (draft.tuning[ls] + 1).clamp(-64, 64);
+                        }
+                    });
+                }
+
+                cols[1].strong("Presets");
+                cols[1].separator();
+                egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt((id_prefix, "tuning_presets_scroll"))
+                        .max_height(148.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for p in builtin_presets {
+                                let sel = *selected_preset == p.name;
+                                if ui.selectable_label(sel, p.name).clicked() {
+                                    *selected_preset = p.name.to_string();
+                                    draft.tuning = p.offsets;
+                                }
+                            }
+                            for up in &matching_user {
+                                let sel = *selected_preset == up.name;
+                                let lbl = if up.is_default {
+                                    format!("{} [Default]", up.name)
+                                } else {
+                                    up.name.clone()
+                                };
+                                if ui.selectable_label(sel, lbl).clicked() {
+                                    *selected_preset = up.name.clone();
+                                    draft.tuning = up.offsets;
+                                }
+                            }
+                        });
+                });
+
+                cols[1].add_space(4.0);
+                let is_user_selected = matching_user.iter().any(|u| u.name == *selected_preset);
+                cols[1].horizontal_wrapped(|ui| {
+                    if ui.button("Save As...").clicked() {
+                        *save_as_open = !*save_as_open;
+                        if save_as_name.is_empty() {
+                            *save_as_name = if is_user_selected {
+                                selected_preset.clone()
+                            } else {
+                                "Custom Tuning".to_string()
+                            };
+                        }
+                    }
+                    if ui
+                        .add_enabled(is_user_selected, egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        options.delete_user_tuning(draft.instrument_kind, selected_preset);
+                        *selected_preset = "(Standard)".to_string();
+                    }
+                    if ui.button("Set Default").clicked() {
+                        let target_name = if selected_preset.trim().is_empty() {
+                            "(Custom Default)".to_string()
+                        } else {
+                            selected_preset.clone()
+                        };
+                        options.save_user_tuning(UserTuningPreset {
+                            name: target_name.clone(),
+                            instrument_kind: draft.instrument_kind,
+                            offsets: draft.tuning,
+                            is_default: true,
+                        });
+                        *selected_preset = target_name;
+                        editor.status_notice = Some(format!(
+                            "Saved default {} tuning preset to tuning folder.",
+                            draft.instrument_kind.label()
+                        ));
+                    }
+                    if ui.button("Reset...").clicked() {
+                        draft.tuning = draft.instrument_kind.default_tuning();
+                        *selected_preset = "(Standard)".to_string();
+                    }
+                });
+
+                if *save_as_open {
+                    cols[1].add_space(4.0);
+                    cols[1].horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.text_edit_singleline(save_as_name);
+                        if ui.button("Save").clicked() {
+                            let trimmed = save_as_name.trim();
+                            let name = if trimmed.is_empty() {
+                                format!("Custom {}", matching_user.len() + 1)
+                            } else {
+                                trimmed.to_string()
+                            };
+                            options.save_user_tuning(UserTuningPreset {
+                                name: name.clone(),
+                                instrument_kind: draft.instrument_kind,
+                                offsets: draft.tuning,
+                                is_default: false,
+                            });
+                            *selected_preset = name;
+                            *save_as_open = false;
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.strong("Options");
+            ui.separator();
+            ui.checkbox(
+                &mut draft.display_midi_notes,
+                "Display MIDI key numbers instead of note names",
+            );
+            ui.horizontal(|ui| {
+                ui.label("When playing, transpose");
+                let mut abs_val = draft.transpose_half_steps.unsigned_abs().min(24);
+                let mut up = draft.transpose_half_steps > 0;
+                let changed_val = ui
+                    .add(egui::DragValue::new(&mut abs_val).range(0..=24))
+                    .changed();
+                ui.label("half-steps");
+                let dir_lbl = if up { "up" } else { "down" };
+                let mut changed_dir = false;
+                egui::ComboBox::from_id_salt((id_prefix, "transpose_dir"))
+                    .selected_text(dir_lbl)
+                    .width(68.0)
+                    .show_ui(ui, |ui| {
+                        changed_dir |= ui.selectable_value(&mut up, false, "down").changed();
+                        changed_dir |= ui.selectable_value(&mut up, true, "up").changed();
+                    });
+                if changed_val || changed_dir {
+                    let s = abs_val as i8;
+                    draft.transpose_half_steps = if up { s } else { -s };
+                }
+            });
+        }
+        TrackPropTab::Playback => {
+            let auto_ch = {
+                let mut temp_song = editor.song.clone();
+                let mut temp_tr = draft.clone();
+                temp_tr.midi_channel_cfg = -1;
+                if is_new_track {
+                    temp_song.tracks.push(temp_tr);
+                    let map = temp_song.compute_midi_channel_map();
+                    map.last().copied().unwrap_or(0) + 1
+                } else if ti < temp_song.tracks.len() {
+                    temp_song.tracks[ti] = temp_tr;
+                    let map = temp_song.compute_midi_channel_map();
+                    map.get(ti).copied().unwrap_or(0) + 1
+                } else {
+                    1
+                }
+            };
+            let auto_label = format!("Automatically assign - {auto_ch}");
+
+            let effective_ch = if draft.midi_channel_cfg >= 0 {
+                draft.midi_channel_cfg as u8
+            } else {
+                auto_ch.saturating_sub(1)
+            };
+            let is_ch10 = effective_ch == 9;
+
+            egui::Grid::new((id_prefix, "pb"))
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Instrument");
+                    let clean_emoji = if is_ch10 {
+                        gm_drum_kit_emoji(draft.clean_program)
+                    } else {
+                        gm_instrument_emoji(draft.clean_program)
+                    };
+                    let clean_name = if is_ch10 {
+                        gm_drum_kit_name(draft.clean_program).unwrap_or("Custom Drum Kit")
+                    } else {
+                        GM_INSTRUMENTS
+                            .get(draft.clean_program as usize)
+                            .copied()
+                            .unwrap_or("Program")
+                    };
+                    egui::ComboBox::from_id_salt((id_prefix, "clean_prog"))
+                        .width(290.0)
+                        .selected_text(format!("{clean_emoji} {}: {clean_name}", draft.clean_program))
+                        .show_ui(ui, |ui| {
+                            if is_ch10 {
+                                for &(idx, name) in GM_DRUM_KITS {
+                                    let em = gm_drum_kit_emoji(idx);
+                                    if ui
+                                        .selectable_value(
+                                            &mut draft.clean_program,
+                                            idx,
+                                            format!("{em} {idx}: {name}"),
+                                        )
+                                        .changed()
+                                    {
+                                        draft.muted_program = draft.clean_program;
+                                    }
+                                }
+                            } else {
+                                for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
+                                    let em = gm_instrument_emoji(idx as u8);
+                                    if ui
+                                        .selectable_value(
+                                            &mut draft.clean_program,
+                                            idx as u8,
+                                            format!("{em} {idx}: {name}"),
+                                        )
+                                        .changed()
+                                    {
+                                        draft.muted_program = draft.clean_program;
+                                    }
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Bank");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut draft.midi_bank).range(0..=127));
+                        if draft.midi_bank == 0 {
+                            ui.weak("(Default)");
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("");
+                    let mut let_notes_ring = !draft.dont_let_ring;
+                    if ui.checkbox(&mut let_notes_ring, "Let Notes Ring").changed() {
+                        draft.dont_let_ring = !let_notes_ring;
+                    }
+                    ui.end_row();
+
+                    ui.label("Volume");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut draft.volume, 0..=127).show_value(false));
+                        ui.add(egui::DragValue::new(&mut draft.volume).range(0..=127));
+                    });
+                    ui.end_row();
+
+                    ui.label("Controllers");
+                    ui.vertical(|ui| {
+                        egui::ComboBox::from_id_salt((id_prefix, "ctrl_sel"))
+                            .width(180.0)
+                            .selected_text(selected_controller.label())
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    ControllerChoice::PitchBend,
+                                    ControllerChoice::Modulation,
+                                    ControllerChoice::Pan,
+                                    ControllerChoice::Reverb,
+                                    ControllerChoice::Chorus,
+                                ] {
+                                    ui.selectable_value(selected_controller, c, c.label());
+                                }
+                            });
+                        ui.horizontal(|ui| match selected_controller {
+                            ControllerChoice::PitchBend => {
+                                ui.add(
+                                    egui::Slider::new(&mut draft.pitch_bend, -2400..=2400)
+                                        .show_value(false),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut draft.pitch_bend)
+                                        .range(-2400..=2400),
+                                );
+                                ui.weak("cents");
+                            }
+                            ControllerChoice::Modulation => {
+                                ui.add(
+                                    egui::Slider::new(&mut draft.modulation, 0..=127)
+                                        .show_value(false),
+                                );
+                                ui.add(egui::DragValue::new(&mut draft.modulation).range(0..=127));
+                            }
+                            ControllerChoice::Pan => {
+                                ui.add(
+                                    egui::Slider::new(&mut draft.pan, 0..=127).show_value(false),
+                                );
+                                ui.add(egui::DragValue::new(&mut draft.pan).range(0..=127));
+                                ui.weak("(64 C)");
+                            }
+                            ControllerChoice::Reverb => {
+                                ui.add(
+                                    egui::Slider::new(&mut draft.reverb, 0..=127).show_value(false),
+                                );
+                                ui.add(egui::DragValue::new(&mut draft.reverb).range(0..=127));
+                            }
+                            ControllerChoice::Chorus => {
+                                ui.add(
+                                    egui::Slider::new(&mut draft.chorus, 0..=127).show_value(false),
+                                );
+                                ui.add(egui::DragValue::new(&mut draft.chorus).range(0..=127));
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    ui.label("Channel");
+                    let ch_lbl = if draft.midi_channel_cfg < 0 {
+                        auto_label.clone()
+                    } else {
+                        format!("Channel {}", draft.midi_channel_cfg + 1)
+                    };
+                    egui::ComboBox::from_id_salt((id_prefix, "midi_ch"))
+                        .width(210.0)
+                        .selected_text(ch_lbl)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.midi_channel_cfg, -1, &auto_label);
+                            for ch in 0..16i8 {
+                                ui.selectable_value(
+                                    &mut draft.midi_channel_cfg,
+                                    ch,
+                                    format!("Channel {}", ch + 1),
+                                );
+                            }
+                        });
+                    ui.end_row();
+                });
+        }
+    }
 }
 
 fn shortcut_section(
@@ -2448,6 +3441,7 @@ fn commit_options_draft(
     if port_changed || !midi.is_connected() {
         let _ = midi.open_port(&options.preferred_midi_port);
     }
+    midi.update_metronome(options);
 }
 
 fn parse_clipboard_color(raw: &str) -> Option<[u8; 3]> {

@@ -100,6 +100,19 @@ impl Default for FontSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiImportTuningMode {
+    Standard,
+    Smart,
+    AlwaysFreeForm,
+}
+
+impl Default for MidiImportTuningMode {
+    fn default() -> Self {
+        Self::Smart
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppOptions {
     #[serde(default = "default_true")]
@@ -140,6 +153,18 @@ pub struct AppOptions {
     pub recent_files: Vec<String>,
     #[serde(default)]
     pub debug: bool,
+    #[serde(default)]
+    pub midi_import_tuning_mode: MidiImportTuningMode,
+    #[serde(default = "default_true")]
+    pub midi_import_detect_non_ringing: bool,
+    #[serde(default)]
+    pub midi_import_detect_muted_strings: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_place_stops: bool,
+    #[serde(default)]
+    pub midi_import_skip_close_stops: bool,
+    #[serde(default = "default_stop_gap")]
+    pub midi_import_stop_gap_spaces: u8,
 
     /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
     #[serde(skip)]
@@ -151,6 +176,9 @@ pub struct AppOptions {
 
 fn default_true() -> bool {
     true
+}
+fn default_stop_gap() -> u8 {
+    1
 }
 fn default_metro_vol() -> u8 {
     96
@@ -261,6 +289,12 @@ impl Default for AppOptions {
             fonts: FontSettings::default(),
             recent_files: Vec::new(),
             debug: false,
+            midi_import_tuning_mode: MidiImportTuningMode::Smart,
+            midi_import_detect_non_ringing: true,
+            midi_import_detect_muted_strings: false,
+            midi_import_place_stops: true,
+            midi_import_skip_close_stops: false,
+            midi_import_stop_gap_spaces: 1,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
         }
@@ -384,6 +418,7 @@ impl AppOptions {
         };
 
         opts.zoom = Self::quantize_zoom(opts.zoom);
+        opts.midi_import_stop_gap_spaces = opts.midi_import_stop_gap_spaces.clamp(1, 3);
         opts.themes = Self::load_themes_from_disk();
         opts.user_tunings = Self::load_user_tunings_from_disk();
 

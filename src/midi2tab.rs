@@ -11,10 +11,11 @@ use std::fmt::Write as _;
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
 use crate::model::{
-    BarLine, InstrumentKind, Metadata, Song, Track, TrackSpace, GM_INSTRUMENTS, MUTED_STRING,
-    OPEN_STRING_TO_MIDI_NOTE,
+    track_fx, BarLine, InstrumentKind, Metadata, Song, Track, TrackEffectChange, TrackSpace,
+    GM_INSTRUMENTS, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE, STOPPED_STRING,
 };
 use crate::tbt::write_tbt_file;
+use crate::theme::{AppOptions, MidiImportTuningMode};
 
 // ============================================================================
 // Tunable Boundaries & Safety Limits (edit here as needed)
@@ -793,7 +794,7 @@ fn build_ephemeral_tbt(
             & 0x7F;
         let is_drum = inst_cfg
             .is_drum
-            .unwrap_or_else(|| extracted.drum_tracks.contains(&midi_track_idx) && !opts.include_percussion);
+            .unwrap_or_else(|| extracted.drum_tracks.contains(&midi_track_idx));
 
         let instrument_kind = inst_cfg.instrument_kind.unwrap_or_else(|| {
             if is_drum {
@@ -836,6 +837,8 @@ fn build_ephemeral_tbt(
             track_effects: BTreeMap::new(),
             ui_muted: false,
             ui_solo: false,
+            ui_hide_text: false,
+            ui_collapsed: false,
         });
     }
 
@@ -2179,4 +2182,1484 @@ fn unique_output(groups: &[NoteGroup], opts: &TabOptions) -> String {
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+// ============================================================================
+// Rabit Native MIDI Import & Cross-Track Clipboard Retargeting
+// ============================================================================
+
+pub const MAX_RABIT_TRACKS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MidiImportSettings {
+    pub tuning_mode: MidiImportTuningMode,
+    pub detect_non_ringing: bool,
+    pub detect_muted_strings: bool,
+    pub place_stops: bool,
+    pub skip_stop_within_spaces: Option<usize>,
+}
+
+impl Default for MidiImportSettings {
+    fn default() -> Self {
+        Self {
+            tuning_mode: MidiImportTuningMode::Smart,
+            detect_non_ringing: true,
+            detect_muted_strings: false,
+            place_stops: true,
+            skip_stop_within_spaces: None,
+        }
+    }
+}
+
+impl MidiImportSettings {
+    pub fn from_options(opts: &AppOptions) -> Self {
+        Self {
+            tuning_mode: opts.midi_import_tuning_mode,
+            detect_non_ringing: opts.midi_import_detect_non_ringing,
+            detect_muted_strings: opts.midi_import_detect_muted_strings,
+            place_stops: opts.midi_import_place_stops,
+            skip_stop_within_spaces: if opts.midi_import_skip_close_stops {
+                Some(usize::from(opts.midi_import_stop_gap_spaces.clamp(1, 3)))
+            } else {
+                None
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SmfTrackInfo {
+    pub smf_track_idx: usize,
+    pub midi_channel: u8,
+    pub name: String,
+    pub program: u8,
+    pub is_drum: bool,
+    pub note_count: usize,
+    pub min_note: u8,
+    pub max_note: u8,
+    pub suggested_kind: InstrumentKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackImportOutput {
+    pub status: ConversionStatus,
+    pub spaces: Vec<TrackSpace>,
+    pub track_effects: BTreeMap<usize, Vec<TrackEffectChange>>,
+    pub out_of_bounds_count: usize,
+    pub discarded_count: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SongImportOutput {
+    pub song: Song,
+    pub status: ConversionStatus,
+    pub out_of_bounds_count: usize,
+    pub discarded_count: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipboardRetargetOutput {
+    pub status: ConversionStatus,
+    pub spaces: Vec<TrackSpace>,
+    pub out_of_bounds_count: usize,
+    pub discarded_count: usize,
+    pub details: Vec<String>,
+}
+
+/// Inspects a parsed Standard MIDI File and returns one entry per active
+/// `(smf_track_idx, midi_channel)` stream that actually contains note events.
+/// Multi-channel Type 0 tracks are automatically split by MIDI channel.
+pub fn inspect_smf_tracks(smf: &Smf<'_>) -> Vec<SmfTrackInfo> {
+    let mut out = Vec::new();
+
+    for (ti, track) in smf.tracks.iter().enumerate() {
+        let mut track_name: Option<String> = None;
+        let mut first_prog: [Option<u8>; 16] = [None; 16];
+        let mut counts: [usize; 16] = [0; 16];
+        let mut min_notes: [i32; 16] = [127; 16];
+        let mut max_notes: [i32; 16] = [0; 16];
+
+        for ev in track {
+            match ev.kind {
+                TrackEventKind::Meta(MetaMessage::TrackName(bytes)) => {
+                    if track_name.is_none() {
+                        let s = String::from_utf8_lossy(bytes).trim().to_string();
+                        if !s.is_empty() {
+                            track_name = Some(s);
+                        }
+                    }
+                }
+                TrackEventKind::Midi { channel, message } => {
+                    let ch = (u8::from(channel) as usize).min(15);
+                    match message {
+                        MidiMessage::ProgramChange { program } => {
+                            if first_prog[ch].is_none() {
+                                first_prog[ch] = Some(u8::from(program) & 0x7F);
+                            }
+                        }
+                        MidiMessage::NoteOn { key, vel } if u8::from(vel) > 0 => {
+                            let k = i32::from(u8::from(key));
+                            counts[ch] += 1;
+                            min_notes[ch] = min_notes[ch].min(k);
+                            max_notes[ch] = max_notes[ch].max(k);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let active_channels: Vec<usize> = (0..16).filter(|&c| counts[c] > 0).collect();
+        let multi_channel = active_channels.len() > 1;
+
+        for ch in active_channels {
+            let is_drum = ch == 9;
+            let program = if is_drum {
+                first_prog[ch].unwrap_or(0)
+            } else {
+                first_prog[ch].unwrap_or(24)
+            };
+            let min_n = min_notes[ch];
+            let max_n = max_notes[ch];
+            let suggested_kind = if is_drum {
+                InstrumentKind::Drums6
+            } else if (32..=39).contains(&program) || (max_n <= 58 && min_n < 40) {
+                if min_n < 28 {
+                    InstrumentKind::Bass5
+                } else {
+                    InstrumentKind::Bass4
+                }
+            } else if program == 105 {
+                InstrumentKind::Banjo5
+            } else if min_n < 40 && max_n > 58 {
+                InstrumentKind::Guitar7
+            } else {
+                InstrumentKind::Guitar6
+            };
+
+            let base_name = track_name
+                .clone()
+                .unwrap_or_else(|| format!("MIDI Track {}", ti + 1));
+            let name = if multi_channel {
+                format!("{base_name} (Ch {})", ch + 1)
+            } else {
+                base_name
+            };
+
+            out.push(SmfTrackInfo {
+                smf_track_idx: ti,
+                midi_channel: ch as u8,
+                name,
+                program,
+                is_drum,
+                note_count: counts[ch],
+                min_note: min_n.clamp(0, 127) as u8,
+                max_note: max_n.clamp(0, 127) as u8,
+                suggested_kind,
+            });
+        }
+    }
+
+    out
+}
+
+pub fn smf_ppq(smf: &Smf<'_>) -> Result<u32, String> {
+    match smf.header.timing {
+        Timing::Metrical(ticks_per_beat) => Ok(u32::from(u16::from(ticks_per_beat)).max(1)),
+        Timing::Timecode(_, _) => Err(
+            "SMPTE timecode MIDI files are not supported yet; export as metrical (PPQ) MIDI."
+                .to_string(),
+        ),
+    }
+}
+
+pub fn smf_initial_tempo(smf: &Smf<'_>) -> u16 {
+    for track in &smf.tracks {
+        let mut tick: u32 = 0;
+        for ev in track {
+            tick = tick.saturating_add(u32::from(ev.delta));
+            if let TrackEventKind::Meta(MetaMessage::Tempo(mpqn)) = ev.kind {
+                let raw = u32::from(mpqn).max(1);
+                let bpm = ((60_000_000.0_f64 / (raw as f64)).round() as u16).clamp(30, 500);
+                if tick == 0 {
+                    return bpm;
+                }
+                return bpm;
+            }
+        }
+    }
+    120
+}
+
+fn collect_time_signatures(smf: &Smf<'_>) -> Vec<TimeSigEvent> {
+    let mut time_signatures = Vec::new();
+    for track in &smf.tracks {
+        let mut tick: u32 = 0;
+        for ev in track {
+            tick = tick.saturating_add(u32::from(ev.delta));
+            if let TrackEventKind::Meta(MetaMessage::TimeSignature(num, denom_pow, _, _)) = ev.kind
+            {
+                let denominator = 1_u32
+                    .checked_shl(u32::from(denom_pow))
+                    .unwrap_or(4)
+                    .max(1);
+                time_signatures.push(TimeSigEvent {
+                    tick,
+                    numerator: u32::from(num).max(1),
+                    denominator,
+                });
+            }
+        }
+    }
+    time_signatures.sort_by_key(|ts| ts.tick);
+    time_signatures
+}
+
+pub fn smf_required_plain_spaces_for_tracks(
+    smf: &Smf<'_>,
+    ppq: u32,
+    selected: &[&SmfTrackInfo],
+) -> usize {
+    let filter_set: HashSet<(usize, u8)> = selected
+        .iter()
+        .map(|s| (s.smf_track_idx, s.midi_channel))
+        .collect();
+    let mut max_tick: u32 = 0;
+    for (ti, track) in smf.tracks.iter().enumerate() {
+        let mut tick: u32 = 0;
+        for ev in track {
+            tick = tick.saturating_add(u32::from(ev.delta));
+            if let TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::NoteOn { vel, .. },
+            } = ev.kind
+            {
+                if u8::from(vel) > 0 {
+                    let ch = u8::from(channel);
+                    if filter_set.is_empty() || filter_set.contains(&(ti, ch)) {
+                        max_tick = max_tick.max(tick);
+                    }
+                }
+            }
+        }
+    }
+    let approx_tbt_ticks = (max_tick as f64) * (TBT_TICKS_PER_BEAT / (ppq.max(1) as f64));
+    ((approx_tbt_ticks / TBT_TICKS_PER_SPACE).round() as usize + 1).clamp(16, MAX_FLOW_BARS * 16)
+}
+
+/// Builds TabIt bar lines and total `plain_space_count` from MIDI TimeSignature meta events.
+pub fn build_bar_lines_from_smf(
+    smf: &Smf<'_>,
+    ppq: u32,
+    min_spaces: usize,
+) -> (BTreeMap<usize, BarLine>, usize) {
+    let time_sigs = collect_time_signatures(smf);
+    let mut bar_lines = BTreeMap::new();
+    bar_lines.insert(0, BarLine::default());
+
+    let target_spaces = min_spaces.clamp(16, MAX_FLOW_BARS * 16);
+    let mut cur_plain: usize = 0;
+    let mut cur_tick: f64 = 0.0;
+    let mut guard = 0usize;
+
+    while cur_plain < target_spaces && guard < MAX_FLOW_BARS {
+        guard += 1;
+        let t_u32 = cur_tick.round().max(0.0) as u32;
+        let ts = time_sigs
+            .iter()
+            .rev()
+            .find(|x| x.tick <= t_u32)
+            .cloned()
+            .unwrap_or(TimeSigEvent {
+                tick: 0,
+                numerator: 4,
+                denominator: 4,
+            });
+        let spaces_per_beat = 16.0 / (ts.denominator.max(1) as f64);
+        let spaces_per_bar =
+            ((ts.numerator.max(1) as f64) * spaces_per_beat).round().clamp(1.0, 64.0) as usize;
+        let bar_ticks =
+            (ppq.max(1) as f64) * 4.0 * (ts.numerator.max(1) as f64) / (ts.denominator.max(1) as f64);
+
+        cur_plain += spaces_per_bar;
+        cur_tick += bar_ticks;
+        bar_lines.insert(cur_plain, BarLine::default());
+    }
+
+    (bar_lines, cur_plain.max(16))
+}
+
+fn push_dedup_fx(
+    map: &mut BTreeMap<usize, Vec<TrackEffectChange>>,
+    space_idx: usize,
+    fx: TrackEffectChange,
+) {
+    let list = map.entry(space_idx).or_default();
+    if let Some(existing) = list.iter_mut().find(|e| e.id == fx.id) {
+        existing.value = fx.value;
+    } else {
+        list.push(fx);
+    }
+}
+
+pub fn extract_smf_track_fx(
+    smf: &Smf<'_>,
+    smf_track_idx: usize,
+    midi_channel: u8,
+    ppq: u32,
+    space_offset: usize,
+    max_spaces_len: usize,
+    include_tempo: bool,
+    include_channel_fx: bool,
+    initial_program: u8,
+    skip_initial_tempo: Option<u16>,
+) -> BTreeMap<usize, Vec<TrackEffectChange>> {
+    let mut fx_map: BTreeMap<usize, Vec<TrackEffectChange>> = BTreeMap::new();
+    let ticks_scale = TBT_TICKS_PER_BEAT / (ppq.max(1) as f64);
+
+    if include_tempo {
+        let mut last_tempo = skip_initial_tempo;
+        for track in &smf.tracks {
+            let mut tick: u32 = 0;
+            for ev in track {
+                tick = tick.saturating_add(u32::from(ev.delta));
+                if let TrackEventKind::Meta(MetaMessage::Tempo(mpqn)) = ev.kind {
+                    let bpm = ((60_000_000.0_f64 / (u32::from(mpqn).max(1) as f64)).round() as u16)
+                        .clamp(30, 500);
+                    let sp = space_offset
+                        + ((tick as f64 * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+                    if sp < max_spaces_len && last_tempo != Some(bpm) {
+                        push_dedup_fx(
+                            &mut fx_map,
+                            sp,
+                            TrackEffectChange {
+                                id: track_fx::TEMPO,
+                                value: bpm,
+                            },
+                        );
+                        last_tempo = Some(bpm);
+                    }
+                }
+            }
+        }
+    }
+
+    if include_channel_fx {
+        if let Some(track) = smf.tracks.get(smf_track_idx) {
+            let mut tick: u32 = 0;
+            let mut first_prog_seen = false;
+            for ev in track {
+                tick = tick.saturating_add(u32::from(ev.delta));
+                if let TrackEventKind::Midi { channel, message } = ev.kind {
+                    if u8::from(channel) != midi_channel {
+                        continue;
+                    }
+                    let rel_sp =
+                        ((tick as f64 * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+                    let sp = space_offset + rel_sp;
+                    if sp >= max_spaces_len {
+                        continue;
+                    }
+                    match message {
+                        MidiMessage::ProgramChange { program } => {
+                            let p = u8::from(program) & 0x7F;
+                            if !first_prog_seen {
+                                first_prog_seen = true;
+                                if p == initial_program && rel_sp == 0 {
+                                    continue;
+                                }
+                            }
+                            push_dedup_fx(
+                                &mut fx_map,
+                                sp,
+                                TrackEffectChange {
+                                    id: track_fx::INSTRUMENT,
+                                    value: u16::from(p),
+                                },
+                            );
+                        }
+                        MidiMessage::Controller { controller, value } => {
+                            let cc = u8::from(controller);
+                            let val = u16::from(u8::from(value) & 0x7F);
+                            let id = match cc {
+                                7 => Some(track_fx::VOLUME),
+                                10 => Some(track_fx::PAN),
+                                1 => Some(track_fx::MODULATION),
+                                91 => Some(track_fx::REVERB),
+                                93 => Some(track_fx::CHORUS),
+                                _ => None,
+                            };
+                            if let Some(id) = id {
+                                push_dedup_fx(&mut fx_map, sp, TrackEffectChange { id, value: val });
+                            }
+                        }
+                        MidiMessage::PitchBend { bend } => {
+                            let raw = i32::from(u16::from(bend.0));
+                            let cents = (((raw - 8192) * 2400) / 8192).clamp(-2400, 2400) as i16;
+                            push_dedup_fx(
+                                &mut fx_map,
+                                sp,
+                                TrackEffectChange {
+                                    id: track_fx::PITCH_BEND,
+                                    value: cents as u16,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fx_map
+}
+
+fn shape_candidates_flexible(
+    notes: &[i32],
+    tuning: &[TuningString],
+    strict_max_fret: i32,
+    hard_max_fret: i32,
+    target_fret: i32,
+) -> Vec<ShapeCandidate> {
+    let mut ordered: Vec<i32> = notes.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+
+    if ordered.len() > tuning.len() {
+        let drop_count = ordered.len() - tuning.len();
+        ordered.drain(..drop_count);
+    }
+
+    let mut pos_counts: HashMap<i32, usize> = HashMap::with_capacity(ordered.len());
+    let mut options: Vec<Vec<FretPos>> = Vec::with_capacity(ordered.len());
+    for &n in &ordered {
+        let mut p = positions_for(n, tuning, 0, hard_max_fret);
+        // Prefer frets inside [0, strict_max_fret] first when pruning/scoring
+        p.sort_by_key(|fp| {
+            (
+                if fp.fret > strict_max_fret { 1 } else { 0 },
+                (fp.fret - target_fret).abs(),
+            )
+        });
+        pos_counts.insert(n, p.len());
+        options.push(p);
+    }
+
+    let mut indices: Vec<usize> = (0..ordered.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let ca = pos_counts[&ordered[a]];
+        let cb = pos_counts[&ordered[b]];
+        ca.cmp(&cb).then_with(|| ordered[a].cmp(&ordered[b]))
+    });
+    let ordered_opts: Vec<Vec<FretPos>> = indices.into_iter().map(|i| options[i].clone()).collect();
+
+    let mut raw: Vec<HashMap<usize, i32>> = Vec::new();
+    let mut max_assigned: usize = 0;
+    let mut current: HashMap<usize, i32> = HashMap::new();
+
+    fn backtrack(
+        step: usize,
+        ordered_opts: &[Vec<FretPos>],
+        used_mask: u64,
+        current: &mut HashMap<usize, i32>,
+        max_assigned: &mut usize,
+        raw: &mut Vec<HashMap<usize, i32>>,
+    ) {
+        if step == ordered_opts.len() {
+            let assigned = current.len();
+            if assigned < *max_assigned {
+                return;
+            }
+            if assigned > *max_assigned {
+                *max_assigned = assigned;
+                raw.clear();
+            }
+            raw.push(current.clone());
+            return;
+        }
+        if current.len() + (ordered_opts.len() - step) < *max_assigned {
+            return;
+        }
+
+        for p in &ordered_opts[step] {
+            if p.low_index < 64 && (used_mask & (1_u64 << p.low_index)) != 0 {
+                continue;
+            }
+            let next_mask = if p.low_index < 64 {
+                used_mask | (1_u64 << p.low_index)
+            } else {
+                used_mask
+            };
+            current.insert(p.low_index, p.fret);
+            backtrack(step + 1, ordered_opts, next_mask, current, max_assigned, raw);
+            current.remove(&p.low_index);
+        }
+
+        backtrack(step + 1, ordered_opts, used_mask, current, max_assigned, raw);
+    }
+
+    backtrack(
+        0,
+        &ordered_opts,
+        0,
+        &mut current,
+        &mut max_assigned,
+        &mut raw,
+    );
+
+    let total_notes = ordered_opts.len();
+    let mut scored: Vec<ShapeCandidate> = raw
+        .into_iter()
+        .map(|chosen| {
+            let frets: Vec<i32> = chosen.values().copied().collect();
+            let fretted: Vec<i32> = frets.iter().copied().filter(|&f| f > 0).collect();
+
+            let (span, center) = if !fretted.is_empty() {
+                let lo = *fretted.iter().min().unwrap_or(&0);
+                let hi = *fretted.iter().max().unwrap_or(&0);
+                let sum: i32 = fretted.iter().sum();
+                ((hi - lo) as f64, sum as f64 / fretted.len() as f64)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let hi_all = frets.iter().copied().max().unwrap_or(0);
+            let assigned = chosen.len();
+            let missing = total_notes.saturating_sub(assigned) as f64;
+            let over_limit_cnt = frets.iter().filter(|&&f| f > strict_max_fret).count() as f64;
+            let over_limit_excess: f64 = frets
+                .iter()
+                .filter(|&&f| f > strict_max_fret)
+                .map(|&f| (f - strict_max_fret) as f64)
+                .sum();
+            let target_pen: f64 = frets
+                .iter()
+                .map(|&f| ((f - target_fret).abs() as f64) * 0.2)
+                .sum();
+
+            let shape_cost = missing * 100_000.0
+                + over_limit_cnt * 20_000.0
+                + over_limit_excess * 200.0
+                + span * 8.0
+                + ((hi_all - target_fret).abs() as f64) * 2.0
+                + target_pen;
+
+            ShapeCandidate {
+                chosen,
+                assigned,
+                center,
+                shape_cost,
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        a.shape_cost
+            .partial_cmp(&b.shape_cost)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored.truncate(MAX_SHAPE_CANDIDATES);
+    if scored.is_empty() {
+        scored.push(ShapeCandidate {
+            chosen: HashMap::new(),
+            assigned: 0,
+            center: 0.0,
+            shape_cost: 0.0,
+        });
+    }
+    scored
+}
+
+fn arrange_playable_sequence_flexible(
+    groups: &[&[i32]],
+    tuning: &[TuningString],
+    strict_max_fret: i32,
+    hard_max_fret: i32,
+    target_fret: i32,
+) -> Vec<ShapeCandidate> {
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let candidates: Vec<Vec<ShapeCandidate>> = groups
+        .iter()
+        .map(|notes| {
+            shape_candidates_flexible(notes, tuning, strict_max_fret, hard_max_fret, target_fret)
+        })
+        .collect();
+
+    let mut costs: Vec<Vec<f64>> = Vec::with_capacity(candidates.len());
+    let mut parents: Vec<Vec<isize>> = Vec::with_capacity(candidates.len());
+
+    costs.push(candidates[0].iter().map(|c| c.shape_cost).collect());
+    parents.push(vec![-1; candidates[0].len()]);
+
+    for i in 1..candidates.len() {
+        let prev_cands = &candidates[i - 1];
+        let cur_cands = &candidates[i];
+        let prev_costs = &costs[i - 1];
+
+        let mut cur_costs = Vec::with_capacity(cur_cands.len());
+        let mut cur_parents = Vec::with_capacity(cur_cands.len());
+
+        for cur in cur_cands {
+            let mut best_val = f64::INFINITY;
+            let mut best_parent: isize = 0;
+            for (k, prev) in prev_cands.iter().enumerate() {
+                let movement = (cur.center - prev.center).abs() * 4.0;
+                let val = prev_costs[k] + movement + cur.shape_cost;
+                if val < best_val {
+                    best_val = val;
+                    best_parent = k as isize;
+                }
+            }
+            cur_costs.push(best_val);
+            cur_parents.push(best_parent);
+        }
+
+        costs.push(cur_costs);
+        parents.push(cur_parents);
+    }
+
+    let mut result = vec![
+        ShapeCandidate {
+            chosen: HashMap::new(),
+            assigned: 0,
+            center: 0.0,
+            shape_cost: 0.0,
+        };
+        groups.len()
+    ];
+
+    let last_costs = &costs[costs.len() - 1];
+    let mut idx = 0_usize;
+    for (i, &val) in last_costs.iter().enumerate() {
+        if val < last_costs[idx] {
+            idx = i;
+        }
+    }
+
+    for i in (0..groups.len()).rev() {
+        result[i] = candidates[i][idx].clone();
+        let p = parents[i][idx];
+        idx = if p >= 0 { p as usize } else { 0 };
+    }
+
+    result
+}
+
+fn tuning_strings_for_track(track: &Track) -> Vec<TuningString> {
+    let n = (track.string_count as usize).clamp(1, MAX_TBT_STRINGS);
+    (0..n)
+        .map(|s| TuningString {
+            low_index: s,
+            open_note: i32::from(track.open_string_midi(s)) + i32::from(track.transpose_half_steps),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteSpan {
+    start_tick: u32,
+    end_tick: u32,
+    closed: bool,
+    note: i32,
+    vel: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GroupNoteItem {
+    note: i32,
+    end_tick: u32,
+    closed: bool,
+    is_muted: bool,
+}
+
+struct RichNoteGroup {
+    tick: u32,
+    items: Vec<GroupNoteItem>,
+}
+
+struct PlacedAttack {
+    sp: usize,
+    ls: usize,
+    end_tick: u32,
+}
+
+fn extract_track_note_spans(
+    smf: &Smf<'_>,
+    smf_track_idx: usize,
+    midi_channel: u8,
+) -> Vec<NoteSpan> {
+    let mut active: [Vec<(u32, u8)>; 128] = std::array::from_fn(|_| Vec::new());
+    let mut spans = Vec::new();
+
+    if let Some(track) = smf.tracks.get(smf_track_idx) {
+        let mut tick: u32 = 0;
+        for ev in track {
+            tick = tick.saturating_add(u32::from(ev.delta));
+            if let TrackEventKind::Midi { channel, message } = ev.kind {
+                if u8::from(channel) != midi_channel {
+                    continue;
+                }
+                match message {
+                    MidiMessage::NoteOn { key, vel } => {
+                        let k = usize::from(u8::from(key).min(127));
+                        let v = u8::from(vel);
+                        if v > 0 {
+                            active[k].push((tick, v));
+                        } else if !active[k].is_empty() {
+                            let (st, orig_v) = active[k].remove(0);
+                            spans.push(NoteSpan {
+                                start_tick: st,
+                                end_tick: tick.max(st),
+                                closed: true,
+                                note: k as i32,
+                                vel: orig_v,
+                            });
+                        }
+                    }
+                    MidiMessage::NoteOff { key, .. } => {
+                        let k = usize::from(u8::from(key).min(127));
+                        if !active[k].is_empty() {
+                            let (st, orig_v) = active[k].remove(0);
+                            spans.push(NoteSpan {
+                                start_tick: st,
+                                end_tick: tick.max(st),
+                                closed: true,
+                                note: k as i32,
+                                vel: orig_v,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (k, queue) in active.into_iter().enumerate() {
+        for (st, orig_v) in queue {
+            spans.push(NoteSpan {
+                start_tick: st,
+                end_tick: st,
+                closed: false,
+                note: k as i32,
+                vel: orig_v,
+            });
+        }
+    }
+
+    spans.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.note.cmp(&b.note)));
+    spans
+}
+
+fn detect_non_ringing_track(smf: &Smf<'_>, info: &SmfTrackInfo, ppq: u32) -> bool {
+    if info.is_drum {
+        return false;
+    }
+    let spans = extract_track_note_spans(smf, info.smf_track_idx, info.midi_channel);
+    let closed_count = spans.iter().filter(|s| s.closed).count();
+    if closed_count < 4 || closed_count * 2 < spans.len() {
+        return false;
+    }
+
+    let grace = (ppq.max(1) / 12).max(1);
+    let mut i = 0usize;
+    let mut has_prev_group = false;
+    let mut transitions = 0usize;
+    let mut overlaps = 0usize;
+    let mut running_max_end: u32 = 0;
+
+    while i < spans.len() {
+        if !spans[i].closed {
+            i += 1;
+            continue;
+        }
+        let cur_tick = spans[i].start_tick;
+        if has_prev_group {
+            transitions += 1;
+            if running_max_end > cur_tick.saturating_add(grace) {
+                overlaps += 1;
+            }
+        }
+        let mut group_max_end = spans[i].end_tick;
+        let mut j = i + 1;
+        while j < spans.len() && spans[j].start_tick == cur_tick {
+            if spans[j].closed {
+                group_max_end = group_max_end.max(spans[j].end_tick);
+            }
+            j += 1;
+        }
+        running_max_end = running_max_end.max(group_max_end);
+        has_prev_group = true;
+        i = j;
+    }
+
+    transitions >= 3 && (overlaps as f64) <= (transitions as f64) * 0.10
+}
+
+fn configure_free_form_7string(tr: &mut Track, min_note: u8, max_note: u8) {
+    tr.instrument_kind = InstrumentKind::Guitar7;
+    tr.string_count = 7;
+    tr.highest_note = 24;
+
+    let min_n = i32::from(min_note).clamp(0, 127);
+    let max_n = i32::from(max_note).clamp(min_n, 127);
+    let span = max_n - min_n;
+
+    let open_pitches: [i32; 7] = if span <= 53 {
+        // Prefer standard guitar-like intervals (P4/M3 across 7 strings) shifted so [min_n..=max_n]
+        // fits inside open string ..= fret 24 without going out of bounds.
+        let low_open = (max_n - 53).max(0).min(min_n).clamp(0, 98);
+        const REL: [i32; 7] = [0, 5, 10, 15, 19, 24, 29];
+        std::array::from_fn(|s| (low_open + REL[s]).clamp(0, 127))
+    } else {
+        // Wide-range track (e.g. piano/synth): spread 7 strings evenly so all notes fit <= 24 frets.
+        let low_open = min_n.clamp(0, 103);
+        let high_open = (max_n - 24).max(low_open + 30).min(127);
+        std::array::from_fn(|s| {
+            (low_open + (((high_open - low_open) * (s as i32) + 3) / 6)).clamp(0, 127)
+        })
+    };
+
+    tr.tuning = [0; 8];
+    for s in 0..7 {
+        let base = i32::from(OPEN_STRING_TO_MIDI_NOTE[s]);
+        tr.tuning[s] = (open_pitches[s] - base).clamp(-128, 127) as i8;
+    }
+}
+
+fn should_use_free_form(
+    info: &SmfTrackInfo,
+    std_track: &Track,
+    mode: MidiImportTuningMode,
+) -> bool {
+    if std_track.is_drum {
+        return false;
+    }
+    match mode {
+        MidiImportTuningMode::Standard => false,
+        MidiImportTuningMode::AlwaysFreeForm => true,
+        MidiImportTuningMode::Smart => {
+            // Standard fretted instruments in MIDI: Guitars (24..=31), Basses (32..=39), Banjo (105).
+            let is_plucked_prog = matches!(info.program, 24..=39 | 105);
+            if !is_plucked_prog {
+                return true;
+            }
+            let str_count = (std_track.string_count as usize).clamp(1, MAX_TBT_STRINGS);
+            let mut min_open = i32::MAX;
+            let mut max_open = i32::MIN;
+            for s in 0..str_count {
+                let o = i32::from(std_track.open_string_midi(s))
+                    + i32::from(std_track.transpose_half_steps);
+                min_open = min_open.min(o);
+                max_open = max_open.max(o);
+            }
+            let highest = i32::from(std_track.highest_note).clamp(1, 24);
+            let min_n = i32::from(info.min_note);
+            let max_n = i32::from(info.max_note);
+            min_n < min_open || max_n > max_open + highest
+        }
+    }
+}
+
+/// Converts one MIDI `(smf_track_idx, midi_channel)` stream into Rabit `TrackSpace`s
+/// matching `target_track`'s exact string count, tuning, transpose, and `is_drum` mode.
+pub fn convert_smf_track_into_spaces(
+    smf: &Smf<'_>,
+    info: &SmfTrackInfo,
+    ppq: u32,
+    target_track: &Track,
+    spaces_len: usize,
+    import_fx: bool,
+    include_tempo_in_fx: bool,
+    skip_initial_tempo: Option<u16>,
+    settings: &MidiImportSettings,
+) -> TrackImportOutput {
+    let ppq_safe = ppq.max(1);
+    let spans = extract_track_note_spans(smf, info.smf_track_idx, info.midi_channel);
+
+    // Estimate 75th-percentile normal velocity when muted-string detection is enabled.
+    let normal_vel: u8 = if settings.detect_muted_strings && !target_track.is_drum {
+        let mut vels: Vec<u8> = spans
+            .iter()
+            .filter(|s| s.closed && s.end_tick.saturating_sub(s.start_tick) * 6 > ppq_safe)
+            .map(|s| s.vel)
+            .collect();
+        if vels.is_empty() {
+            vels = spans.iter().map(|s| s.vel).collect();
+        }
+        if vels.is_empty() {
+            96
+        } else {
+            vels.sort_unstable();
+            vels[(vels.len() * 3) / 4].max(1)
+        }
+    } else {
+        96
+    };
+
+    let mut groups: Vec<RichNoteGroup> = Vec::new();
+    for s in spans {
+        let dur = s.end_tick.saturating_sub(s.start_tick);
+        let is_muted = settings.detect_muted_strings
+            && !target_track.is_drum
+            && s.closed
+            && (dur.saturating_mul(8) <= ppq_safe
+                || (dur.saturating_mul(5) <= ppq_safe
+                    && u16::from(s.vel) * 100 <= u16::from(normal_vel) * 70
+                    && s.vel < normal_vel));
+
+        let item = GroupNoteItem {
+            note: s.note,
+            end_tick: s.end_tick,
+            closed: s.closed,
+            is_muted,
+        };
+
+        match groups.last_mut() {
+            Some(last) if last.tick == s.start_tick => {
+                if let Some(ex) = last.items.iter_mut().find(|i| i.note == item.note) {
+                    if ex.is_muted && !item.is_muted {
+                        *ex = item;
+                    } else if !ex.closed && item.closed {
+                        ex.end_tick = item.end_tick;
+                        ex.closed = true;
+                    }
+                } else {
+                    last.items.push(item);
+                }
+            }
+            _ => {
+                groups.push(RichNoteGroup {
+                    tick: s.start_tick,
+                    items: vec![item],
+                });
+            }
+        }
+        if groups.len() >= HARD_MAX_EVENTS {
+            break;
+        }
+    }
+
+    let len = spaces_len.max(1);
+    let mut spaces = vec![TrackSpace::default(); len];
+    let mut status = ConversionStatus::Success;
+    let mut out_of_bounds_count = 0usize;
+    let mut discarded_count = 0usize;
+    let mut details = Vec::new();
+
+    let str_count = (target_track.string_count as usize).clamp(1, MAX_TBT_STRINGS);
+    let strict_max = i32::from(target_track.highest_note).clamp(1, 99);
+    let tuning = tuning_strings_for_track(target_track);
+    let ticks_scale = TBT_TICKS_PER_BEAT / (ppq_safe as f64);
+
+    if target_track.is_drum {
+        for g in &groups {
+            let sp_raw =
+                (((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+            let mut sp = sp_raw.min(len - 1);
+            if spaces[sp].notes.iter().any(|&v| v != 0)
+                && sp + 1 < len
+                && spaces[sp + 1].notes.iter().all(|&v| v == 0)
+            {
+                sp += 1;
+            }
+            let mut keys: Vec<i32> = g.items.iter().map(|it| it.note).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for k in keys {
+                let mut placed = false;
+                for s in 0..str_count {
+                    if spaces[sp].notes[s] == 0 {
+                        let val = k - tuning[s].open_note;
+                        if (0..=99).contains(&val) {
+                            if val > strict_max {
+                                status.escalate(ConversionStatus::OutOfFretBounds);
+                                out_of_bounds_count += 1;
+                            }
+                            spaces[sp].notes[s] = 0x80 | (val as u8);
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if !placed {
+                    status.escalate(ConversionStatus::PartialDiscarded);
+                    discarded_count += 1;
+                }
+            }
+        }
+    } else {
+        let note_vecs: Vec<Vec<i32>> = groups
+            .iter()
+            .map(|g| g.items.iter().map(|it| it.note).collect())
+            .collect();
+        let group_slices: Vec<&[i32]> = note_vecs.iter().map(|v| v.as_slice()).collect();
+        let placements =
+            arrange_playable_sequence_flexible(&group_slices, &tuning, strict_max, 99, 0);
+
+        let mut placed_attacks: Vec<PlacedAttack> = Vec::new();
+
+        for (gi, g) in groups.iter().enumerate() {
+            let sp_raw =
+                (((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+            let mut sp = sp_raw.min(len - 1);
+            if spaces[sp].notes.iter().any(|&v| v != 0)
+                && sp + 1 < len
+                && spaces[sp + 1].notes.iter().all(|&v| v == 0)
+            {
+                sp += 1;
+            }
+
+            let cand = &placements[gi];
+            let mut used_items = vec![false; g.items.len()];
+
+            for (&ls, &fret) in &cand.chosen {
+                if ls < str_count && (0..=99).contains(&fret) {
+                    let sounding = tuning[ls].open_note + fret;
+                    let matched_idx = g
+                        .items
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, it)| !used_items[*idx] && it.note == sounding)
+                        .map(|(idx, _)| idx);
+                    let item = matched_idx.map(|idx| {
+                        used_items[idx] = true;
+                        g.items[idx]
+                    });
+                    let is_muted = item.is_some_and(|it| it.is_muted);
+
+                    let target_sp = if spaces[sp].notes[ls] == 0 {
+                        Some(sp)
+                    } else if sp + 1 < len && spaces[sp + 1].notes[ls] == 0 {
+                        Some(sp + 1)
+                    } else {
+                        None
+                    };
+
+                    if let Some(actual_sp) = target_sp {
+                        if is_muted {
+                            spaces[actual_sp].notes[ls] = MUTED_STRING;
+                        } else {
+                            if fret > strict_max {
+                                status.escalate(ConversionStatus::OutOfFretBounds);
+                                out_of_bounds_count += 1;
+                            }
+                            spaces[actual_sp].notes[ls] = 0x80 | (fret as u8);
+                            if let Some(it) = item {
+                                if it.closed {
+                                    placed_attacks.push(PlacedAttack {
+                                        sp: actual_sp,
+                                        ls,
+                                        end_tick: it.end_tick,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        status.escalate(ConversionStatus::PartialDiscarded);
+                        discarded_count += 1;
+                    }
+                }
+            }
+
+            // Handle any notes from this group not placed by DP:
+            // muted hits can still go on an unused string, whereas unplaced pitched notes are discarded.
+            for (idx, it) in g.items.iter().enumerate() {
+                if used_items[idx] {
+                    continue;
+                }
+                if it.is_muted {
+                    if let Some(free_ls) = (0..str_count).find(|&s| spaces[sp].notes[s] == 0) {
+                        spaces[sp].notes[free_ls] = MUTED_STRING;
+                        continue;
+                    }
+                }
+                status.escalate(ConversionStatus::PartialDiscarded);
+                discarded_count += 1;
+            }
+        }
+
+        // Duration-matching stop (`*`) placement after all attacks & muted hits have landed.
+        if settings.place_stops && !placed_attacks.is_empty() {
+            let mut per_str_events: Vec<Vec<usize>> = vec![Vec::new(); str_count];
+            let mut all_events: Vec<usize> = Vec::new();
+            for (sp_idx, sp_data) in spaces.iter().enumerate() {
+                let mut any = false;
+                for ls in 0..str_count {
+                    if sp_data.notes[ls] != 0 {
+                        per_str_events[ls].push(sp_idx);
+                        any = true;
+                    }
+                }
+                if any {
+                    all_events.push(sp_idx);
+                }
+            }
+
+            for att in placed_attacks {
+                let raw_off =
+                    (((att.end_tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+                let sp_off = raw_off.max(att.sp + 1);
+                if sp_off >= len {
+                    continue;
+                }
+
+                let str_evs = &per_str_events[att.ls];
+                let pos = str_evs.partition_point(|&s| s <= att.sp);
+                if let Some(&next_sp) = str_evs.get(pos) {
+                    if sp_off >= next_sp {
+                        continue;
+                    }
+                    if let Some(gap) = settings.skip_stop_within_spaces {
+                        if next_sp - sp_off <= gap {
+                            continue;
+                        }
+                    }
+                }
+
+                if target_track.dont_let_ring {
+                    let any_pos = all_events.partition_point(|&s| s <= att.sp);
+                    if let Some(&next_any_sp) = all_events.get(any_pos) {
+                        if sp_off >= next_any_sp {
+                            continue;
+                        }
+                        if let Some(gap) = settings.skip_stop_within_spaces {
+                            if next_any_sp - sp_off <= gap {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if spaces[sp_off].notes[att.ls] == 0 {
+                    spaces[sp_off].notes[att.ls] = STOPPED_STRING;
+                }
+            }
+        }
+    }
+
+    if out_of_bounds_count > 0 {
+        details.push(format!(
+            "{} ({}): {} note(s) exceeded track highest fret ({}), so fret bounds were relaxed up to 99.",
+            info.name,
+            target_track.instrument_kind.label(),
+            out_of_bounds_count,
+            strict_max
+        ));
+    }
+    if discarded_count > 0 {
+        details.push(format!(
+            "{} ({}): {} note(s) could not be mapped cleanly and had to be discarded.",
+            info.name,
+            target_track.instrument_kind.label(),
+            discarded_count
+        ));
+    }
+
+    let track_effects = extract_smf_track_fx(
+        smf,
+        info.smf_track_idx,
+        info.midi_channel,
+        ppq_safe,
+        0,
+        len,
+        include_tempo_in_fx,
+        import_fx,
+        target_track.clean_program,
+        skip_initial_tempo,
+    );
+
+    TrackImportOutput {
+        status,
+        spaces,
+        track_effects,
+        out_of_bounds_count,
+        discarded_count,
+        details,
+    }
+}
+
+/// Converts a complete Standard MIDI File into a brand new Rabit `Song`
+/// (up to `MAX_RABIT_TRACKS` = 16 tracks).
+pub fn convert_smf_to_song(
+    smf: &Smf<'_>,
+    source_name: &str,
+    settings: &MidiImportSettings,
+) -> Result<SongImportOutput, String> {
+    let ppq = smf_ppq(smf)?;
+    let mut infos = inspect_smf_tracks(smf);
+    if infos.is_empty() {
+        return Err("This MIDI file contains no note events to import.".to_string());
+    }
+
+    let mut status = ConversionStatus::Success;
+    let mut out_of_bounds_count = 0usize;
+    let mut discarded_count = 0usize;
+    let mut details = Vec::new();
+
+    if infos.len() > MAX_RABIT_TRACKS {
+        let skipped = infos.len() - MAX_RABIT_TRACKS;
+        infos.truncate(MAX_RABIT_TRACKS);
+        status.escalate(ConversionStatus::PartialDiscarded);
+        discarded_count += skipped;
+        details.push(format!(
+            "MIDI contains more than {MAX_RABIT_TRACKS} active tracks; skipped the last {skipped} track(s)."
+        ));
+    }
+
+    let info_refs: Vec<&SmfTrackInfo> = infos.iter().collect();
+    let min_spaces = smf_required_plain_spaces_for_tracks(smf, ppq, &info_refs);
+    let (bar_lines, plain_space_count) = build_bar_lines_from_smf(smf, ppq, min_spaces);
+    let initial_tempo = smf_initial_tempo(smf);
+
+    let mut tracks = Vec::with_capacity(infos.len());
+    for (idx, info) in infos.iter().enumerate() {
+        let mut tr = Track::new(info.suggested_kind, plain_space_count, (idx as u64) + 1);
+        if tr.is_drum {
+            // New-song MIDI imports with percussion default to a 7-string drum track.
+            tr.string_count = 7;
+        } else if should_use_free_form(info, &tr, settings.tuning_mode) {
+            configure_free_form_7string(&mut tr, info.min_note, info.max_note);
+        }
+        tr.clean_program = info.program & 0x7F;
+        tr.muted_program = tr.clean_program;
+
+        if settings.detect_non_ringing && !tr.is_drum && detect_non_ringing_track(smf, info, ppq) {
+            tr.dont_let_ring = true;
+        }
+
+        let converted = convert_smf_track_into_spaces(
+            smf,
+            info,
+            ppq,
+            &tr,
+            plain_space_count,
+            true,
+            idx == 0,
+            Some(initial_tempo),
+            settings,
+        );
+        status.escalate(converted.status);
+        out_of_bounds_count += converted.out_of_bounds_count;
+        discarded_count += converted.discarded_count;
+        details.extend(converted.details);
+        tr.spaces = converted.spaces;
+        tr.track_effects = converted.track_effects;
+        tracks.push(tr);
+    }
+
+    let song = Song {
+        version_number: 0x72,
+        initial_tempo,
+        metadata: Metadata {
+            title: source_name.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            transcribed_by: "Rabit MIDI Import".to_string(),
+            comment: String::new(),
+        },
+        bar_lines,
+        plain_space_count,
+        tracks,
+    };
+
+    Ok(SongImportOutput {
+        song,
+        status,
+        out_of_bounds_count,
+        discarded_count,
+        details,
+    })
+}
+
+/// Retargets a copied slice of `TrackSpace`s from a source track tuning/string-count
+/// onto a destination `Track`, preserving sounding MIDI pitches, string effects,
+/// muted/stopped string markers, and top/bottom text.
+pub fn retarget_clipboard_spaces(
+    src_spaces: &[TrackSpace],
+    src_string_count: u8,
+    src_tuning: &[i8; 8],
+    src_transpose: i8,
+    src_is_drum: bool,
+    dst_track: &Track,
+) -> ClipboardRetargetOutput {
+    let dst_str_count = (dst_track.string_count as usize).clamp(1, MAX_TBT_STRINGS);
+    let src_str_lim = (src_string_count as usize).clamp(1, MAX_TBT_STRINGS);
+    let strict_max = i32::from(dst_track.highest_note).clamp(1, 99);
+    let dst_tuning = tuning_strings_for_track(dst_track);
+
+    let mut per_col_notes: Vec<Vec<(usize, i32, u8)>> = Vec::with_capacity(src_spaces.len());
+    let mut per_col_specials: Vec<Vec<(usize, u8, u8)>> = Vec::with_capacity(src_spaces.len());
+
+    for sp in src_spaces {
+        let mut fretted = Vec::new();
+        let mut specials = Vec::new();
+        for ls in 0..src_str_lim {
+            let n = sp.notes[ls];
+            let eff = sp.effects[ls];
+            if n >= 0x80 {
+                let open_s = i32::from(OPEN_STRING_TO_MIDI_NOTE.get(ls).copied().unwrap_or(0))
+                    + i32::from(src_tuning[ls])
+                    + i32::from(src_transpose);
+                let pitch = open_s + i32::from(n - 0x80);
+                fretted.push((ls, pitch, eff));
+            } else if n == MUTED_STRING || n == STOPPED_STRING {
+                specials.push((ls, n, eff));
+            }
+        }
+        per_col_notes.push(fretted);
+        per_col_specials.push(specials);
+    }
+
+    let mut status = ConversionStatus::Success;
+    let mut out_of_bounds_count = 0usize;
+    let mut discarded_count = 0usize;
+    let mut out_spaces = Vec::with_capacity(src_spaces.len());
+
+    if dst_track.is_drum {
+        for (col_idx, src_sp) in src_spaces.iter().enumerate() {
+            let mut dst_sp = TrackSpace::default();
+            dst_sp.top_text = src_sp.top_text;
+            dst_sp.bottom_text = src_sp.bottom_text;
+
+            let items = &per_col_notes[col_idx];
+            if items.len() > dst_str_count {
+                status.escalate(ConversionStatus::PartialDiscarded);
+                discarded_count += items.len() - dst_str_count;
+            }
+            for &(_, pitch, eff) in items.iter().take(dst_str_count) {
+                let mut placed = false;
+                for s in 0..dst_str_count {
+                    if dst_sp.notes[s] == 0 {
+                        let fret = pitch - dst_tuning[s].open_note;
+                        if (0..=99).contains(&fret) {
+                            if fret > strict_max {
+                                status.escalate(ConversionStatus::OutOfFretBounds);
+                                out_of_bounds_count += 1;
+                            }
+                            dst_sp.notes[s] = 0x80 | (fret as u8);
+                            dst_sp.effects[s] = eff;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if !placed {
+                    status.escalate(ConversionStatus::PartialDiscarded);
+                    discarded_count += 1;
+                }
+            }
+            out_spaces.push(dst_sp);
+        }
+    } else {
+        // Compute DP sequence across all non-empty pitch columns
+        let pitch_vecs: Vec<Vec<i32>> = per_col_notes
+            .iter()
+            .map(|col| {
+                let mut v: Vec<i32> = col.iter().map(|&(_, p, _)| p).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        let non_empty_indices: Vec<usize> = pitch_vecs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| if v.is_empty() { None } else { Some(i) })
+            .collect();
+        let non_empty_slices: Vec<&[i32]> = non_empty_indices
+            .iter()
+            .map(|&i| pitch_vecs[i].as_slice())
+            .collect();
+        let placements =
+            arrange_playable_sequence_flexible(&non_empty_slices, &dst_tuning, strict_max, 99, 0);
+        let mut col_placement: HashMap<usize, &ShapeCandidate> = HashMap::new();
+        for (pi, &col_i) in non_empty_indices.iter().enumerate() {
+            col_placement.insert(col_i, &placements[pi]);
+        }
+
+        for (col_idx, src_sp) in src_spaces.iter().enumerate() {
+            let mut dst_sp = TrackSpace::default();
+            dst_sp.top_text = src_sp.top_text;
+            dst_sp.bottom_text = src_sp.bottom_text;
+
+            let src_items = &per_col_notes[col_idx];
+            let distinct_count = pitch_vecs[col_idx].len();
+            if let Some(cand) = col_placement.get(&col_idx) {
+                let dropped = distinct_count.saturating_sub(cand.assigned);
+                if dropped > 0 {
+                    status.escalate(ConversionStatus::PartialDiscarded);
+                    discarded_count += dropped;
+                }
+                let mut used_src = vec![false; src_items.len()];
+                for (&dst_ls, &fret) in &cand.chosen {
+                    if dst_ls < dst_str_count && (0..=99).contains(&fret) {
+                        if fret > strict_max {
+                            status.escalate(ConversionStatus::OutOfFretBounds);
+                            out_of_bounds_count += 1;
+                        }
+                        dst_sp.notes[dst_ls] = 0x80 | (fret as u8);
+                        let sounding = dst_tuning[dst_ls].open_note + fret;
+                        if let Some(si) = src_items
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, &(_, p, _))| !used_src[*idx] && p == sounding)
+                            .map(|(idx, _)| idx)
+                        {
+                            used_src[si] = true;
+                            dst_sp.effects[dst_ls] = src_items[si].2;
+                        }
+                    }
+                }
+            }
+
+            // Preserve muted/stopped string hits onto closest free destination string
+            for &(src_ls, code, eff) in &per_col_specials[col_idx] {
+                let mapped_ls = if src_str_lim <= 1 || dst_str_count <= 1 {
+                    0
+                } else {
+                    ((src_ls * (dst_str_count - 1)) / (src_str_lim - 1)).min(dst_str_count - 1)
+                };
+                if dst_sp.notes[mapped_ls] == 0 {
+                    dst_sp.notes[mapped_ls] = code;
+                    dst_sp.effects[mapped_ls] = eff;
+                } else if let Some(free) = (0..dst_str_count).find(|&s| dst_sp.notes[s] == 0) {
+                    dst_sp.notes[free] = code;
+                    dst_sp.effects[free] = eff;
+                }
+            }
+
+            out_spaces.push(dst_sp);
+        }
+    }
+
+    let _ = src_is_drum;
+    let mut details = Vec::new();
+    if out_of_bounds_count > 0 {
+        details.push(format!(
+            "{} pasted note(s) exceeded track highest fret ({}), so fret boundaries were ignored.",
+            out_of_bounds_count, strict_max
+        ));
+    }
+    if discarded_count > 0 {
+        details.push(format!(
+            "{} pasted note(s) could not fit on the target track's strings/tuning and were discarded.",
+            discarded_count
+        ));
+    }
+
+    ClipboardRetargetOutput {
+        status,
+        spaces: out_spaces,
+        out_of_bounds_count,
+        discarded_count,
+        details,
+    }
 }

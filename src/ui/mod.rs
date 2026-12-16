@@ -1,9 +1,12 @@
 pub mod canvas;
 pub mod dialogs;
 
-use crate::editor::{EditorState, FadeShape, PlayWhileEditingMode};
+use crate::editor::{EditorState, FadeShape, MidiExistingPlacement, PastePrep, PlayWhileEditingMode};
 use crate::ipc::{bring_app_to_foreground, IpcCommand, IpcPrimaryHandle};
-use crate::midi::MidiEngine;
+use crate::midi::{MidiEngine, RSYNTH_PIPE_PORT_NAME};
+use crate::midi2tab::{
+    convert_smf_to_song, inspect_smf_tracks, ConversionStatus, MidiImportSettings, MAX_RABIT_TRACKS,
+};
 use crate::model::{
     string_effect_from_char, track_fx, track_instrument_emoji, tuning_presets_for, InstrumentKind,
     Song, Track, MUTED_STRING, STOPPED_STRING,
@@ -13,13 +16,15 @@ use crate::theme::{AppOptions, ThemeColors};
 use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
     apply_theme_to_egui, render_active_dialog, ActiveDialog, AtrMode, ControllerChoice,
-    DialogAction, HelperTab, OptionsTab, TrackPropTab,
+    DialogAction, HelperTab, ImportMidiRow, ImportMidiState, ImportRowDest, OptionsTab,
+    TrackPropTab,
 };
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Event, FontId, Key, Layout, Pos2, Rect, Sense,
     Stroke, StrokeKind, Vec2,
 };
 use egui_phosphor::regular as icon;
+use midly::Smf;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -336,6 +341,128 @@ impl RabitApp {
         }
     }
 
+    fn import_midi_as_new_song(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("MIDI Files", &["mid", "midi"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.dialog =
+                    ActiveDialog::Error(format!("Could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let smf = match Smf::parse(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dialog = ActiveDialog::Error(format!("Failed to parse MIDI file: {e}"));
+                return;
+            }
+        };
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "imported.mid".to_string());
+        let title_stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Imported MIDI".to_string());
+
+        let import_settings = MidiImportSettings::from_options(&self.options);
+        match convert_smf_to_song(&smf, &title_stem, &import_settings) {
+            Ok(out) => {
+                let notice = format!("Imported MIDI: {file_name}");
+                self.open_loaded_song(out.song, None, Some(title_stem), notice);
+                if out.status != ConversionStatus::Success
+                    || out.out_of_bounds_count > 0
+                    || out.discarded_count > 0
+                {
+                    self.dialog = ActiveDialog::ConversionWarning {
+                        title: "MIDI Import Notice".to_string(),
+                        out_of_bounds_count: out.out_of_bounds_count,
+                        discarded_count: out.discarded_count,
+                        details: out.details,
+                    };
+                }
+            }
+            Err(e) => {
+                self.dialog = ActiveDialog::Error(e);
+            }
+        }
+    }
+
+    fn import_midi_to_current_song(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("MIDI Files", &["mid", "midi"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.dialog =
+                    ActiveDialog::Error(format!("Could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let smf = match Smf::parse(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dialog = ActiveDialog::Error(format!("Failed to parse MIDI file: {e}"));
+                return;
+            }
+        };
+        let infos = inspect_smf_tracks(&smf);
+        if infos.is_empty() {
+            self.dialog = ActiveDialog::Error(
+                "This MIDI file does not contain any playable note events.".to_string(),
+            );
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "MIDI File".to_string());
+        let rows = infos
+            .into_iter()
+            .map(|info| ImportMidiRow {
+                info,
+                checked: false,
+                dest: ImportRowDest::Nothing,
+                import_fx: false,
+                new_track: None,
+            })
+            .collect();
+
+        self.dialog = ActiveDialog::ImportMidi(ImportMidiState {
+            file_name,
+            raw_bytes: bytes,
+            rows,
+            existing_placement: MidiExistingPlacement::ReplaceFromStart,
+            editing_new_track: None,
+            conflict_flash: None,
+        });
+    }
+
+    fn trigger_paste(&mut self) {
+        match self.current_editor().prepare_paste() {
+            PastePrep::Empty => {
+                self.current_editor_mut().status_notice = Some("Clipboard is empty.".to_string());
+            }
+            PastePrep::Direct => {
+                self.current_editor_mut().paste_raw();
+            }
+            PastePrep::MismatchPrompt => {
+                self.dialog = ActiveDialog::PasteMismatchConfirm;
+            }
+        }
+    }
+
     fn dirty_tab_indices(&self) -> Vec<usize> {
         self.tabs
             .iter()
@@ -555,6 +682,12 @@ impl RabitApp {
     }
 
     fn open_add_track_dialog(&mut self) {
+        if self.current_editor().song.tracks.len() >= MAX_RABIT_TRACKS {
+            self.dialog = ActiveDialog::Error(format!(
+                "Maximum of {MAX_RABIT_TRACKS} tracks reached."
+            ));
+            return;
+        }
         let kind = InstrumentKind::Guitar6;
         let space_count = self
             .current_editor()
@@ -776,7 +909,7 @@ impl RabitApp {
             fade_pan: false,
             fade_modulation: false,
             fade_reverb: false,
-            fade_chorus: true,
+            fade_chorus: false,
             fade_pitch_bend: false,
             from_val: 0,
             to_val: 127,
@@ -788,12 +921,27 @@ impl RabitApp {
 
     fn start_play(&mut self, current_track_only: bool) {
         let doc = self.current_doc();
-        let doc_id = doc.id;
-        let start_pos = (doc.editor.cursor.track_idx, doc.editor.cursor.space_idx);
         let start_plain = doc
             .editor
             .current_track()
             .map_or(0, |t| t.track_space_to_plain(doc.editor.cursor.space_idx));
+        self.start_play_at(current_track_only, start_plain, false);
+    }
+
+    fn start_play_at(
+        &mut self,
+        current_track_only: bool,
+        start_plain: usize,
+        preserve_start_pos: bool,
+    ) {
+        let doc = self.current_doc();
+        let doc_id = doc.id;
+        let start_pos = if preserve_start_pos {
+            self.playback_start_pos
+                .unwrap_or((doc.editor.cursor.track_idx, doc.editor.cursor.space_idx))
+        } else {
+            (doc.editor.cursor.track_idx, doc.editor.cursor.space_idx)
+        };
         let only = if current_track_only {
             Some(doc.editor.cursor.track_idx)
         } else {
@@ -813,13 +961,22 @@ impl RabitApp {
                 self.playback_mode_all = Some(!current_track_only);
                 self.playback_start_pos = Some(start_pos);
                 self.was_playing = true;
+                self.tabs[self.active_tab].scroll.last_followed_playhead = None;
             }
             Err(e) => {
                 self.playback_tab_id = None;
                 self.playback_mode_all = None;
                 self.playback_start_pos = None;
                 self.was_playing = false;
-                self.current_editor_mut().status_notice = Some(e);
+                if self.options.preferred_midi_port == RSYNTH_PIPE_PORT_NAME {
+                    self.dialog = ActiveDialog::RsynthNotDetected {
+                        current_track_only,
+                        start_plain,
+                        preserve_start_pos,
+                    };
+                } else {
+                    self.current_editor_mut().status_notice = Some(e);
+                }
             }
         }
     }
@@ -862,6 +1019,7 @@ impl RabitApp {
     fn toggle_metronome(&mut self) {
         self.options.metronome_enabled = !self.options.metronome_enabled;
         self.options.save();
+        self.midi.update_metronome(&self.options);
     }
 
     fn set_zoom_pct(&mut self, pct: i32) {
@@ -906,9 +1064,15 @@ impl RabitApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
+        let mut want_cut = false;
+        let mut want_copy = false;
+        let mut want_paste = false;
         let mut wheel_zoom_steps = 0_i32;
         for ev in &events {
             match ev {
+                Event::Cut => want_cut = true,
+                Event::Copy => want_copy = true,
+                Event::Paste(_) => want_paste = true,
                 Event::MouseWheel {
                     delta, modifiers, ..
                 } if modifiers.ctrl || modifiers.command => {
@@ -930,6 +1094,19 @@ impl RabitApp {
         }
         if wheel_zoom_steps != 0 {
             self.step_zoom(wheel_zoom_steps);
+        }
+
+        if want_cut || (ctrl && ctx.input(|i| i.key_pressed(Key::X))) {
+            self.current_editor_mut().copy(true);
+            return;
+        }
+        if want_copy || (ctrl && ctx.input(|i| i.key_pressed(Key::C))) {
+            self.current_editor_mut().copy(false);
+            return;
+        }
+        if want_paste || (ctrl && ctx.input(|i| i.key_pressed(Key::V))) {
+            self.trigger_paste();
+            return;
         }
 
         if ctx.input(|i| i.key_pressed(Key::F5)) {
@@ -1001,18 +1178,6 @@ impl RabitApp {
                 self.current_editor_mut().redo();
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::X)) {
-                self.current_editor_mut().copy(true);
-                return;
-            }
-            if ctx.input(|i| i.key_pressed(Key::C)) {
-                self.current_editor_mut().copy(false);
-                return;
-            }
-            if ctx.input(|i| i.key_pressed(Key::V)) {
-                self.current_editor_mut().paste();
-                return;
-            }
             if ctx.input(|i| i.key_pressed(Key::D)) {
                 if shift {
                     self.current_editor_mut().paste_bar_into_next();
@@ -1032,6 +1197,15 @@ impl RabitApp {
             }
             if ctx.input(|i| i.key_pressed(Key::G)) {
                 self.dialog = ActiveDialog::GoToBar { bar: 1 };
+                return;
+            }
+            let pressed_hash = ctx.input(|i| {
+                (i.key_pressed(Key::Num3) && shift)
+                    || (i.key_pressed(Key::Quote) && !shift)
+                    || (i.key_pressed(Key::Backslash) && !shift)
+            }) || events.iter().any(|ev| matches!(ev, Event::Text(t) if t == "#"));
+            if pressed_hash {
+                self.dialog = ActiveDialog::TimeAtCursor;
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::Backspace)) {
@@ -1211,7 +1385,18 @@ impl RabitApp {
                     } else if ch == '[' {
                         self.current_editor_mut().toggle_open_repeat();
                     } else if ch == ']' {
-                        self.dialog = ActiveDialog::RepeatClose { count: 2 };
+                        let init_cnt = {
+                            let ed = self.current_editor();
+                            let plain = ed
+                                .current_track()
+                                .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                            ed.song
+                                .bar_lines
+                                .get(&plain)
+                                .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
+                                .map_or(1, |b| b.repeat_count)
+                        };
+                        self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
                     } else if let Some(eff_code) = string_effect_from_char(ch) {
                         self.current_editor_mut().toggle_string_effect(eff_code);
                     }
@@ -1234,6 +1419,16 @@ impl RabitApp {
                 self.open_tbt_dialog();
                 ui.close_menu();
             }
+            ui.menu_button("Import MIDI...", |ui| {
+                if ui.button("As a new song...").clicked() {
+                    self.import_midi_as_new_song();
+                    ui.close_menu();
+                }
+                if ui.button("To current song...").clicked() {
+                    self.import_midi_to_current_song();
+                    ui.close_menu();
+                }
+            });
             if ui.button("Save .tbt (Ctrl+S)").clicked() {
                 self.save_tbt(false);
                 ui.close_menu();
@@ -1275,10 +1470,13 @@ impl RabitApp {
             }
             ui.separator();
             if ui.button("Export Standard MIDI (.mid)...").clicked() {
+                let default_file_name = default_midi_export_name(self.current_doc());
                 self.dialog = ActiveDialog::ExportMidi {
                     all_tracks: true,
                     include_muted: true,
                     include_bank_selects: self.options.enable_bank_selection,
+                    include_repeats: true,
+                    default_file_name,
                 };
                 ui.close_menu();
             }
@@ -1361,7 +1559,7 @@ impl RabitApp {
                 .add_enabled(can_paste, egui::Button::new("Paste (Ctrl+V)"))
                 .clicked()
             {
-                self.current_editor_mut().paste();
+                self.trigger_paste();
                 ui.close_menu();
             }
             ui.separator();
@@ -1492,7 +1690,18 @@ impl RabitApp {
                 ui.close_menu();
             }
             if ui.button("Repeat Close (])...").clicked() {
-                self.dialog = ActiveDialog::RepeatClose { count: 2 };
+                let init_cnt = {
+                    let ed = self.current_editor();
+                    let plain = ed
+                        .current_track()
+                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                    ed.song
+                        .bar_lines
+                        .get(&plain)
+                        .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
+                        .map_or(1, |b| b.repeat_count)
+                };
+                self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
                 ui.close_menu();
             }
             let has_selection = self.current_editor().selection.is_some();
@@ -1523,7 +1732,7 @@ impl RabitApp {
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Time at Cursor...").clicked() {
+            if ui.button("Time at Cursor... (Ctrl+#)").clicked() {
                 self.dialog = ActiveDialog::TimeAtCursor;
                 ui.close_menu();
             }
@@ -2436,7 +2645,7 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.current_editor_mut().paste();
+                        self.trigger_paste();
                     }
 
                     let can_undo = !self.current_editor().undo_stack.is_empty();
@@ -2764,23 +2973,23 @@ impl eframe::App for RabitApp {
                         self.options.save();
                     }
 
-                    let ignore_rep = self.current_editor().ignore_repeats_on_playback;
-                    let rep_tip = if ignore_rep {
-                        "Ignore Repeats During Playback: On (click to play repeats)"
+                    let play_repeats = !self.current_editor().ignore_repeats_on_playback;
+                    let rep_tip = if play_repeats {
+                        "Playing repeats"
                     } else {
-                        "Ignore Repeats During Playback: Off (click to skip repeats)"
+                        "Ignoring repeats"
                     };
                     if toolbar_icon_btn(
                         ui,
                         Vec2::new(26.0, 24.0),
                         true,
-                        ignore_rep,
+                        play_repeats,
                         surface,
                         accent_c,
                         accent_c,
                         rep_tip,
                         |p, rect, _| {
-                            let col = if ignore_rep {
+                            let col = if play_repeats {
                                 ThemeColors::contrast_fg(colors.accent)
                             } else {
                                 icon_fg
@@ -2823,17 +3032,43 @@ impl eframe::App for RabitApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let mut open_time_dialog = false;
                     let ed = self.current_editor();
-                    let plain = ed
+                    let exact_plain = ed
                         .current_track()
-                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
+                        .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+                    let plain = (exact_plain + 1e-6).floor() as usize;
                     let bar = ed.song.bar_number_for_plain(plain);
+                    let cur_time_ms = ed
+                        .song
+                        .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
+                    let dur_time_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
 
                     ui.label(format!(
                         "Track {}  |  Bar {}",
                         ed.cursor.track_idx + 1,
                         bar,
                     ));
+                    ui.separator();
+
+                    let time_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{} / {}",
+                                    fmt_mmss(cur_time_ms),
+                                    fmt_mmss(dur_time_ms)
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(text_fg),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("Time at Cursor / Song Duration (Ctrl+#)");
+                    if time_resp.clicked() {
+                        open_time_dialog = true;
+                    }
                     ui.separator();
 
                     let note_readout = ed
@@ -2880,6 +3115,9 @@ impl eframe::App for RabitApp {
                     if let Some(msg) = &ed.status_notice {
                         ui.separator();
                         ui.weak(msg);
+                    }
+                    if open_time_dialog {
+                        self.dialog = ActiveDialog::TimeAtCursor;
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2972,6 +3210,21 @@ impl eframe::App for RabitApp {
                     &self.options,
                 );
             }
+            CanvasAction::SyncTrackMix => {
+                let doc = &self.tabs[self.active_tab];
+                if self.playback_tab_id.is_none() || self.playback_tab_id == Some(doc.id) {
+                    let current_only = if self.playback_mode_all == Some(false) {
+                        Some(doc.editor.cursor.track_idx)
+                    } else {
+                        None
+                    };
+                    self.midi.sync_track_mix(&doc.editor.song, current_only);
+                }
+            }
+            CanvasAction::SeekPlayback(target_plain) => {
+                let current_only = self.playback_mode_all == Some(false);
+                self.start_play_at(current_only, target_plain, true);
+            }
             CanvasAction::OpenTrackEffects => {
                 self.open_track_effects(false);
             }
@@ -3041,6 +3294,31 @@ impl eframe::App for RabitApp {
                 tempo,
             } => {
                 self.create_new_song_tab(spaces_per_bar, num_bars, tempo);
+            }
+            DialogAction::SwitchFromRsynthToDefault {
+                play_after,
+                current_track_only,
+                start_plain,
+                preserve_start_pos,
+            } => {
+                self.options.preferred_midi_port.clear();
+                self.options.save();
+                match self.midi.open_port("") {
+                    Ok(port_name) => {
+                        self.current_editor_mut().status_notice =
+                            Some(format!("Switched MIDI output to default: {port_name}"));
+                        if play_after {
+                            self.start_play_at(
+                                current_track_only,
+                                start_plain,
+                                preserve_start_pos,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.dialog = ActiveDialog::Error(err);
+                    }
+                }
             }
         }
 
@@ -3282,4 +3560,45 @@ fn load_logo_texture(ctx: &Context) -> Option<egui::TextureHandle> {
         }
     }
     None
+}
+
+fn default_midi_export_name(doc: &TabDocument) -> String {
+    let stem = if let Some(p) = &doc.editor.file_path {
+        p.file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "song".to_string())
+    } else if !doc.editor.song.metadata.title.trim().is_empty() {
+        doc.editor.song.metadata.title.trim().to_string()
+    } else if let Some(fallback) = &doc.title_fallback {
+        fallback
+            .strip_suffix(".tbt")
+            .or_else(|| fallback.strip_suffix(".TBT"))
+            .unwrap_or(fallback)
+            .to_string()
+    } else {
+        "untitled".to_string()
+    };
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "song.mid".to_string()
+    } else {
+        format!("{trimmed}.mid")
+    }
+}
+
+fn fmt_mmss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
 }

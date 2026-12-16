@@ -1,7 +1,13 @@
+use crate::midi2tab::{
+    build_bar_lines_from_smf, convert_smf_track_into_spaces, retarget_clipboard_spaces,
+    smf_initial_tempo, smf_ppq, smf_required_plain_spaces_for_tracks, ConversionStatus,
+    MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS,
+};
 use crate::model::{
     track_fx, AtrRatio, BarLine, InstrumentKind, Song, Track, TrackEffectChange, TrackSpace,
     CHORD_TEMPLATES, MUTED_STRING, SCALE_TEMPLATES,
 };
+use midly::Smf;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -38,12 +44,60 @@ pub struct SelectionRange {
 pub struct ClipboardTrackSlice {
     pub spaces: Vec<TrackSpace>,
     pub track_effects: BTreeMap<usize, Vec<TrackEffectChange>>,
+    pub string_count: u8,
+    pub tuning: [i8; 8],
+    pub transpose_half_steps: i8,
+    pub is_drum: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ClipboardData {
     pub all_tracks: bool,
     pub slices: Vec<ClipboardTrackSlice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastePrep {
+    Empty,
+    Direct,
+    MismatchPrompt,
+}
+
+#[derive(Clone, Debug)]
+pub struct PasteResultSummary {
+    pub status: ConversionStatus,
+    pub out_of_bounds_count: usize,
+    pub discarded_count: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MidiImportDest {
+    Nothing,
+    ExistingTrack(usize),
+    NewTrack(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiExistingPlacement {
+    ReplaceFromStart,
+    InsertAtCursor,
+}
+
+#[derive(Clone, Debug)]
+pub struct MidiImportMapping {
+    pub info: SmfTrackInfo,
+    pub dest: MidiImportDest,
+    pub import_fx: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MidiImportSummary {
+    pub status: ConversionStatus,
+    pub imported_count: usize,
+    pub out_of_bounds_count: usize,
+    pub discarded_count: usize,
+    pub details: Vec<String>,
 }
 
 pub struct EditorState {
@@ -219,8 +273,8 @@ impl EditorState {
         let tr = &self.song.tracks[self.cursor.track_idx];
         let max_sp = tr.spaces.len().saturating_sub(1);
         self.cursor.space_idx = self.cursor.space_idx.min(max_sp);
-        let min_v = if tr.show_top_line_text { -1 } else { 0 };
-        let max_v = if tr.show_bottom_line_text {
+        let min_v = if tr.show_top_line_text && !tr.ui_hide_text { -1 } else { 0 };
+        let max_v = if tr.show_bottom_line_text && !tr.ui_hide_text {
             tr.string_count as isize
         } else {
             (tr.string_count as isize - 1).max(0)
@@ -398,14 +452,17 @@ impl EditorState {
             return false;
         }
         let ascii = b as u8;
-        if self.cursor.visual_string == -1 && tr.show_top_line_text {
+        if self.cursor.visual_string == -1 && tr.show_top_line_text && !tr.ui_hide_text {
             self.push_undo();
             let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
             tr_mut.spaces[self.cursor.space_idx].top_text = Some(ascii);
             self.move_cursor_spaces(1, false);
             return true;
         }
-        if self.cursor.visual_string == tr.string_count as isize && tr.show_bottom_line_text {
+        if self.cursor.visual_string == tr.string_count as isize
+            && tr.show_bottom_line_text
+            && !tr.ui_hide_text
+        {
             self.push_undo();
             let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
             tr_mut.spaces[self.cursor.space_idx].bottom_text = Some(ascii);
@@ -802,6 +859,10 @@ impl EditorState {
             slices.push(ClipboardTrackSlice {
                 spaces,
                 track_effects: fx,
+                string_count: tr.string_count,
+                tuning: tr.tuning,
+                transpose_half_steps: tr.transpose_half_steps,
+                is_drum: tr.is_drum,
             });
         }
 
@@ -836,7 +897,54 @@ impl EditorState {
         }
     }
 
-    pub fn paste(&mut self) {
+    fn slice_matches_track(slice: &ClipboardTrackSlice, tr: &Track) -> bool {
+        if slice.is_drum != tr.is_drum || slice.string_count != tr.string_count {
+            return false;
+        }
+        if slice.transpose_half_steps != tr.transpose_half_steps {
+            return false;
+        }
+        let n = (tr.string_count as usize).min(8);
+        (0..n).all(|s| slice.tuning[s] == tr.tuning[s])
+    }
+
+    fn slice_has_fretted_notes(slice: &ClipboardTrackSlice) -> bool {
+        let n = (slice.string_count as usize).clamp(1, 8);
+        slice
+            .spaces
+            .iter()
+            .any(|sp| sp.notes[..n].iter().any(|&v| v >= 0x80))
+    }
+
+    pub fn prepare_paste(&self) -> PastePrep {
+        let Some(clip) = self.clipboard.as_ref() else {
+            return PastePrep::Empty;
+        };
+        if clip.slices.is_empty() || clip.slices.iter().all(|s| s.spaces.is_empty()) {
+            return PastePrep::Empty;
+        }
+        if clip.all_tracks {
+            for (ti, slice) in clip.slices.iter().enumerate() {
+                if let Some(tr) = self.song.tracks.get(ti) {
+                    if Self::slice_has_fretted_notes(slice) && !Self::slice_matches_track(slice, tr) {
+                        return PastePrep::MismatchPrompt;
+                    }
+                }
+            }
+            PastePrep::Direct
+        } else if let Some(tr) = self.current_track() {
+            let slice = &clip.slices[0];
+            if Self::slice_has_fretted_notes(slice) && !Self::slice_matches_track(slice, tr) {
+                PastePrep::MismatchPrompt
+            } else {
+                PastePrep::Direct
+            }
+        } else {
+            PastePrep::Empty
+        }
+    }
+
+    pub fn paste_raw(&mut self) {
         let Some(clip) = self.clipboard.clone() else {
             self.status_notice = Some("Clipboard is empty.".to_string());
             return;
@@ -899,6 +1007,139 @@ impl EditorState {
             }
             self.status_notice = Some(format!("Pasted {} space(s).", slice.spaces.len()));
         }
+    }
+
+    pub fn paste_mapped(&mut self) -> PasteResultSummary {
+        let Some(clip) = self.clipboard.clone() else {
+            self.status_notice = Some("Clipboard is empty.".to_string());
+            return PasteResultSummary {
+                status: ConversionStatus::Success,
+                out_of_bounds_count: 0,
+                discarded_count: 0,
+                details: Vec::new(),
+            };
+        };
+        if clip.slices.is_empty() {
+            return PasteResultSummary {
+                status: ConversionStatus::Success,
+                out_of_bounds_count: 0,
+                discarded_count: 0,
+                details: Vec::new(),
+            };
+        }
+        let Some(cur_tr) = self.current_track() else {
+            return PasteResultSummary {
+                status: ConversionStatus::Success,
+                out_of_bounds_count: 0,
+                discarded_count: 0,
+                details: Vec::new(),
+            };
+        };
+        let cursor_plain = cur_tr.track_space_to_plain(self.cursor.space_idx);
+        let anchor_ti = self.cursor.track_idx;
+
+        let mut summary = PasteResultSummary {
+            status: ConversionStatus::Success,
+            out_of_bounds_count: 0,
+            discarded_count: 0,
+            details: Vec::new(),
+        };
+
+        self.push_undo();
+        if clip.all_tracks {
+            let mut pasted_cols = 0usize;
+            for (ti, slice) in clip.slices.iter().enumerate() {
+                let Some(tr_snap) = self.song.tracks.get(ti).cloned() else { break };
+                let mapped_spaces = if Self::slice_has_fretted_notes(slice)
+                    && !Self::slice_matches_track(slice, &tr_snap)
+                {
+                    let res = retarget_clipboard_spaces(
+                        &slice.spaces,
+                        slice.string_count,
+                        &slice.tuning,
+                        slice.transpose_half_steps,
+                        slice.is_drum,
+                        &tr_snap,
+                    );
+                    summary.status.escalate(res.status);
+                    summary.out_of_bounds_count += res.out_of_bounds_count;
+                    summary.discarded_count += res.discarded_count;
+                    summary.details.extend(res.details);
+                    res.spaces
+                } else {
+                    slice.spaces.clone()
+                };
+
+                let tr = &mut self.song.tracks[ti];
+                let tr_len = tr.spaces.len();
+                let start = if ti == anchor_ti {
+                    self.cursor.space_idx
+                } else {
+                    tr.plain_to_track_space(cursor_plain)
+                };
+                pasted_cols = pasted_cols.max(mapped_spaces.len());
+                for (i, sp_data) in mapped_spaces.iter().enumerate() {
+                    let dst = start + i;
+                    if dst >= tr_len {
+                        break;
+                    }
+                    tr.spaces[dst].notes = sp_data.notes;
+                    tr.spaces[dst].effects = sp_data.effects;
+                    tr.spaces[dst].top_text = sp_data.top_text;
+                    tr.spaces[dst].bottom_text = sp_data.bottom_text;
+                    if let Some(effs) = slice.track_effects.get(&i) {
+                        tr.track_effects.insert(dst, effs.clone());
+                    } else {
+                        tr.track_effects.remove(&dst);
+                    }
+                }
+            }
+            self.status_notice = Some(format!("Mapped & pasted {pasted_cols} space(s) across all tracks."));
+        } else {
+            let slice = &clip.slices[0];
+            let tr_snap = self.song.tracks[anchor_ti].clone();
+            let mapped_spaces = if Self::slice_has_fretted_notes(slice)
+                && !Self::slice_matches_track(slice, &tr_snap)
+            {
+                let res = retarget_clipboard_spaces(
+                    &slice.spaces,
+                    slice.string_count,
+                    &slice.tuning,
+                    slice.transpose_half_steps,
+                    slice.is_drum,
+                    &tr_snap,
+                );
+                summary.status.escalate(res.status);
+                summary.out_of_bounds_count += res.out_of_bounds_count;
+                summary.discarded_count += res.discarded_count;
+                summary.details.extend(res.details);
+                res.spaces
+            } else {
+                slice.spaces.clone()
+            };
+
+            let tr = &mut self.song.tracks[anchor_ti];
+            let tr_len = tr.spaces.len();
+            let start = self.cursor.space_idx;
+            for (i, sp_data) in mapped_spaces.iter().enumerate() {
+                let dst = start + i;
+                if dst >= tr_len {
+                    break;
+                }
+                tr.spaces[dst].notes = sp_data.notes;
+                tr.spaces[dst].effects = sp_data.effects;
+                tr.spaces[dst].top_text = sp_data.top_text;
+                tr.spaces[dst].bottom_text = sp_data.bottom_text;
+                if let Some(effs) = slice.track_effects.get(&i) {
+                    tr.track_effects.insert(dst, effs.clone());
+                } else {
+                    tr.track_effects.remove(&dst);
+                }
+            }
+            self.status_notice = Some(format!("Mapped & pasted {} space(s).", slice.spaces.len()));
+        }
+
+        summary
     }
 
     pub fn current_bar_plain_bounds(&self) -> (usize, usize) {
@@ -1124,7 +1365,7 @@ impl EditorState {
         let entry = self.song.bar_lines.entry(plain).or_default();
         if let Some(count) = repeat_count {
             entry.is_close_repeat = true;
-            entry.repeat_count = count.clamp(1, 32);
+            entry.repeat_count = count.clamp(1, 99);
         } else {
             entry.is_close_repeat = false;
             entry.repeat_count = 1;
@@ -1345,12 +1586,12 @@ impl EditorState {
     }
 
     pub fn insert_configured_track(&mut self, mut tr: Track) {
+        if self.song.tracks.len() >= MAX_RABIT_TRACKS {
+            self.status_notice = Some(format!("Maximum of {MAX_RABIT_TRACKS} tracks reached."));
+            return;
+        }
         self.push_undo();
-        let space_count = self
-            .song
-            .tracks
-            .first()
-            .map_or(self.song.plain_space_count, |t| t.spaces.len());
+        let space_count = self.song.plain_space_count.max(16);
         let uid = self.next_uid;
         self.next_uid += 1;
         tr.uid = uid;
@@ -1359,6 +1600,230 @@ impl EditorState {
         self.cursor.track_idx = self.song.tracks.len() - 1;
         self.clamp_cursor();
         self.status_notice = Some(format!("Added Track {}.", self.song.tracks.len()));
+    }
+
+    pub fn apply_midi_import_to_current_song(
+        &mut self,
+        smf: &Smf<'_>,
+        mappings: &[MidiImportMapping],
+        new_tracks: &[Track],
+        placement: MidiExistingPlacement,
+        settings: &MidiImportSettings,
+    ) -> Result<MidiImportSummary, String> {
+        let active: Vec<&MidiImportMapping> = mappings
+            .iter()
+            .filter(|m| !matches!(m.dest, MidiImportDest::Nothing))
+            .collect();
+        if active.is_empty() {
+            return Err("No MIDI tracks are mapped to a destination track.".to_string());
+        }
+
+        let new_track_count = active
+            .iter()
+            .filter(|m| matches!(m.dest, MidiImportDest::NewTrack(_)))
+            .count();
+        if self.song.tracks.len() + new_track_count > MAX_RABIT_TRACKS {
+            return Err(format!(
+                "Cannot import {new_track_count} new track(s): Rabit supports at most {MAX_RABIT_TRACKS} tracks."
+            ));
+        }
+
+        let ppq = smf_ppq(smf)?;
+        let insert_plain = match placement {
+            MidiExistingPlacement::ReplaceFromStart => 0,
+            MidiExistingPlacement::InsertAtCursor => self
+                .current_track()
+                .map_or(0, |t| t.track_space_to_plain(self.cursor.space_idx)),
+        };
+
+        let info_refs: Vec<&SmfTrackInfo> = active.iter().map(|m| &m.info).collect();
+        let min_midi_spaces = smf_required_plain_spaces_for_tracks(smf, ppq, &info_refs);
+        let (midi_bars, midi_aligned_len) = build_bar_lines_from_smf(smf, ppq, min_midi_spaces);
+        let required_end_plain = insert_plain + midi_aligned_len;
+
+        self.push_undo();
+
+        // Extend song length & bar lines if imported MIDI extends past current song end
+        if required_end_plain > self.song.plain_space_count {
+            let old_end = self.song.plain_space_count;
+            let added = required_end_plain - old_end;
+            for &bar_plain in midi_bars.keys() {
+                let shifted = insert_plain + bar_plain;
+                if shifted >= old_end && shifted <= required_end_plain {
+                    self.song.bar_lines.entry(shifted).or_default();
+                }
+            }
+            self.song
+                .bar_lines
+                .entry(required_end_plain)
+                .or_default();
+            self.song.plain_space_count = required_end_plain;
+            for tr in &mut self.song.tracks {
+                tr.spaces
+                    .resize(tr.spaces.len() + added, TrackSpace::default());
+            }
+        }
+
+        let song_is_blank = self.song.is_effectively_blank();
+        let midi_init_tempo = smf_initial_tempo(smf);
+        if matches!(placement, MidiExistingPlacement::ReplaceFromStart)
+            && song_is_blank
+            && active.iter().any(|m| m.import_fx)
+        {
+            self.song.initial_tempo = midi_init_tempo;
+        }
+
+        let mut summary = MidiImportSummary {
+            status: ConversionStatus::Success,
+            imported_count: 0,
+            out_of_bounds_count: 0,
+            discarded_count: 0,
+            details: Vec::new(),
+        };
+        let mut tempo_fx_assigned = false;
+
+        for m in active {
+            let include_tempo = m.import_fx && !tempo_fx_assigned;
+            if include_tempo {
+                tempo_fx_assigned = true;
+            }
+            let skip_tempo = if matches!(placement, MidiExistingPlacement::ReplaceFromStart)
+                && song_is_blank
+            {
+                Some(self.song.initial_tempo)
+            } else {
+                Some(self.song.initial_tempo)
+            };
+
+            match m.dest {
+                MidiImportDest::Nothing => {}
+                MidiImportDest::ExistingTrack(ti) => {
+                    if ti >= self.song.tracks.len() {
+                        continue;
+                    }
+                    let target_snap = self.song.tracks[ti].clone();
+                    let converted = convert_smf_track_into_spaces(
+                        smf,
+                        &m.info,
+                        ppq,
+                        &target_snap,
+                        midi_aligned_len,
+                        m.import_fx,
+                        include_tempo,
+                        skip_tempo,
+                        settings,
+                    );
+                    summary.status.escalate(converted.status);
+                    summary.out_of_bounds_count += converted.out_of_bounds_count;
+                    summary.discarded_count += converted.discarded_count;
+                    summary.details.extend(converted.details);
+
+                    let tr = &mut self.song.tracks[ti];
+                    let start_sp = match placement {
+                        MidiExistingPlacement::ReplaceFromStart => {
+                            for sp in &mut tr.spaces {
+                                sp.notes = [0; 8];
+                                sp.effects = [0; 8];
+                                sp.top_text = None;
+                                sp.bottom_text = None;
+                            }
+                            if m.import_fx {
+                                tr.track_effects.clear();
+                            }
+                            0
+                        }
+                        MidiExistingPlacement::InsertAtCursor => {
+                            tr.plain_to_track_space(insert_plain)
+                        }
+                    };
+
+                    for (i, sp_data) in converted.spaces.iter().enumerate() {
+                        let dst = start_sp + i;
+                        if dst >= tr.spaces.len() {
+                            break;
+                        }
+                        tr.spaces[dst].notes = sp_data.notes;
+                        tr.spaces[dst].effects = sp_data.effects;
+                    }
+                    if m.import_fx || include_tempo {
+                        for (rel_sp, effs) in converted.track_effects {
+                            let dst_sp = start_sp + rel_sp;
+                            if dst_sp < tr.spaces.len() {
+                                let dst_list = tr.track_effects.entry(dst_sp).or_default();
+                                for fx in effs {
+                                    if let Some(ex) = dst_list.iter_mut().find(|e| e.id == fx.id) {
+                                        ex.value = fx.value;
+                                    } else {
+                                        dst_list.push(fx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    summary.imported_count += 1;
+                }
+                MidiImportDest::NewTrack(nt_idx) => {
+                    let Some(mut new_tr) = new_tracks.get(nt_idx).cloned() else {
+                        continue;
+                    };
+                    if self.song.tracks.len() >= MAX_RABIT_TRACKS {
+                        summary.status.escalate(ConversionStatus::PartialDiscarded);
+                        summary.discarded_count += 1;
+                        summary.details.push(format!(
+                            "{}: skipped because maximum of {MAX_RABIT_TRACKS} tracks was reached.",
+                            m.info.name
+                        ));
+                        continue;
+                    }
+                    let converted = convert_smf_track_into_spaces(
+                        smf,
+                        &m.info,
+                        ppq,
+                        &new_tr,
+                        midi_aligned_len,
+                        m.import_fx,
+                        include_tempo,
+                        skip_tempo,
+                        settings,
+                    );
+                    summary.status.escalate(converted.status);
+                    summary.out_of_bounds_count += converted.out_of_bounds_count;
+                    summary.discarded_count += converted.discarded_count;
+                    summary.details.extend(converted.details);
+
+                    let total_sp = self.song.plain_space_count.max(16);
+                    new_tr.uid = self.next_uid;
+                    self.next_uid += 1;
+                    new_tr.spaces = vec![TrackSpace::default(); total_sp];
+                    new_tr.track_effects.clear();
+
+                    for (i, sp_data) in converted.spaces.into_iter().enumerate() {
+                        let dst = insert_plain + i;
+                        if dst >= new_tr.spaces.len() {
+                            break;
+                        }
+                        new_tr.spaces[dst] = sp_data;
+                    }
+                    if m.import_fx || include_tempo {
+                        for (rel_sp, effs) in converted.track_effects {
+                            let dst = insert_plain + rel_sp;
+                            if dst < new_tr.spaces.len() {
+                                new_tr.track_effects.insert(dst, effs);
+                            }
+                        }
+                    }
+                    self.song.tracks.push(new_tr);
+                    summary.imported_count += 1;
+                }
+            }
+        }
+
+        self.clamp_cursor();
+        self.status_notice = Some(format!(
+            "Imported {} MIDI track(s) into song.",
+            summary.imported_count
+        ));
+        Ok(summary)
     }
 
     pub fn delete_track(&mut self, idx: usize) {
@@ -1800,7 +2265,7 @@ pub fn create_showcase_song() -> Song {
     if let Some(bl) = song.bar_lines.get_mut(&32) {
         bl.is_double_bar = true;
         bl.is_close_repeat = true;
-        bl.repeat_count = 2;
+        bl.repeat_count = 1;
     }
 
     // Track 1: Clean Electric Guitar
