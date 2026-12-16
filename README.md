@@ -65,12 +65,12 @@ SuperTabit, built in and enhanced.
 ### Compiling
 
 ```powershell
-git clone https://github.com/your-username/rabit.git
+git clone https://github.com/roph/rabit.git
 cd rabit
 cargo run --release
 ```
 
-For quick debug iterations:
+For quick debug iterations (though it compiles for release in like 15s anyway):
 
 ```powershell
 cargo run
