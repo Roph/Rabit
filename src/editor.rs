@@ -1881,6 +1881,8 @@ impl EditorState {
         }
         self.push_undo();
         self.song.tracks.remove(idx);
+        self.selection = None;
+        self.selection_anchor = None;
         self.clamp_cursor();
     }
 
@@ -1891,6 +1893,8 @@ impl EditorState {
         }
         self.push_undo();
         self.song.tracks.swap(idx, target as usize);
+        self.selection = None;
+        self.selection_anchor = None;
         if self.cursor.track_idx == idx {
             self.cursor.track_idx = target as usize;
         } else if self.cursor.track_idx == target as usize {
