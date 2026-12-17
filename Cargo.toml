@@ -6,7 +6,7 @@ description = "Rabit — Modern native Windows guitar tablature editor & MIDI pl
 build = "build.rs"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", features = ["glow", "wgpu"] }
 egui = "0.31"
 egui-phosphor = "0.9"
 flate2 = "1.0"

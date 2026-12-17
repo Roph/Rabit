@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Roph/Rabit/refs/heads/main/assets/logo.png" alt="Rabit Logo" />
 </p>
 
-# Rabit v1.0
+# Rabit v1.0 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
 
 **Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import with auto string/fret placement, and a tabbed UI.
 
@@ -29,7 +29,7 @@ Some sample .tbt songs are embedded to get you started:
 <br><img width="551" height="468" alt="image" src="https://github.com/user-attachments/assets/6523196b-8032-48d8-ac6f-fd989398e645" />
 
 The MIDI import algorithm can be tweaked:
-<br><img width="552" height="386" alt="image" src="https://github.com/user-attachments/assets/e92e069b-942e-4426-bfd4-ea4ee2f9cf77" />
+<br><img width="552" height="386" alt="image" src="https://github.com/user-attachments/assets/e92e069b-4426-4426-bfd4-ea4ee2f9cf77" />
 
 Remap notes for pastes between incompatible tracks:
 <br><img width="459" height="133" alt="image" src="https://github.com/user-attachments/assets/fdb60ddb-dede-4e94-88c5-7fe801473317" />
@@ -41,7 +41,7 @@ Track effects all show at once:
 <br><img width="721" height="292" alt="track-effects" src="https://github.com/user-attachments/assets/c0b1166c-c097-47aa-8538-0abe327c6cea" />
 
 Full theme support, in a shareable format:
-<br><img width="835" height="494" alt="options-themes-songs" src="https://github.com/user-attachments/assets/238155b6-62f5-46fc-9593-4e0dc0ddc347" />
+<br><img width="835" height="494" alt="options-themes-songs" src="https://github.com/user-attachments/assets/238155b6-4426-46fc-9593-4e0dc0ddc347" />
 
 Yes, a blinding TabIt inspired theme is included...
 <br><img width="608" height="245" alt="multi-tab-bar" src="https://github.com/user-attachments/assets/187b6951-f7f0-463a-92ac-804811b2dcf1" />
@@ -65,12 +65,12 @@ SuperTabit, built in and enhanced.
 ### Compiling
 
 ```powershell
-git clone https://github.com/your-username/rabit.git
+git clone https://github.com/roph/rabit.git
 cd rabit
 cargo run --release
 ```
 
-For quick debug iterations:
+For quick debug iterations (though it compiles for release in like 15s anyway):
 
 ```powershell
 cargo run

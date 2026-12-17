@@ -10,7 +10,10 @@ mod theme;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+static SUPPRESS_PANIC_DIALOG: AtomicBool = AtomicBool::new(false);
 
 pub mod embedded_songs {
     include!(concat!(env!("OUT_DIR"), "/embedded_tbts.rs"));
@@ -51,14 +54,81 @@ pub fn load_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
     None
 }
 
-fn main() -> eframe::Result<()> {
-    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+#[cfg(target_os = "windows")]
+fn show_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
 
-    let ipc_handle = match ipc::startup_or_forward(&cli_paths) {
-        ipc::InstanceStartup::ForwardedToExisting => return Ok(()),
-        ipc::InstanceStartup::Primary(handle) => handle,
-    };
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let title_wide: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    let msg_wide: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            core::ptr::null_mut(),
+            msg_wide.as_ptr(),
+            title_wide.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
+fn write_error_log(message: &str) -> Option<PathBuf> {
+    let path = std::env::temp_dir().join("rabit-error.log");
+    if std::fs::write(&path, message).is_ok() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        if SUPPRESS_PANIC_DIALOG.load(Ordering::SeqCst) {
+            return;
+        }
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Unexpected internal panic".to_string()
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let mut full = format!(
+            "Rabit encountered an unexpected error:\n\n{payload}\n\nLocation: {location}"
+        );
+        if let Some(log_path) = write_error_log(&full) {
+            full.push_str(&format!("\n\nDetails saved to:\n{}", log_path.display()));
+        }
+        show_error_dialog("Rabit — Error", &full);
+    }));
+}
+
+fn build_native_options(
+    renderer: eframe::Renderer,
+    icon: Option<Arc<egui::IconData>>,
+) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("rabit")
         .with_title("Untitled — Rabit")
@@ -66,25 +136,126 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([840.0, 520.0]);
 
-    if let Some((rgba, width, height)) = load_logo_rgba() {
-        viewport = viewport.with_icon(Arc::new(egui::IconData {
+    if let Some(icon_data) = icon {
+        viewport = viewport.with_icon(icon_data);
+    }
+
+    eframe::NativeOptions {
+        renderer,
+        viewport,
+        ..Default::default()
+    }
+}
+
+fn run_with_renderer(
+    renderer: eframe::Renderer,
+    icon: Option<Arc<egui::IconData>>,
+    cli_paths: Vec<PathBuf>,
+    ipc_slot: Arc<Mutex<Option<ipc::IpcPrimaryHandle>>>,
+) -> Result<(), String> {
+    let native_options = build_native_options(renderer, icon);
+    let app_started = Arc::new(AtomicBool::new(false));
+    let app_started_inner = Arc::clone(&app_started);
+
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        eframe::run_native(
+            "Rabit",
+            native_options,
+            Box::new(move |cc| {
+                app_started_inner.store(true, Ordering::SeqCst);
+                SUPPRESS_PANIC_DIALOG.store(false, Ordering::SeqCst);
+                let handle = ipc_slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(ref h) = handle {
+                    h.set_egui_context(cc.egui_ctx.clone());
+                }
+                Ok(Box::new(ui::RabitApp::new(cc, cli_paths, handle)))
+            }),
+        )
+    }));
+
+    match attempt {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(panic_payload) => {
+            let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Renderer initialization panicked".to_string()
+            };
+            if app_started.load(Ordering::SeqCst) {
+                Err(format!("Application panic: {msg}"))
+            } else {
+                Err(format!("Renderer panic: {msg}"))
+            }
+        }
+    }
+}
+
+fn main() {
+    install_panic_hook();
+
+    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
+    let ipc_handle = match ipc::startup_or_forward(&cli_paths) {
+        ipc::InstanceStartup::ForwardedToExisting => return,
+        ipc::InstanceStartup::Primary(handle) => handle,
+    };
+
+    let icon = load_logo_rgba().map(|(rgba, width, height)| {
+        Arc::new(egui::IconData {
             rgba,
             width,
             height,
-        }));
-    }
+        })
+    });
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
+    let ipc_slot = Arc::new(Mutex::new(Some(ipc_handle)));
+
+    // Try OpenGL (Glow) first; if initialization fails (common on clean Windows
+    // installs with Microsoft Basic Display / OpenGL 1.1 drivers), fall back to
+    // DirectX 12 / WARP via wgpu instead of exiting silently.
+    SUPPRESS_PANIC_DIALOG.store(true, Ordering::SeqCst);
+    let glow_res = run_with_renderer(
+        eframe::Renderer::Glow,
+        icon.clone(),
+        cli_paths.clone(),
+        Arc::clone(&ipc_slot),
+    );
+    SUPPRESS_PANIC_DIALOG.store(false, Ordering::SeqCst);
+
+    let glow_err = match glow_res {
+        Ok(()) => return,
+        Err(err) => err,
     };
 
-    eframe::run_native(
-        "Rabit",
-        native_options,
-        Box::new(move |cc| {
-            ipc_handle.set_egui_context(cc.egui_ctx.clone());
-            Ok(Box::new(ui::RabitApp::new(cc, cli_paths, Some(ipc_handle))))
-        }),
-    )
+    let can_retry_wgpu = ipc_slot.lock().map(|g| g.is_some()).unwrap_or(false);
+    if !can_retry_wgpu {
+        let mut msg = format!("Rabit failed after startup:\n\n{glow_err}");
+        if let Some(log_path) = write_error_log(&msg) {
+            msg.push_str(&format!("\n\nDetails saved to:\n{}", log_path.display()));
+        }
+        show_error_dialog("Rabit — Error", &msg);
+        std::process::exit(1);
+    }
+
+    if let Err(wgpu_err) = run_with_renderer(
+        eframe::Renderer::Wgpu,
+        icon,
+        cli_paths,
+        ipc_slot,
+    ) {
+        let mut msg = format!(
+            "Rabit could not initialize graphics rendering.\n\n\
+             OpenGL (Glow) error:\n{glow_err}\n\n\
+             DirectX / WGPU fallback error:\n{wgpu_err}\n\n\
+             Make sure graphics drivers are installed or Windows DirectX 12 / WARP is available."
+        );
+        if let Some(log_path) = write_error_log(&msg) {
+            msg.push_str(&format!("\n\nDetails saved to:\n{}", log_path.display()));
+        }
+        show_error_dialog("Rabit — Startup Error", &msg);
+        std::process::exit(1);
+    }
 }
