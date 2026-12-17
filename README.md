@@ -104,6 +104,8 @@ rabit/
 │       └── dialogs.rs     # Track Props/FX, MIDI Import, Fade/Slide, Options & modals
 ├── USER_GUIDE.html        # Detailed single-file HTML documentation
 ├── RSYNTH_DIRECT_LINK.md  # Named-pipe MIDI protocol specification for rSynth
+├── RBT_EXTENDED_SPEC.md   # Draft spec for .tbt comment-embedded extended data
+├── rbt_ext.js             # JavaScript reference encoder/decoder for .tbt extensions
 ├── build.rs
 └── Cargo.toml
 ```
