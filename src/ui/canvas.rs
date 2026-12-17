@@ -22,6 +22,12 @@ pub enum CanvasAction {
     OpenAddTrack,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderBtnContext {
+    TextLines(usize),
+    Collapse(usize),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CanvasScrollState {
     pub scroll_to_cursor: bool,
@@ -30,6 +36,7 @@ pub struct CanvasScrollState {
     pub last_view_grid_w: f32,
     pub last_followed_playhead: Option<usize>,
     pub context_track_idx: Option<usize>,
+    pub context_header_btn: Option<HeaderBtnContext>,
     pub wheel_accum_y: f32,
 }
 
@@ -501,6 +508,12 @@ pub fn render_tab_canvas(
         } else {
             None
         };
+        let secondary_click_pos = if response.secondary_clicked() {
+            response.interact_pointer_pos()
+        } else {
+            None
+        };
+        let mut sec_header_btn: Option<HeaderBtnContext> = None;
         let mut clicked_header_btn = false;
         let mut toggle_mute: Option<usize> = None;
         let mut toggle_solo: Option<usize> = None;
@@ -1016,6 +1029,15 @@ pub fn render_tab_canvas(
                         }
                     }
                 }
+                if let Some(p) = secondary_click_pos {
+                    if p.x >= clip.left() + gutter_w && p.y >= clip.top() + ruler_h {
+                        if t_rect.expand(2.0).contains(p) {
+                            sec_header_btn = Some(HeaderBtnContext::TextLines(tl.track_idx));
+                        } else if e_rect.expand(2.0).contains(p) {
+                            sec_header_btn = Some(HeaderBtnContext::Collapse(tl.track_idx));
+                        }
+                    }
+                }
             }
         }
 
@@ -1239,13 +1261,29 @@ pub fn render_tab_canvas(
             }
         }
         if playback.is_playing && options.display_moving_bar_during_playback {
+            let p_plain = playback.current_plain_space;
             let px = grid_origin_x
-                + time_grid.plain_col_x(playback.current_plain_space)
-                + time_grid.plain_col_w(playback.current_plain_space) * 0.5;
+                + time_grid.plain_col_x(p_plain)
+                + time_grid.plain_col_w(p_plain) * 0.5;
             if px >= clip.left() + gutter_w && px <= clip.right() {
+                let bar_start = bars
+                    .iter()
+                    .copied()
+                    .rfind(|&b| b <= p_plain)
+                    .unwrap_or(0);
+                let rel_bar = p_plain.saturating_sub(bar_start);
+                let mark_h = if rel_bar == 0 && editor.song.bar_lines.contains_key(&bar_start) {
+                    (ruler_h - 3.0).max(1.0)
+                } else if rel_bar % 4 == 0 {
+                    ruler_h * 0.54
+                } else if rel_bar % 2 == 0 {
+                    ruler_h * 0.34
+                } else {
+                    ruler_h * 0.19
+                };
                 painter.line_segment(
                     [
-                        Pos2::new(px, ruler_rect.top()),
+                        Pos2::new(px, ruler_rect.bottom() - mark_h),
                         Pos2::new(px, ruler_rect.bottom()),
                     ],
                     Stroke::new(2.5_f32, fx_color),
@@ -1376,7 +1414,13 @@ pub fn render_tab_canvas(
 
         // Track right-click detection for context menu (preserves existing selection if right-clicked inside)
         if response.secondary_clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            scroll.context_header_btn = sec_header_btn;
+            if let Some(btn_ctx) = sec_header_btn {
+                let ti = match btn_ctx {
+                    HeaderBtnContext::TextLines(i) | HeaderBtnContext::Collapse(i) => i,
+                };
+                secondary_click_track = Some(ti);
+            } else if let Some(pos) = response.interact_pointer_pos() {
                 if pos.y > ruler_rect.bottom() {
                     let rel_y = pos.y - origin.y;
                     if let Some(tl) = layouts.iter().find(|tl| rel_y >= tl.y_top && rel_y <= tl.y_bottom) {
@@ -1438,126 +1482,241 @@ pub fn render_tab_canvas(
         let ctx_ti = scroll.context_track_idx.unwrap_or(editor.cursor.track_idx);
         let ctx_ch = ch_map.get(ctx_ti).copied().unwrap_or(0);
         response.context_menu(|ui| {
-            let track_state = editor.song.tracks.get(ctx_ti).map(|tr| {
-                (
-                    tr.ui_muted,
-                    tr.ui_solo,
-                    tr.ui_hide_text,
-                    tr.ui_collapsed,
-                    tr.show_top_line_text || tr.show_bottom_line_text,
-                    track_instrument_emoji(tr, ctx_ch == 9),
-                )
-            });
-            if let Some((is_muted, is_solo, hide_text, collapsed, has_text, emoji)) = track_state {
-                ui.label(egui::RichText::new(format!("{emoji} Track {}", ctx_ti + 1)).strong());
-                ui.separator();
-                if let Some(sel) = editor.selection {
-                    let sel_len = sel.end_space.saturating_sub(sel.start_space) + 1;
-                    if ui
-                        .add_enabled(
-                            sel_len >= 3,
-                            egui::Button::new("Fade/Slide Effect..."),
-                        )
-                        .on_disabled_hover_text("Select at least 3 spaces to create a Fade/Slide effect")
-                        .clicked()
-                    {
-                        action = CanvasAction::OpenFadeSlide;
-                        ui.close_menu();
-                    }
-                    ui.menu_button("Clear...", |ui| {
-                        let fx_choices: &[(&str, &[u16])] = &[
-                            ("Volume", &[track_fx::VOLUME]),
-                            ("Pan", &[track_fx::PAN]),
-                            ("Modulation", &[track_fx::MODULATION]),
-                            ("Reverb", &[track_fx::REVERB]),
-                            ("Chorus", &[track_fx::CHORUS]),
-                            ("Pitch Bend", &[track_fx::PITCH_BEND]),
-                            ("Tempo", &[track_fx::TEMPO]),
-                            ("Instrument", &[track_fx::INSTRUMENT]),
-                            ("Strokes (U/D)", &[track_fx::STROKE_UP, track_fx::STROKE_DOWN]),
-                        ];
-                        for &(lbl, ids) in fx_choices {
-                            if ui.button(lbl).clicked() {
-                                editor.clear_specific_track_effects_in_selection(ids, lbl);
-                                ui.close_menu();
+            match scroll.context_header_btn {
+                Some(HeaderBtnContext::TextLines(btn_ti)) => {
+                    let any_has_text = editor
+                        .song
+                        .tracks
+                        .iter()
+                        .any(|tr| tr.show_top_line_text || tr.show_bottom_line_text);
+                    let any_visible = editor
+                        .song
+                        .tracks
+                        .iter()
+                        .any(|tr| (tr.show_top_line_text || tr.show_bottom_line_text) && !tr.ui_hide_text);
+                    let any_hidden = editor
+                        .song
+                        .tracks
+                        .iter()
+                        .any(|tr| (tr.show_top_line_text || tr.show_bottom_line_text) && tr.ui_hide_text);
+                    let ch = ch_map.get(btn_ti).copied().unwrap_or(0);
+                    if let Some(tr) = editor.song.tracks.get(btn_ti) {
+                        let em = track_instrument_emoji(tr, ch == 9);
+                        let has_txt = tr.show_top_line_text || tr.show_bottom_line_text;
+                        let is_hidden = tr.ui_hide_text;
+                        ui.label(egui::RichText::new(format!("{em} Track {} — Text Lines", btn_ti + 1)).strong());
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                has_txt,
+                                egui::Button::new(if is_hidden {
+                                    "Show Track Text Lines"
+                                } else {
+                                    "Hide Track Text Lines"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            if let Some(t) = editor.song.tracks.get_mut(btn_ti) {
+                                t.ui_hide_text = !t.ui_hide_text;
                             }
+                            editor.clamp_cursor();
+                            ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("All Track Effects").clicked() {
-                            editor.clear_track_effects_at_cursor_or_selection();
+                    }
+                    if ui
+                        .add_enabled(
+                            any_has_text && any_visible,
+                            egui::Button::new("Hide All Track Text Lines"),
+                        )
+                        .clicked()
+                    {
+                        for tr in &mut editor.song.tracks {
+                            tr.ui_hide_text = true;
+                        }
+                        editor.clamp_cursor();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            any_has_text && any_hidden,
+                            egui::Button::new("Show All Track Text Lines"),
+                        )
+                        .clicked()
+                    {
+                        for tr in &mut editor.song.tracks {
+                            tr.ui_hide_text = false;
+                        }
+                        editor.clamp_cursor();
+                        ui.close_menu();
+                    }
+                }
+                Some(HeaderBtnContext::Collapse(btn_ti)) => {
+                    let ch = ch_map.get(btn_ti).copied().unwrap_or(0);
+                    let track_count = editor.song.tracks.len();
+                    let any_collapsed = editor.song.tracks.iter().any(|tr| tr.ui_collapsed);
+                    if let Some(tr) = editor.song.tracks.get(btn_ti) {
+                        let em = track_instrument_emoji(tr, ch == 9);
+                        let is_col = tr.ui_collapsed;
+                        ui.label(egui::RichText::new(format!("{em} Track {} — Visibility", btn_ti + 1)).strong());
+                        ui.separator();
+                        if ui
+                            .button(if is_col { "Expand Track" } else { "Collapse Track" })
+                            .clicked()
+                        {
+                            if let Some(t) = editor.song.tracks.get_mut(btn_ti) {
+                                t.ui_collapsed = !t.ui_collapsed;
+                            }
                             ui.close_menu();
                         }
-                        if ui.button("Spaces & Notes (Space)").clicked() {
-                            editor.clear_at_cursor_or_selection(false);
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                track_count > 1,
+                                egui::Button::new("Collapse all other tracks"),
+                            )
+                            .clicked()
+                        {
+                            for (idx, t) in editor.song.tracks.iter_mut().enumerate() {
+                                t.ui_collapsed = idx != btn_ti;
+                            }
+                            if editor.cursor.track_idx != btn_ti {
+                                editor.set_cursor(btn_ti, editor.cursor.space_idx, 0);
+                            }
                             ui.close_menu();
                         }
+                        if any_collapsed && ui.button("Expand All Tracks").clicked() {
+                            for t in &mut editor.song.tracks {
+                                t.ui_collapsed = false;
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                }
+                None => {
+                    let track_state = editor.song.tracks.get(ctx_ti).map(|tr| {
+                        (
+                            tr.ui_muted,
+                            tr.ui_solo,
+                            tr.ui_hide_text,
+                            tr.ui_collapsed,
+                            tr.show_top_line_text || tr.show_bottom_line_text,
+                            track_instrument_emoji(tr, ctx_ch == 9),
+                        )
                     });
-                    ui.separator();
-                }
-                if ui.button("Track Properties...").clicked() {
-                    action = CanvasAction::OpenTrackProperties(ctx_ti);
-                    ui.close_menu();
-                }
-                if ui.button("Track Effects at Cursor...").clicked() {
-                    editor.set_cursor(ctx_ti, editor.cursor.space_idx, 0);
-                    action = CanvasAction::OpenTrackEffects;
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(if is_muted { "Unmute Track" } else { "Mute Track" })
-                    .clicked()
-                {
-                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
-                        tr.ui_muted = !tr.ui_muted;
-                        action = CanvasAction::SyncTrackMix;
+                    if let Some((is_muted, is_solo, hide_text, collapsed, has_text, emoji)) = track_state {
+                        ui.label(egui::RichText::new(format!("{emoji} Track {}", ctx_ti + 1)).strong());
+                        ui.separator();
+                        if let Some(sel) = editor.selection {
+                            let sel_len = sel.end_space.saturating_sub(sel.start_space) + 1;
+                            if ui
+                                .add_enabled(
+                                    sel_len >= 3,
+                                    egui::Button::new("Fade/Slide Effect..."),
+                                )
+                                .on_disabled_hover_text("Select at least 3 spaces to create a Fade/Slide effect")
+                                .clicked()
+                            {
+                                action = CanvasAction::OpenFadeSlide;
+                                ui.close_menu();
+                            }
+                            ui.menu_button("Clear...", |ui| {
+                                let fx_choices: &[(&str, &[u16])] = &[
+                                    ("Volume", &[track_fx::VOLUME]),
+                                    ("Pan", &[track_fx::PAN]),
+                                    ("Modulation", &[track_fx::MODULATION]),
+                                    ("Reverb", &[track_fx::REVERB]),
+                                    ("Chorus", &[track_fx::CHORUS]),
+                                    ("Pitch Bend", &[track_fx::PITCH_BEND]),
+                                    ("Tempo", &[track_fx::TEMPO]),
+                                    ("Instrument", &[track_fx::INSTRUMENT]),
+                                    ("Strokes (U/D)", &[track_fx::STROKE_UP, track_fx::STROKE_DOWN]),
+                                ];
+                                for &(lbl, ids) in fx_choices {
+                                    if ui.button(lbl).clicked() {
+                                        editor.clear_specific_track_effects_in_selection(ids, lbl);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("All Track Effects").clicked() {
+                                    editor.clear_track_effects_at_cursor_or_selection();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Spaces & Notes (Space)").clicked() {
+                                    editor.clear_at_cursor_or_selection(false);
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
+                        }
+                        if ui.button("Track Properties...").clicked() {
+                            action = CanvasAction::OpenTrackProperties(ctx_ti);
+                            ui.close_menu();
+                        }
+                        if ui.button("Track Effects at Cursor...").clicked() {
+                            editor.set_cursor(ctx_ti, editor.cursor.space_idx, 0);
+                            action = CanvasAction::OpenTrackEffects;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(if is_muted { "Unmute Track" } else { "Mute Track" })
+                            .clicked()
+                        {
+                            if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                                tr.ui_muted = !tr.ui_muted;
+                                action = CanvasAction::SyncTrackMix;
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(if is_solo { "Unsolo Track" } else { "Solo Track" })
+                            .clicked()
+                        {
+                            if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                                tr.ui_solo = !tr.ui_solo;
+                                action = CanvasAction::SyncTrackMix;
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_text,
+                                egui::Button::new(if hide_text { "Show Text Lines" } else { "Hide Text Lines" }),
+                            )
+                            .clicked()
+                        {
+                            if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                                tr.ui_hide_text = !tr.ui_hide_text;
+                            }
+                            editor.clamp_cursor();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(if collapsed { "Expand Track" } else { "Collapse Track" })
+                            .clicked()
+                        {
+                            if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
+                                tr.ui_collapsed = !tr.ui_collapsed;
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Add Track...").clicked() {
+                            action = CanvasAction::OpenAddTrack;
+                            ui.close_menu();
+                        }
+                        let can_del = editor.song.tracks.len() > 1;
+                        if ui
+                            .add_enabled(can_del, egui::Button::new("Delete Track"))
+                            .clicked()
+                        {
+                            editor.delete_track(ctx_ti);
+                            ui.close_menu();
+                        }
                     }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_solo { "Unsolo Track" } else { "Solo Track" })
-                    .clicked()
-                {
-                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
-                        tr.ui_solo = !tr.ui_solo;
-                        action = CanvasAction::SyncTrackMix;
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        has_text,
-                        egui::Button::new(if hide_text { "Show Text Lines" } else { "Hide Text Lines" }),
-                    )
-                    .clicked()
-                {
-                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
-                        tr.ui_hide_text = !tr.ui_hide_text;
-                    }
-                    editor.clamp_cursor();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if collapsed { "Expand Track" } else { "Collapse Track" })
-                    .clicked()
-                {
-                    if let Some(tr) = editor.song.tracks.get_mut(ctx_ti) {
-                        tr.ui_collapsed = !tr.ui_collapsed;
-                    }
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Add Track...").clicked() {
-                    action = CanvasAction::OpenAddTrack;
-                    ui.close_menu();
-                }
-                let can_del = editor.song.tracks.len() > 1;
-                if ui
-                    .add_enabled(can_del, egui::Button::new("Delete Track"))
-                    .clicked()
-                {
-                    editor.delete_track(ctx_ti);
-                    ui.close_menu();
                 }
             }
         });

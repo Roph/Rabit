@@ -869,11 +869,8 @@ pub fn render_active_dialog(
                 .collapsible(false)
                 .default_width(340.0)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Tempo (BPM):");
-                        ui.add(egui::DragValue::new(bpm).range(30..=500));
-                    });
-                    ui.add(egui::Slider::new(bpm, 30..=300));
+                    ui.label("Tempo (BPM):");
+                    ui.add(egui::Slider::new(bpm, 30..=500));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button("Tap Tempo (Click Repeatedly)").clicked() {
@@ -988,6 +985,10 @@ pub fn render_active_dialog(
                                     ui.checkbox(
                                         &mut draft.rewind_on_stop,
                                         "Rewind cursor when stopping playback",
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.display_toolbar_labels,
+                                        "Display toolbar icon labels",
                                     );
                                     ui.separator();
                                     ui.checkbox(
@@ -1331,6 +1332,15 @@ pub fn render_active_dialog(
                                     });
                                     ui.add_space(4.0);
                                     ui.checkbox(
+                                        &mut draft.midi_import_detect_atrs,
+                                        "Attempt to detect alternate time regions (triplets, 32nds, tuplets)",
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.weak("Creates triplet/tuplet/32nd timing regions where notes do not align to plain 16ths");
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
                                         &mut draft.midi_import_place_stops,
                                         "Attempt to match MIDI note duration with stops (*)",
                                     );
@@ -1446,7 +1456,12 @@ pub fn render_active_dialog(
                             let title_resp = ui
                                 .add(
                                     egui::Label::new(
-                                        egui::RichText::new("Rabit 1.0").size(18.0).strong(),
+                                        egui::RichText::new(format!(
+                                            "Rabit {}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(18.0)
+                                        .strong(),
                                     )
                                     .sense(egui::Sense::click()),
                                 )
@@ -2452,6 +2467,7 @@ pub fn render_active_dialog(
                                                                 16,
                                                                 0,
                                                             );
+                                                            tr.string_count = 7;
                                                             tr.tuning = options.default_tuning_for(
                                                                 InstrumentKind::Drums6,
                                                             );
@@ -2692,6 +2708,9 @@ pub fn render_active_dialog(
                                 row.info.suggested_kind
                             };
                             let mut tr = Track::new(kind, 16, 0);
+                            if tr.is_drum {
+                                tr.string_count = 7;
+                            }
                             tr.tuning = options.default_tuning_for(kind);
                             tr.clean_program = row.info.program;
                             tr.muted_program = row.info.program;
@@ -2795,6 +2814,9 @@ pub fn render_active_dialog(
                                                                 row.info.suggested_kind
                                                             };
                                                             let mut t = Track::new(kind, 16, 0);
+                                                            if t.is_drum {
+                                                                t.string_count = 7;
+                                                            }
                                                             t.tuning =
                                                                 options.default_tuning_for(kind);
                                                             t.clean_program = row.info.program;

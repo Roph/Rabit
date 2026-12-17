@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
 use crate::model::{
-    track_fx, BarLine, InstrumentKind, Metadata, Song, Track, TrackEffectChange, TrackSpace,
-    GM_INSTRUMENTS, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE, STOPPED_STRING,
+    track_fx, AtrRatio, BarLine, InstrumentKind, Metadata, Song, Track, TrackEffectChange,
+    TrackSpace, GM_INSTRUMENTS, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE, STOPPED_STRING,
 };
 use crate::tbt::write_tbt_file;
 use crate::theme::{AppOptions, MidiImportTuningMode};
@@ -2197,6 +2197,7 @@ pub struct MidiImportSettings {
     pub detect_muted_strings: bool,
     pub place_stops: bool,
     pub skip_stop_within_spaces: Option<usize>,
+    pub detect_atrs: bool,
 }
 
 impl Default for MidiImportSettings {
@@ -2207,6 +2208,7 @@ impl Default for MidiImportSettings {
             detect_muted_strings: false,
             place_stops: true,
             skip_stop_within_spaces: None,
+            detect_atrs: true,
         }
     }
 }
@@ -2223,6 +2225,7 @@ impl MidiImportSettings {
             } else {
                 None
             },
+            detect_atrs: opts.midi_import_detect_atrs,
         }
     }
 }
@@ -2376,19 +2379,68 @@ pub fn smf_ppq(smf: &Smf<'_>) -> Result<u32, String> {
     }
 }
 
-pub fn smf_initial_tempo(smf: &Smf<'_>) -> u16 {
-    for track in &smf.tracks {
+fn collect_sorted_smf_tempo_events(smf: &Smf<'_>) -> Vec<(u32, u16)> {
+    // Track 0 is canonical conductor track in Type 1 MIDIs; give it tie-break priority
+    // over later tracks if multiple tracks emit meta Tempo at the exact same tick.
+    let mut raw: Vec<(u32, u8, usize, u16)> = Vec::new();
+    for (ti, track) in smf.tracks.iter().enumerate() {
         let mut tick: u32 = 0;
-        for ev in track {
+        let prio: u8 = if ti == 0 { 1 } else { 0 };
+        for (ei, ev) in track.iter().enumerate() {
             tick = tick.saturating_add(u32::from(ev.delta));
             if let TrackEventKind::Meta(MetaMessage::Tempo(mpqn)) = ev.kind {
-                let raw = u32::from(mpqn).max(1);
-                let bpm = ((60_000_000.0_f64 / (raw as f64)).round() as u16).clamp(30, 500);
-                if tick == 0 {
-                    return bpm;
-                }
-                return bpm;
+                let bpm = ((60_000_000.0_f64 / (u32::from(mpqn).max(1) as f64)).round() as u16)
+                    .clamp(30, 500);
+                raw.push((tick, prio, ei, bpm));
             }
+        }
+    }
+    raw.sort_by_key(|&(tick, prio, ei, _)| (tick, prio, ei));
+    let mut deduped: Vec<(u32, u16)> = Vec::with_capacity(raw.len());
+    for (tick, _, _, bpm) in raw {
+        if let Some(last) = deduped.last_mut() {
+            if last.0 == tick {
+                last.1 = bpm;
+                continue;
+            }
+        }
+        deduped.push((tick, bpm));
+    }
+    deduped
+}
+
+pub fn smf_initial_tempo(smf: &Smf<'_>) -> u16 {
+    let events = collect_sorted_smf_tempo_events(smf);
+    if let Some(&(tick, bpm)) = events.first() {
+        if tick == 0 {
+            return bpm;
+        }
+        let ppq = match smf.header.timing {
+            Timing::Metrical(t) => u32::from(u16::from(t)).max(1),
+            Timing::Timecode(_, _) => 480,
+        };
+        let first_note_tick = smf
+            .tracks
+            .iter()
+            .filter_map(|tr| {
+                let mut t = 0u32;
+                for ev in tr {
+                    t = t.saturating_add(u32::from(ev.delta));
+                    if matches!(
+                        ev.kind,
+                        TrackEventKind::Midi {
+                            message: MidiMessage::NoteOn { vel, .. },
+                            ..
+                        } if u8::from(vel) > 0
+                    ) {
+                        return Some(t);
+                    }
+                }
+                None
+            })
+            .min();
+        if tick <= ppq && first_note_tick.is_none_or(|nt| tick <= nt) {
+            return bpm;
         }
     }
     120
@@ -2505,6 +2557,27 @@ fn push_dedup_fx(
     }
 }
 
+fn map_plain_to_space_idx(plain_pos: f64, space_plain_starts: &[f64]) -> usize {
+    if space_plain_starts.is_empty() {
+        return (plain_pos.round().max(0.0)) as usize;
+    }
+    let idx = space_plain_starts.partition_point(|&s| s <= plain_pos);
+    if idx == 0 {
+        0
+    } else if idx >= space_plain_starts.len() {
+        space_plain_starts.len() - 1
+    } else {
+        let prev = space_plain_starts[idx - 1];
+        let next = space_plain_starts[idx];
+        if (plain_pos - prev).abs() <= (next - plain_pos).abs() {
+            idx - 1
+        } else {
+            idx
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn extract_smf_track_fx(
     smf: &Smf<'_>,
     smf_track_idx: usize,
@@ -2512,36 +2585,43 @@ pub fn extract_smf_track_fx(
     ppq: u32,
     space_offset: usize,
     max_spaces_len: usize,
+    max_plain_len: usize,
+    space_plain_starts: Option<&[f64]>,
     include_tempo: bool,
     include_channel_fx: bool,
     initial_program: u8,
+    keep_dont_ring: bool,
     skip_initial_tempo: Option<u16>,
 ) -> BTreeMap<usize, Vec<TrackEffectChange>> {
     let mut fx_map: BTreeMap<usize, Vec<TrackEffectChange>> = BTreeMap::new();
     let ticks_scale = TBT_TICKS_PER_BEAT / (ppq.max(1) as f64);
+    let resolve_rel_sp = |tick: u32| -> Option<usize> {
+        let plain_pos = (tick as f64 * ticks_scale) / TBT_TICKS_PER_SPACE;
+        if plain_pos >= (max_plain_len as f64) - 1e-4 {
+            return None;
+        }
+        let rel = match space_plain_starts {
+            Some(starts) => map_plain_to_space_idx(plain_pos, starts),
+            None => plain_pos.round().max(0.0) as usize,
+        };
+        let sp = space_offset + rel;
+        (sp < max_spaces_len).then_some(sp)
+    };
 
     if include_tempo {
         let mut last_tempo = skip_initial_tempo;
-        for track in &smf.tracks {
-            let mut tick: u32 = 0;
-            for ev in track {
-                tick = tick.saturating_add(u32::from(ev.delta));
-                if let TrackEventKind::Meta(MetaMessage::Tempo(mpqn)) = ev.kind {
-                    let bpm = ((60_000_000.0_f64 / (u32::from(mpqn).max(1) as f64)).round() as u16)
-                        .clamp(30, 500);
-                    let sp = space_offset
-                        + ((tick as f64 * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
-                    if sp < max_spaces_len && last_tempo != Some(bpm) {
-                        push_dedup_fx(
-                            &mut fx_map,
-                            sp,
-                            TrackEffectChange {
-                                id: track_fx::TEMPO,
-                                value: bpm,
-                            },
-                        );
-                        last_tempo = Some(bpm);
-                    }
+        for (tick, bpm) in collect_sorted_smf_tempo_events(smf) {
+            if let Some(sp) = resolve_rel_sp(tick) {
+                if last_tempo != Some(bpm) {
+                    push_dedup_fx(
+                        &mut fx_map,
+                        sp,
+                        TrackEffectChange {
+                            id: track_fx::TEMPO,
+                            value: bpm,
+                        },
+                    );
+                    last_tempo = Some(bpm);
                 }
             }
         }
@@ -2557,12 +2637,10 @@ pub fn extract_smf_track_fx(
                     if u8::from(channel) != midi_channel {
                         continue;
                     }
-                    let rel_sp =
-                        ((tick as f64 * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
-                    let sp = space_offset + rel_sp;
-                    if sp >= max_spaces_len {
+                    let Some(sp) = resolve_rel_sp(tick) else {
                         continue;
-                    }
+                    };
+                    let rel_sp = sp - space_offset;
                     match message {
                         MidiMessage::ProgramChange { program } => {
                             let p = u8::from(program) & 0x7F;
@@ -2572,12 +2650,13 @@ pub fn extract_smf_track_fx(
                                     continue;
                                 }
                             }
+                            let value = u16::from(p) | if keep_dont_ring { 0x80 } else { 0 };
                             push_dedup_fx(
                                 &mut fx_map,
                                 sp,
                                 TrackEffectChange {
                                     id: track_fx::INSTRUMENT,
-                                    value: u16::from(p),
+                                    value,
                                 },
                             );
                         }
@@ -2958,7 +3037,7 @@ fn extract_track_note_spans(
     spans
 }
 
-fn detect_non_ringing_track(smf: &Smf<'_>, info: &SmfTrackInfo, ppq: u32) -> bool {
+pub fn detect_non_ringing_track(smf: &Smf<'_>, info: &SmfTrackInfo, ppq: u32) -> bool {
     if info.is_drum {
         return false;
     }
@@ -3068,8 +3147,201 @@ fn should_use_free_form(
     }
 }
 
+fn fits_normal_grid(notes: &[f64], w_start: usize, w_len: usize) -> bool {
+    let mut used = vec![false; w_len];
+    for &p in notes {
+        let idx_f = p - (w_start as f64);
+        let idx = idx_f.round() as isize;
+        if idx < 0 || idx >= w_len as isize {
+            return false;
+        }
+        if (idx_f - (idx as f64)).abs() > 0.16 {
+            return false;
+        }
+        if used[idx as usize] {
+            return false;
+        }
+        used[idx as usize] = true;
+    }
+    true
+}
+
+fn try_fit_atr_window(
+    notes: &[f64],
+    w_start: usize,
+    den: u8,
+    num: u8,
+    max_err: f64,
+    min_notes: usize,
+    min_off_grid: usize,
+) -> bool {
+    if notes.len() < min_notes || notes.len() > num as usize {
+        return false;
+    }
+    let step = (den as f64) / (num as f64);
+    let mut used = vec![false; num as usize];
+    let mut off_grid = 0usize;
+    for &p in notes {
+        let rel = p - (w_start as f64);
+        let slot_i = (rel / step).round() as isize;
+        if slot_i < 0 || slot_i >= num as isize {
+            return false;
+        }
+        let slot = slot_i as usize;
+        let target = (w_start as f64) + (slot as f64) * step;
+        if (p - target).abs() > max_err {
+            return false;
+        }
+        if used[slot] {
+            return false;
+        }
+        used[slot] = true;
+        if (target - target.round()).abs() > 0.15 {
+            off_grid += 1;
+        }
+    }
+    off_grid >= min_off_grid
+}
+
+fn window_notes<'a>(sorted_plains: &'a [f64], w_start: usize, w_end: usize) -> &'a [f64] {
+    let lo = (w_start as f64) - 0.08;
+    let hi = (w_end as f64) - 0.08;
+    let i0 = sorted_plains.partition_point(|&p| p < lo);
+    let i1 = sorted_plains.partition_point(|&p| p < hi);
+    if i0 < i1 {
+        &sorted_plains[i0..i1]
+    } else {
+        &[]
+    }
+}
+
+fn detect_spaces_with_atrs(
+    groups: &[RichNoteGroup],
+    bar_lines: &BTreeMap<usize, BarLine>,
+    plain_len: usize,
+    ticks_scale: f64,
+) -> (Vec<TrackSpace>, Vec<f64>) {
+    let mut note_plains: Vec<f64> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let p = ((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE;
+        if p < (plain_len as f64) {
+            if let Some(&last) = note_plains.last() {
+                if (p - last).abs() < 1e-3 {
+                    continue;
+                }
+            }
+            note_plains.push(p);
+        }
+    }
+
+    let mut boundaries: Vec<usize> = bar_lines
+        .keys()
+        .copied()
+        .filter(|&b| b <= plain_len)
+        .collect();
+    if boundaries.first().copied() != Some(0) {
+        boundaries.insert(0, 0);
+    }
+    if boundaries.last().copied() != Some(plain_len) {
+        boundaries.push(plain_len);
+    }
+
+    let mut spaces = Vec::with_capacity(plain_len + 64);
+    let mut plain_starts = Vec::with_capacity(plain_len + 64);
+    let mut cur_plain_f = 0.0f64;
+
+    for pair in boundaries.windows(2) {
+        let b_start = pair[0];
+        let b_end = pair[1];
+        if b_end <= b_start {
+            continue;
+        }
+        let mut p = b_start;
+        while p < b_end {
+            if (p - b_start) % 4 == 0 && p + 4 <= b_end {
+                let wn = window_notes(&note_plains, p, p + 4);
+                if !wn.is_empty() && !fits_normal_grid(wn, p, 4) {
+                    let chosen = if try_fit_atr_window(wn, p, 4, 3, 0.11, 2, 1) {
+                        Some((4u8, 3u8))
+                    } else if try_fit_atr_window(wn, p, 4, 5, 0.08, 4, 3) {
+                        Some((4u8, 5u8))
+                    } else if try_fit_atr_window(wn, p, 4, 7, 0.07, 5, 4) {
+                        Some((4u8, 7u8))
+                    } else {
+                        None
+                    };
+                    if let Some((den, num)) = chosen {
+                        let ratio = AtrRatio { den, num };
+                        let factor = ratio.factor();
+                        for _ in 0..num {
+                            let mut sp = TrackSpace::default();
+                            sp.atr = Some(ratio);
+                            spaces.push(sp);
+                            plain_starts.push(cur_plain_f);
+                            cur_plain_f += factor;
+                        }
+                        p += 4;
+                        continue;
+                    }
+                }
+            }
+
+            if (p - b_start) % 2 == 0 && p + 2 <= b_end {
+                let wn = window_notes(&note_plains, p, p + 2);
+                if !wn.is_empty()
+                    && !fits_normal_grid(wn, p, 2)
+                    && try_fit_atr_window(wn, p, 2, 3, 0.09, 2, 1)
+                {
+                    let ratio = AtrRatio { den: 2, num: 3 };
+                    let factor = ratio.factor();
+                    for _ in 0..3 {
+                        let mut sp = TrackSpace::default();
+                        sp.atr = Some(ratio);
+                        spaces.push(sp);
+                        plain_starts.push(cur_plain_f);
+                        cur_plain_f += factor;
+                    }
+                    p += 2;
+                    continue;
+                }
+            }
+
+            let wn = window_notes(&note_plains, p, p + 1);
+            if !wn.is_empty()
+                && !fits_normal_grid(wn, p, 1)
+                && try_fit_atr_window(wn, p, 1, 2, 0.09, 1, 1)
+            {
+                let ratio = AtrRatio { den: 1, num: 2 };
+                let factor = ratio.factor();
+                for _ in 0..2 {
+                    let mut sp = TrackSpace::default();
+                    sp.atr = Some(ratio);
+                    spaces.push(sp);
+                    plain_starts.push(cur_plain_f);
+                    cur_plain_f += factor;
+                }
+                p += 1;
+                continue;
+            }
+
+            spaces.push(TrackSpace::default());
+            plain_starts.push(cur_plain_f);
+            cur_plain_f += 1.0;
+            p += 1;
+        }
+    }
+
+    if spaces.is_empty() {
+        spaces.push(TrackSpace::default());
+        plain_starts.push(0.0);
+    }
+
+    (spaces, plain_starts)
+}
+
 /// Converts one MIDI `(smf_track_idx, midi_channel)` stream into Rabit `TrackSpace`s
 /// matching `target_track`'s exact string count, tuning, transpose, and `is_drum` mode.
+#[allow(clippy::too_many_arguments)]
 pub fn convert_smf_track_into_spaces(
     smf: &Smf<'_>,
     info: &SmfTrackInfo,
@@ -3147,8 +3419,17 @@ pub fn convert_smf_track_into_spaces(
         }
     }
 
-    let len = spaces_len.max(1);
-    let mut spaces = vec![TrackSpace::default(); len];
+    let plain_len = spaces_len.max(1);
+    let ticks_scale = TBT_TICKS_PER_BEAT / (ppq_safe as f64);
+    let (mut spaces, space_plain_starts) = if settings.detect_atrs {
+        let (bar_lines, _) = build_bar_lines_from_smf(smf, ppq_safe, plain_len);
+        detect_spaces_with_atrs(&groups, &bar_lines, plain_len, ticks_scale)
+    } else {
+        let s = vec![TrackSpace::default(); plain_len];
+        let p: Vec<f64> = (0..plain_len).map(|i| i as f64).collect();
+        (s, p)
+    };
+    let len = spaces.len();
     let mut status = ConversionStatus::Success;
     let mut out_of_bounds_count = 0usize;
     let mut discarded_count = 0usize;
@@ -3157,12 +3438,11 @@ pub fn convert_smf_track_into_spaces(
     let str_count = (target_track.string_count as usize).clamp(1, MAX_TBT_STRINGS);
     let strict_max = i32::from(target_track.highest_note).clamp(1, 99);
     let tuning = tuning_strings_for_track(target_track);
-    let ticks_scale = TBT_TICKS_PER_BEAT / (ppq_safe as f64);
 
     if target_track.is_drum {
         for g in &groups {
-            let sp_raw =
-                (((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+            let plain_pos = ((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE;
+            let sp_raw = map_plain_to_space_idx(plain_pos, &space_plain_starts);
             let mut sp = sp_raw.min(len - 1);
             if spaces[sp].notes.iter().any(|&v| v != 0)
                 && sp + 1 < len
@@ -3207,8 +3487,8 @@ pub fn convert_smf_track_into_spaces(
         let mut placed_attacks: Vec<PlacedAttack> = Vec::new();
 
         for (gi, g) in groups.iter().enumerate() {
-            let sp_raw =
-                (((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+            let plain_pos = ((g.tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE;
+            let sp_raw = map_plain_to_space_idx(plain_pos, &space_plain_starts);
             let mut sp = sp_raw.min(len - 1);
             if spaces[sp].notes.iter().any(|&v| v != 0)
                 && sp + 1 < len
@@ -3304,8 +3584,11 @@ pub fn convert_smf_track_into_spaces(
             }
 
             for att in placed_attacks {
-                let raw_off =
-                    (((att.end_tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE).round() as usize;
+                let off_plain = ((att.end_tick as f64) * ticks_scale) / TBT_TICKS_PER_SPACE;
+                if off_plain >= (plain_len as f64) - 1e-4 {
+                    continue;
+                }
+                let raw_off = map_plain_to_space_idx(off_plain, &space_plain_starts);
                 let sp_off = raw_off.max(att.sp + 1);
                 if sp_off >= len {
                     continue;
@@ -3363,6 +3646,7 @@ pub fn convert_smf_track_into_spaces(
         ));
     }
 
+    let keep_dont_ring = settings.detect_non_ringing && target_track.dont_let_ring;
     let track_effects = extract_smf_track_fx(
         smf,
         info.smf_track_idx,
@@ -3370,9 +3654,12 @@ pub fn convert_smf_track_into_spaces(
         ppq_safe,
         0,
         len,
+        plain_len,
+        Some(&space_plain_starts),
         include_tempo_in_fx,
         import_fx,
         target_track.clean_program,
+        keep_dont_ring,
         skip_initial_tempo,
     );
 

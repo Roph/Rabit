@@ -154,6 +154,10 @@ pub struct AppOptions {
     #[serde(default)]
     pub debug: bool,
     #[serde(default)]
+    pub display_toolbar_labels: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_detect_atrs: bool,
+    #[serde(default)]
     pub midi_import_tuning_mode: MidiImportTuningMode,
     #[serde(default = "default_true")]
     pub midi_import_detect_non_ringing: bool,
@@ -289,6 +293,8 @@ impl Default for AppOptions {
             fonts: FontSettings::default(),
             recent_files: Vec::new(),
             debug: false,
+            display_toolbar_labels: false,
+            midi_import_detect_atrs: true,
             midi_import_tuning_mode: MidiImportTuningMode::Smart,
             midi_import_detect_non_ringing: true,
             midi_import_detect_muted_strings: false,

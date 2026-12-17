@@ -1,7 +1,7 @@
 use crate::midi2tab::{
-    build_bar_lines_from_smf, convert_smf_track_into_spaces, retarget_clipboard_spaces,
-    smf_initial_tempo, smf_ppq, smf_required_plain_spaces_for_tracks, ConversionStatus,
-    MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS,
+    build_bar_lines_from_smf, convert_smf_track_into_spaces, detect_non_ringing_track,
+    retarget_clipboard_spaces, smf_initial_tempo, smf_ppq, smf_required_plain_spaces_for_tracks,
+    ConversionStatus, MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS,
 };
 use crate::model::{
     track_fx, AtrRatio, BarLine, InstrumentKind, Song, Track, TrackEffectChange, TrackSpace,
@@ -1687,12 +1687,12 @@ impl EditorState {
             if include_tempo {
                 tempo_fx_assigned = true;
             }
-            let skip_tempo = if matches!(placement, MidiExistingPlacement::ReplaceFromStart)
-                && song_is_blank
-            {
-                Some(self.song.initial_tempo)
-            } else {
-                Some(self.song.initial_tempo)
+            let skip_tempo = match placement {
+                MidiExistingPlacement::ReplaceFromStart => Some(self.song.initial_tempo),
+                MidiExistingPlacement::InsertAtCursor => Some(
+                    self.song
+                        .tempo_at_cursor(insert_plain as f64, self.ignore_repeats_on_playback),
+                ),
             };
 
             match m.dest {
@@ -1701,6 +1701,36 @@ impl EditorState {
                     if ti >= self.song.tracks.len() {
                         continue;
                     }
+                    let (start_sp, end_sp, end_plain, start_aligned, end_aligned) = {
+                        let tr = &self.song.tracks[ti];
+                        let s_sp = match placement {
+                            MidiExistingPlacement::ReplaceFromStart => 0,
+                            MidiExistingPlacement::InsertAtCursor => {
+                                tr.plain_to_track_space(insert_plain)
+                            }
+                        };
+                        let e_plain =
+                            (insert_plain + midi_aligned_len).min(self.song.plain_space_count);
+                        let e_sp = if e_plain >= self.song.plain_space_count {
+                            tr.spaces.len()
+                        } else {
+                            tr.plain_to_track_space(e_plain)
+                        };
+                        let s_ok = (tr.track_space_to_plain_exact(s_sp) - (insert_plain as f64))
+                            .abs()
+                            < 1e-4;
+                        let e_ok =
+                            (tr.track_space_to_plain_exact(e_sp) - (e_plain as f64)).abs() < 1e-4;
+                        (s_sp, e_sp.max(s_sp), e_plain, s_ok, e_ok)
+                    };
+                    let mut track_settings = settings.clone();
+                    let can_splice_region = start_aligned
+                        && end_aligned
+                        && insert_plain + midi_aligned_len == end_plain;
+                    if !can_splice_region {
+                        track_settings.detect_atrs = false;
+                    }
+
                     let target_snap = self.song.tracks[ti].clone();
                     let converted = convert_smf_track_into_spaces(
                         smf,
@@ -1711,7 +1741,7 @@ impl EditorState {
                         m.import_fx,
                         include_tempo,
                         skip_tempo,
-                        settings,
+                        &track_settings,
                     );
                     summary.status.escalate(converted.status);
                     summary.out_of_bounds_count += converted.out_of_bounds_count;
@@ -1719,32 +1749,48 @@ impl EditorState {
                     summary.details.extend(converted.details);
 
                     let tr = &mut self.song.tracks[ti];
-                    let start_sp = match placement {
-                        MidiExistingPlacement::ReplaceFromStart => {
-                            for sp in &mut tr.spaces {
-                                sp.notes = [0; 8];
-                                sp.effects = [0; 8];
-                                sp.top_text = None;
-                                sp.bottom_text = None;
-                            }
-                            if m.import_fx {
-                                tr.track_effects.clear();
-                            }
-                            0
+                    if matches!(placement, MidiExistingPlacement::ReplaceFromStart) {
+                        for sp in &mut tr.spaces {
+                            sp.notes = [0; 8];
+                            sp.effects = [0; 8];
+                            sp.top_text = None;
+                            sp.bottom_text = None;
                         }
-                        MidiExistingPlacement::InsertAtCursor => {
-                            tr.plain_to_track_space(insert_plain)
+                        if m.import_fx {
+                            tr.track_effects.clear();
                         }
-                    };
-
-                    for (i, sp_data) in converted.spaces.iter().enumerate() {
-                        let dst = start_sp + i;
-                        if dst >= tr.spaces.len() {
-                            break;
-                        }
-                        tr.spaces[dst].notes = sp_data.notes;
-                        tr.spaces[dst].effects = sp_data.effects;
                     }
+
+                    if can_splice_region && end_sp <= tr.spaces.len() {
+                        let replaced_len = end_sp - start_sp;
+                        let new_len = converted.spaces.len();
+                        let delta = new_len as isize - replaced_len as isize;
+                        tr.spaces.splice(start_sp..end_sp, converted.spaces);
+                        if delta != 0 {
+                            let mut shifted = BTreeMap::new();
+                            for (&sp_idx, effs) in &tr.track_effects {
+                                if sp_idx < start_sp {
+                                    shifted.insert(sp_idx, effs.clone());
+                                } else if sp_idx >= end_sp {
+                                    let moved = (sp_idx as isize + delta).max(0) as usize;
+                                    shifted.insert(moved, effs.clone());
+                                } else if (sp_idx - start_sp) < new_len {
+                                    shifted.insert(sp_idx, effs.clone());
+                                }
+                            }
+                            tr.track_effects = shifted;
+                        }
+                    } else {
+                        for (i, sp_data) in converted.spaces.iter().enumerate() {
+                            let dst = start_sp + i;
+                            if dst >= tr.spaces.len() {
+                                break;
+                            }
+                            tr.spaces[dst].notes = sp_data.notes;
+                            tr.spaces[dst].effects = sp_data.effects;
+                        }
+                    }
+
                     if m.import_fx || include_tempo {
                         for (rel_sp, effs) in converted.track_effects {
                             let dst_sp = start_sp + rel_sp;
@@ -1775,6 +1821,12 @@ impl EditorState {
                         ));
                         continue;
                     }
+                    if settings.detect_non_ringing
+                        && !new_tr.is_drum
+                        && detect_non_ringing_track(smf, &m.info, ppq)
+                    {
+                        new_tr.dont_let_ring = true;
+                    }
                     let converted = convert_smf_track_into_spaces(
                         smf,
                         &m.info,
@@ -1797,12 +1849,9 @@ impl EditorState {
                     new_tr.spaces = vec![TrackSpace::default(); total_sp];
                     new_tr.track_effects.clear();
 
-                    for (i, sp_data) in converted.spaces.into_iter().enumerate() {
-                        let dst = insert_plain + i;
-                        if dst >= new_tr.spaces.len() {
-                            break;
-                        }
-                        new_tr.spaces[dst] = sp_data;
+                    let end_sp = (insert_plain + midi_aligned_len).min(new_tr.spaces.len());
+                    if insert_plain <= end_sp {
+                        new_tr.spaces.splice(insert_plain..end_sp, converted.spaces);
                     }
                     if m.import_fx || include_tempo {
                         for (rel_sp, effs) in converted.track_effects {

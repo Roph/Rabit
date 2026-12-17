@@ -94,6 +94,7 @@ pub struct RabitApp {
     pub dialog: ActiveDialog,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
+    toolbar_show_initial_tempo: bool,
     playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
     playback_start_pos: Option<(usize, usize)>,
@@ -134,6 +135,7 @@ impl RabitApp {
             ensure_active_tab_visible: false,
             dragging_tab: None,
             last_theme_name: options.active_theme_name.clone(),
+            toolbar_show_initial_tempo: false,
             playback_tab_id: None,
             playback_mode_all: None,
             playback_start_pos: None,
@@ -2453,7 +2455,11 @@ impl eframe::App for RabitApp {
                 );
             });
 
-        // Compact Icon-Only Studio Toolbar
+        // Studio Toolbar (compact icon-only or labeled when enabled in General options)
+        let show_labels = self.options.display_toolbar_labels;
+        let btn_h = if show_labels { 38.0 } else { 24.0 };
+        let lbl_opt = |s: &'static str| show_labels.then_some(s);
+        let accent_fg = ThemeColors::contrast_fg(colors.accent);
         egui::TopBottomPanel::top("rabit_toolbar")
             .frame(
                 egui::Frame::new()
@@ -2463,16 +2469,18 @@ impl eframe::App for RabitApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = if show_labels { 6.0 } else { 3.0 };
 
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("New"),
                         true,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        text_fg,
                         "New Song (Ctrl+N)",
                         |p, rect, _| {
                             p.text(
@@ -2496,12 +2504,14 @@ impl eframe::App for RabitApp {
                     let open_tint = Color32::from_rgb(0xEB, 0xE6, 0xA9);
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Open"),
                         true,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        text_fg,
                         "Open .tbt (Ctrl+O)",
                         |p, rect, _| {
                             paint_duotone_icon(
@@ -2522,12 +2532,14 @@ impl eframe::App for RabitApp {
                     let save_tint = Color32::from_rgb(0x54, 0x54, 0xE9);
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Save"),
                         true,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        text_fg,
                         "Save .tbt (Ctrl+S)",
                         |p, rect, _| {
                             paint_duotone_icon(
@@ -2549,12 +2561,14 @@ impl eframe::App for RabitApp {
 
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Info"),
                         true,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        text_fg,
                         "Title & Comments...",
                         |p, rect, _| {
                             p.text(
@@ -2577,12 +2591,14 @@ impl eframe::App for RabitApp {
                     let can_copy = self.current_editor().has_copyable_content();
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Cut"),
                         can_copy,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if can_copy { text_fg } else { disabled_fg },
                         "Cut (Ctrl+X)",
                         |p, rect, en| {
                             p.text(
@@ -2601,12 +2617,14 @@ impl eframe::App for RabitApp {
 
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Copy"),
                         can_copy,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if can_copy { text_fg } else { disabled_fg },
                         "Copy (Ctrl+C)",
                         |p, rect, en| {
                             p.text(
@@ -2626,12 +2644,14 @@ impl eframe::App for RabitApp {
                     let can_paste = self.current_editor().has_valid_clipboard();
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Paste"),
                         can_paste,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if can_paste { text_fg } else { disabled_fg },
                         "Paste (Ctrl+V)",
                         |p, rect, en| {
                             p.text(
@@ -2651,12 +2671,14 @@ impl eframe::App for RabitApp {
                     let can_undo = !self.current_editor().undo_stack.is_empty();
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Undo"),
                         can_undo,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if can_undo { text_fg } else { disabled_fg },
                         "Undo (Ctrl+Z)",
                         |p, rect, en| {
                             p.text(
@@ -2676,12 +2698,14 @@ impl eframe::App for RabitApp {
                     let can_redo = !self.current_editor().redo_stack.is_empty();
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Redo"),
                         can_redo,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if can_redo { text_fg } else { disabled_fg },
                         "Redo (Ctrl+Y)",
                         |p, rect, en| {
                             p.text(
@@ -2708,12 +2732,14 @@ impl eframe::App for RabitApp {
                         active_is_playing && self.playback_mode_all == Some(false);
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Play"),
                         true,
                         play_track_active,
                         surface,
                         green_active_bg,
                         green_play,
+                        text_fg,
                         "Play Current Track (F5)",
                         |p, rect, _| {
                             p.text(
@@ -2734,12 +2760,14 @@ impl eframe::App for RabitApp {
                         active_is_playing && self.playback_mode_all == Some(true);
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(32.0, 24.0),
+                        Vec2::new(32.0, btn_h),
+                        lbl_opt("Play All"),
                         true,
                         play_all_active,
                         surface,
                         green_active_bg,
                         green_play,
+                        text_fg,
                         "Play All Tracks (F6)",
                         |p, rect, _| {
                             let c = rect.center();
@@ -2767,12 +2795,14 @@ impl eframe::App for RabitApp {
                     let red_stop = Color32::from_rgb(0xEF, 0x44, 0x44);
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Stop"),
                         playback.is_playing,
                         false,
                         surface,
                         accent_c,
                         border_c,
+                        if playback.is_playing { text_fg } else { disabled_fg },
                         "Stop Playback (F8)",
                         |p, rect, en| {
                             p.text(
@@ -2804,20 +2834,18 @@ impl eframe::App for RabitApp {
                     };
                     let preview_resp = toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Preview"),
                         true,
                         preview_on,
                         surface,
                         accent_c,
                         accent_c,
+                        if preview_on { accent_fg } else { text_fg },
                         preview_tip,
                         |p, rect, _| {
                             let g = if preview_on { icon::EAR } else { icon::EAR_SLASH };
-                            let col = if preview_on {
-                                ThemeColors::contrast_fg(colors.accent)
-                            } else {
-                                icon_fg
-                            };
+                            let col = if preview_on { accent_fg } else { icon_fg };
                             p.text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -2880,23 +2908,73 @@ impl eframe::App for RabitApp {
 
                     ui.separator();
 
-                    let cur_bpm = self.current_editor().song.initial_tempo;
-                    let bpm_btn = egui::Button::new(
-                        egui::RichText::new(format!("{cur_bpm} BPM"))
-                            .size(12.0)
-                            .strong()
-                            .color(text_fg),
-                    )
-                    .fill(surface)
-                    .min_size(Vec2::new(58.0, 24.0));
-                    if ui
-                        .add(bpm_btn)
-                        .on_hover_text("Tempo & Tap Tempo...")
-                        .clicked()
-                    {
+                    let cur_bpm = if active_is_playing {
+                        playback.current_bpm.clamp(30, 500)
+                    } else {
+                        let ed = self.current_editor();
+                        let exact_plain = ed
+                            .current_track()
+                            .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+                        ed.song
+                            .tempo_at_cursor(exact_plain, ed.ignore_repeats_on_playback)
+                    };
+                    let init_bpm = self.current_editor().song.initial_tempo.clamp(30, 500);
+                    let disp_bpm = if self.toolbar_show_initial_tempo {
+                        init_bpm
+                    } else {
+                        cur_bpm
+                    };
+                    let tempo_tip = if self.toolbar_show_initial_tempo {
+                        format!(
+                            "Song Original Tempo: {init_bpm} BPM (Current: {cur_bpm} BPM)\nLeft-click: Tempo & Tap Tempo...\nRight-click: switch to current tempo"
+                        )
+                    } else {
+                        format!(
+                            "Current Tempo: {cur_bpm} BPM (Song Start: {init_bpm} BPM)\nLeft-click: Tempo & Tap Tempo...\nRight-click: switch to song original tempo"
+                        )
+                    };
+                    let tempo_resp = if show_labels {
+                        toolbar_icon_btn(
+                            ui,
+                            Vec2::new(62.0, btn_h),
+                            Some("Tempo"),
+                            true,
+                            false,
+                            surface,
+                            accent_c,
+                            border_c,
+                            text_fg,
+                            &tempo_tip,
+                            |p, rect, _| {
+                                p.text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{disp_bpm} BPM"),
+                                    FontId::proportional(11.5),
+                                    text_fg,
+                                );
+                            },
+                        )
+                    } else {
+                        ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("{disp_bpm} BPM"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(text_fg),
+                            )
+                            .fill(surface)
+                            .min_size(Vec2::new(62.0, 24.0)),
+                        )
+                        .on_hover_text(&tempo_tip)
+                    };
+                    if tempo_resp.secondary_clicked() {
+                        self.toolbar_show_initial_tempo = !self.toolbar_show_initial_tempo;
+                    } else if tempo_resp.clicked() {
+                        let at_song_start = self.current_editor().cursor.space_idx == 0;
                         self.dialog = ActiveDialog::Tempo {
-                            bpm: cur_bpm.clamp(30, 500),
-                            apply_initial: true,
+                            bpm: disp_bpm.clamp(30, 500),
+                            apply_initial: self.toolbar_show_initial_tempo || at_song_start,
                             last_tap: None,
                             tap_intervals: Vec::new(),
                         };
@@ -2910,19 +2988,17 @@ impl eframe::App for RabitApp {
                     };
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Met."),
                         true,
                         metro_on,
                         surface,
                         accent_c,
                         accent_c,
+                        if metro_on { accent_fg } else { text_fg },
                         metro_tip,
                         |p, rect, _| {
-                            let col = if metro_on {
-                                ThemeColors::contrast_fg(colors.accent)
-                            } else {
-                                icon_fg
-                            };
+                            let col = if metro_on { accent_fg } else { icon_fg };
                             p.text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -2945,19 +3021,17 @@ impl eframe::App for RabitApp {
                     };
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Return"),
                         true,
                         rewind_on,
                         surface,
                         accent_c,
                         accent_c,
+                        if rewind_on { accent_fg } else { text_fg },
                         rewind_tip,
                         |p, rect, _| {
-                            let col = if rewind_on {
-                                ThemeColors::contrast_fg(colors.accent)
-                            } else {
-                                icon_fg
-                            };
+                            let col = if rewind_on { accent_fg } else { icon_fg };
                             p.text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -2981,19 +3055,17 @@ impl eframe::App for RabitApp {
                     };
                     if toolbar_icon_btn(
                         ui,
-                        Vec2::new(26.0, 24.0),
+                        Vec2::new(26.0, btn_h),
+                        lbl_opt("Repeat"),
                         true,
                         play_repeats,
                         surface,
                         accent_c,
                         accent_c,
+                        if play_repeats { accent_fg } else { text_fg },
                         rep_tip,
                         |p, rect, _| {
-                            let col = if play_repeats {
-                                ThemeColors::contrast_fg(colors.accent)
-                            } else {
-                                icon_fg
-                            };
+                            let col = if play_repeats { accent_fg } else { icon_fg };
                             p.text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -3121,6 +3193,7 @@ impl eframe::App for RabitApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(16.0);
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
                             .small_button(icon_menu_text(
@@ -3435,16 +3508,28 @@ fn handle_borderless_window_resize(ctx: &Context, is_maximized: bool) {
 fn toolbar_icon_btn(
     ui: &mut egui::Ui,
     size: Vec2,
+    label: Option<&str>,
     enabled: bool,
     active: bool,
     surface: Color32,
     active_fill: Color32,
     active_stroke: Color32,
+    label_color: Color32,
     tooltip: &str,
     paint_glyph: impl FnOnce(&egui::Painter, Rect, bool),
 ) -> egui::Response {
+    let actual_size = if let Some(lbl) = label {
+        let lw = ui
+            .painter()
+            .layout_no_wrap(lbl.to_string(), FontId::proportional(9.5), label_color)
+            .size()
+            .x;
+        Vec2::new(size.x.max((lw + 14.0).max(46.0)), size.y.max(38.0))
+    } else {
+        size
+    };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (rect, resp) = ui.allocate_exact_size(actual_size, sense);
     let fill = if !enabled {
         Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), 140)
     } else if active {
@@ -3469,7 +3554,22 @@ fn toolbar_icon_btn(
             StrokeKind::Inside,
         );
     }
-    paint_glyph(ui.painter(), rect, enabled);
+    if let Some(lbl) = label {
+        let icon_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + 2.0),
+            Pos2::new(rect.right(), rect.bottom() - 14.0),
+        );
+        paint_glyph(ui.painter(), icon_rect, enabled);
+        ui.painter().text(
+            Pos2::new(rect.center().x, rect.bottom() - 7.5),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(9.5),
+            label_color,
+        );
+    } else {
+        paint_glyph(ui.painter(), rect, enabled);
+    }
     resp.on_hover_text(tooltip)
 }
 

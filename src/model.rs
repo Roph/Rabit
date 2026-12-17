@@ -667,6 +667,33 @@ impl Song {
     pub fn song_duration_ms(&self, ignore_repeats: bool) -> u64 {
         self.time_at_cursor_ms(self.plain_space_count as f64, ignore_repeats)
     }
+
+    pub fn tempo_at_cursor(&self, target_plain_exact: f64, ignore_repeats: bool) -> u16 {
+        let target = target_plain_exact.max(0.0);
+        let seq = self.build_plain_playback_spaces(ignore_repeats);
+        let tempo_map = self.collect_tempo_events_by_plain();
+
+        let target_floor = (target + 1e-6).floor() as usize;
+        let target_frac = (target - (target_floor as f64)).clamp(0.0, 1.0);
+
+        let mut bpm = self.initial_tempo.clamp(30, 500);
+        for sp in seq {
+            if sp > target_floor {
+                break;
+            }
+            if let Some(evs) = tempo_map.get(&sp) {
+                for &(ev_frac, ev_bpm) in evs {
+                    if sp < target_floor || ev_frac <= target_frac + 1e-6 {
+                        bpm = ev_bpm;
+                    }
+                }
+            }
+            if sp == target_floor {
+                break;
+            }
+        }
+        bpm.clamp(30, 500)
+    }
 }
 
 pub fn midi_note_name(midi: u8, prefer_flat: bool) -> (&'static str, i32) {
