@@ -94,6 +94,7 @@ pub struct RabitApp {
     pub dialog: ActiveDialog,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
+    last_window_title: String,
     toolbar_show_initial_tempo: bool,
     playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
@@ -135,6 +136,7 @@ impl RabitApp {
             ensure_active_tab_visible: false,
             dragging_tab: None,
             last_theme_name: options.active_theme_name.clone(),
+            last_window_title: String::new(),
             toolbar_show_initial_tempo: false,
             playback_tab_id: None,
             playback_mode_all: None,
@@ -2249,7 +2251,11 @@ impl eframe::App for RabitApp {
         handle_borderless_window_resize(ctx, is_maximized);
 
         let doc_name = self.current_doc().display_name();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{doc_name} — Rabit")));
+        let window_title = format!("{doc_name} — Rabit");
+        if self.last_window_title != window_title {
+            self.last_window_title = window_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
+        }
 
         self.handle_global_shortcuts(ctx);
 
