@@ -94,6 +94,8 @@ pub struct RabitApp {
     pub dialog: ActiveDialog,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
+    last_window_title: String,
+    status_time_cache: Option<((u64, u64, u64, bool, u16), (u64, u64, u16))>,
     toolbar_show_initial_tempo: bool,
     playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
@@ -135,6 +137,8 @@ impl RabitApp {
             ensure_active_tab_visible: false,
             dragging_tab: None,
             last_theme_name: options.active_theme_name.clone(),
+            last_window_title: String::new(),
+            status_time_cache: None,
             toolbar_show_initial_tempo: false,
             playback_tab_id: None,
             playback_mode_all: None,
@@ -171,6 +175,37 @@ impl RabitApp {
 
     fn current_editor_mut(&mut self) -> &mut EditorState {
         &mut self.current_doc_mut().editor
+    }
+
+    fn cached_cursor_timing(&mut self) -> (u64, u64, u16) {
+        let doc = &self.tabs[self.active_tab];
+        let tab_id = doc.id;
+        let ed = &doc.editor;
+        let exact_plain = ed
+            .current_track()
+            .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+        let key = (
+            tab_id,
+            ed.song_revision,
+            exact_plain.to_bits(),
+            ed.ignore_repeats_on_playback,
+            ed.song.initial_tempo,
+        );
+        if let Some((cached_key, vals)) = self.status_time_cache {
+            if cached_key == key {
+                return vals;
+            }
+        }
+        let cur_ms = ed
+            .song
+            .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
+        let dur_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
+        let tempo = ed
+            .song
+            .tempo_at_cursor(exact_plain, ed.ignore_repeats_on_playback);
+        let vals = (cur_ms, dur_ms, tempo);
+        self.status_time_cache = Some((key, vals));
+        vals
     }
 
     fn normalize_path_key(path: &Path) -> String {
@@ -2249,7 +2284,11 @@ impl eframe::App for RabitApp {
         handle_borderless_window_resize(ctx, is_maximized);
 
         let doc_name = self.current_doc().display_name();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{doc_name} — Rabit")));
+        let window_title = format!("{doc_name} — Rabit");
+        if self.last_window_title != window_title {
+            self.last_window_title = window_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
+        }
 
         self.handle_global_shortcuts(ctx);
 
@@ -2895,12 +2934,7 @@ impl eframe::App for RabitApp {
                     let cur_bpm = if active_is_playing {
                         playback.current_bpm.clamp(30, 500)
                     } else {
-                        let ed = self.current_editor();
-                        let exact_plain = ed
-                            .current_track()
-                            .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
-                        ed.song
-                            .tempo_at_cursor(exact_plain, ed.ignore_repeats_on_playback)
+                        self.cached_cursor_timing().2
                     };
                     let init_bpm = self.current_editor().song.initial_tempo.clamp(30, 500);
                     let disp_bpm = if self.toolbar_show_initial_tempo {
@@ -3089,16 +3123,13 @@ impl eframe::App for RabitApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let mut open_time_dialog = false;
+                    let (cur_time_ms, dur_time_ms, _) = self.cached_cursor_timing();
                     let ed = self.current_editor();
                     let exact_plain = ed
                         .current_track()
                         .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
                     let plain = (exact_plain + 1e-6).floor() as usize;
                     let bar = ed.song.bar_number_for_plain(plain);
-                    let cur_time_ms = ed
-                        .song
-                        .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
-                    let dur_time_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
 
                     ui.label(format!(
                         "Track {}  |  Bar {}",
