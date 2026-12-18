@@ -1236,6 +1236,7 @@ pub fn render_active_dialog(
                                                 existing.font_normal_size = base.font_normal_size;
                                                 existing.font_small_size = base.font_small_size;
                                                 existing.horizontal_padding = base.horizontal_padding;
+                                                existing.draw_track_effect_box = base.draw_track_effect_box;
                                                 existing.built_in = false;
                                             } else {
                                                 draft.themes.push(Theme {
@@ -1245,6 +1246,7 @@ pub fn render_active_dialog(
                                                     font_normal_size: base.font_normal_size,
                                                     font_small_size: base.font_small_size,
                                                     horizontal_padding: base.horizontal_padding,
+                                                    draw_track_effect_box: base.draw_track_effect_box,
                                                 });
                                             }
                                             draft.active_theme_name = name;
@@ -1286,6 +1288,8 @@ pub fn render_active_dialog(
                                                         color_row(ctx, ui, editor, "Blank Line Text", &mut c.blank_line_text);
                                                         ui.end_row();
                                                         color_row(ctx, ui, editor, "Playback Highlight", &mut c.note_highlight);
+                                                        ui.end_row();
+                                                        color_row(ctx, ui, editor, "Playback Line", &mut c.playback_line);
                                                         ui.end_row();
                                                         color_row(ctx, ui, editor, "Accent / Selection", &mut c.accent);
                                                         ui.end_row();
@@ -1333,6 +1337,13 @@ pub fn render_active_dialog(
                                                     active.font_small_size = 10.5;
                                                     active.horizontal_padding = 4.5;
                                                 }
+                                                ui.add_space(12.0);
+                                                ui.strong("Effects Display");
+                                                ui.add_space(4.0);
+                                                ui.checkbox(
+                                                    &mut active.draw_track_effect_box,
+                                                    "Draw a box around track effects",
+                                                );
                                             }).response;
 
                                             let inner_div_x = (colors_resp.rect.right() + fonts_resp.rect.left()) * 0.5;

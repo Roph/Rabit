@@ -14,11 +14,17 @@ pub struct ThemeColors {
     pub track_effects: [u8; 3],
     pub blank_line_text: [u8; 3],
     pub note_highlight: [u8; 3],
+    #[serde(default = "default_playback_line_color")]
+    pub playback_line: [u8; 3],
     pub chrome_bg: [u8; 3],
     pub chrome_surface: [u8; 3],
     pub chrome_border: [u8; 3],
     pub chrome_text: [u8; 3],
     pub accent: [u8; 3],
+}
+
+fn default_playback_line_color() -> [u8; 3] {
+    [0x38, 0xD9, 0xC0]
 }
 
 impl ThemeColors {
@@ -32,6 +38,104 @@ impl ThemeColors {
 
     pub fn luminance(rgb: [u8; 3]) -> f32 {
         (0.2126 * (rgb[0] as f32) + 0.7152 * (rgb[1] as f32) + 0.0722 * (rgb[2] as f32)) / 255.0
+    }
+
+    fn srgb_channel_linear(c: u8) -> f32 {
+        let v = (c as f32) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
+        0.2126 * Self::srgb_channel_linear(rgb[0])
+            + 0.7152 * Self::srgb_channel_linear(rgb[1])
+            + 0.0722 * Self::srgb_channel_linear(rgb[2])
+    }
+
+    pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+        let la = Self::relative_luminance(a);
+        let lb = Self::relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round().clamp(0.0, 255.0) as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round().clamp(0.0, 255.0) as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    /// Computes `(box_fill, letter_fg, border_stroke)` for track effect badges.
+    /// Keeps high contrast between letter and box, and inverts the box to light/dark
+    /// when a user picks a dark-on-dark or light-on-light color combination.
+    pub fn track_effect_box_colors(fx: [u8; 3], bg: [u8; 3]) -> (Color32, Color32, Color32) {
+        let l_bg = Self::relative_luminance(bg);
+        let l_fx = Self::relative_luminance(fx);
+        let mut letter = fx;
+
+        if l_bg < 0.28 {
+            if l_fx < 0.18 {
+                let mut box_rgb = Self::lerp_rgb(fx, [238, 240, 245], 0.84);
+                for step in 1..=8 {
+                    if Self::contrast_ratio(letter, box_rgb) >= 4.8 {
+                        break;
+                    }
+                    let t = (step as f32) / 8.0;
+                    box_rgb = Self::lerp_rgb(box_rgb, [248, 249, 252], t * 0.5);
+                    if Self::contrast_ratio(letter, box_rgb) < 4.8 {
+                        letter = Self::lerp_rgb(letter, [12, 14, 18], t * 0.35);
+                    }
+                }
+                let border = Self::lerp_rgb(box_rgb, letter, 0.24);
+                return (Self::c(box_rgb), Self::c(letter), Self::c(border));
+            }
+
+            let mut box_rgb = Self::lerp_rgb(bg, fx, 0.18);
+            for step in 1..=10 {
+                if Self::contrast_ratio(letter, box_rgb) >= 4.8 {
+                    break;
+                }
+                let t = (step as f32) / 10.0;
+                box_rgb = Self::lerp_rgb(box_rgb, [10, 12, 16], t * 0.35);
+                letter = Self::lerp_rgb(fx, [245, 247, 252], t * 0.72);
+            }
+            let border = Self::lerp_rgb(box_rgb, letter, 0.34);
+            (Self::c(box_rgb), Self::c(letter), Self::c(border))
+        } else {
+            if l_fx > 0.48 {
+                let mut box_rgb = Self::lerp_rgb(fx, [26, 30, 38], 0.86);
+                for step in 1..=8 {
+                    if Self::contrast_ratio(letter, box_rgb) >= 4.8 {
+                        break;
+                    }
+                    let t = (step as f32) / 8.0;
+                    box_rgb = Self::lerp_rgb(box_rgb, [12, 14, 18], t * 0.5);
+                    if Self::contrast_ratio(letter, box_rgb) < 4.8 {
+                        letter = Self::lerp_rgb(letter, [252, 253, 255], t * 0.35);
+                    }
+                }
+                let border = Self::lerp_rgb(box_rgb, letter, 0.25);
+                return (Self::c(box_rgb), Self::c(letter), Self::c(border));
+            }
+
+            let mut box_rgb = Self::lerp_rgb(bg, fx, 0.14);
+            for step in 1..=10 {
+                if Self::contrast_ratio(letter, box_rgb) >= 4.8 {
+                    break;
+                }
+                let t = (step as f32) / 10.0;
+                box_rgb = Self::lerp_rgb(box_rgb, [248, 250, 252], t * 0.35);
+                letter = Self::lerp_rgb(fx, [12, 16, 24], t * 0.72);
+            }
+            let border = Self::lerp_rgb(box_rgb, letter, 0.28);
+            (Self::c(box_rgb), Self::c(letter), Self::c(border))
+        }
     }
 
     /// Returns high-contrast foreground color (crisp white or dark ink) for icons/text over `bg`.
@@ -64,6 +168,8 @@ pub struct Theme {
     pub font_small_size: f32,
     #[serde(default = "default_horizontal_padding")]
     pub horizontal_padding: f32,
+    #[serde(default = "default_true")]
+    pub draw_track_effect_box: bool,
 }
 
 fn default_font_normal() -> f32 {
@@ -207,6 +313,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             font_normal_size: 13.0,
             font_small_size: 10.5,
             horizontal_padding: 4.5,
+            draw_track_effect_box: true,
             colors: ThemeColors {
                 background: [0x08, 0x1A, 0x24],
                 lines: [0x26, 0x52, 0x6B],
@@ -217,6 +324,7 @@ pub fn builtin_themes() -> Vec<Theme> {
                 track_effects: [0x38, 0xD9, 0xC0],
                 blank_line_text: [0x93, 0xC5, 0xFD],
                 note_highlight: [0x1B, 0x49, 0x65],
+                playback_line: [0x38, 0xD9, 0xC0],
                 chrome_bg: [0x1E, 0x22, 0x28],
                 chrome_surface: [0x27, 0x2D, 0x35],
                 chrome_border: [0x35, 0x3D, 0x47],
@@ -230,6 +338,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             font_normal_size: 13.0,
             font_small_size: 10.5,
             horizontal_padding: 4.5,
+            draw_track_effect_box: true,
             colors: ThemeColors {
                 background: [0x0F, 0x13, 0x1A],
                 lines: [0x2A, 0x36, 0x4A],
@@ -240,6 +349,7 @@ pub fn builtin_themes() -> Vec<Theme> {
                 track_effects: [0x2D, 0xD4, 0xBF],
                 blank_line_text: [0xCB, 0xD5, 0xE1],
                 note_highlight: [0x1E, 0x3A, 0x5F],
+                playback_line: [0x2D, 0xD4, 0xBF],
                 chrome_bg: [0x16, 0x19, 0x20],
                 chrome_surface: [0x1F, 0x24, 0x2D],
                 chrome_border: [0x2F, 0x36, 0x44],
@@ -253,6 +363,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             font_normal_size: 13.0,
             font_small_size: 10.5,
             horizontal_padding: 4.5,
+            draw_track_effect_box: true,
             colors: ThemeColors {
                 background: [0xFF, 0xFF, 0xFF],
                 lines: [0xB8, 0xBF, 0xC9],
@@ -263,6 +374,7 @@ pub fn builtin_themes() -> Vec<Theme> {
                 track_effects: [0x00, 0x80, 0x80],
                 blank_line_text: [0x00, 0x00, 0x80],
                 note_highlight: [0xC0, 0xC0, 0xC0],
+                playback_line: [0x00, 0x80, 0x80],
                 chrome_bg: [0xF0, 0xF0, 0xF0],
                 chrome_surface: [0xE5, 0xE7, 0xEB],
                 chrome_border: [0xCB, 0xD5, 0xE1],
@@ -276,6 +388,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             font_normal_size: 13.0,
             font_small_size: 10.5,
             horizontal_padding: 4.5,
+            draw_track_effect_box: true,
             colors: ThemeColors {
                 background: [0x14, 0x13, 0x18],
                 lines: [0x34, 0x2B, 0x38],
@@ -286,6 +399,7 @@ pub fn builtin_themes() -> Vec<Theme> {
                 track_effects: [0xEC, 0x48, 0x99],
                 blank_line_text: [0xF9, 0xA8, 0xE8],
                 note_highlight: [0x4A, 0x21, 0x48],
+                playback_line: [0xEC, 0x48, 0x99],
                 chrome_bg: [0x1B, 0x1A, 0x20],
                 chrome_surface: [0x24, 0x22, 0x2B],
                 chrome_border: [0x3B, 0x35, 0x45],
@@ -379,6 +493,11 @@ impl AppOptions {
         self.active_theme()
             .map_or(default_horizontal_padding(), |t| t.horizontal_padding)
             .clamp(0.0, 20.0)
+    }
+
+    pub fn active_draw_track_effect_box(&self) -> bool {
+        self.active_theme()
+            .map_or(true, |t| t.draw_track_effect_box)
     }
 
     pub fn app_data_dir() -> Option<PathBuf> {
