@@ -8,16 +8,16 @@ use crate::midi2tab::{
     convert_smf_to_song, inspect_smf_tracks, ConversionStatus, MidiImportSettings, MAX_RABIT_TRACKS,
 };
 use crate::model::{
-    string_effect_from_char, track_fx, track_instrument_emoji, tuning_presets_for, InstrumentKind,
-    Song, Track, MUTED_STRING, STOPPED_STRING,
+    string_effect_from_char, track_fx, track_instrument_emoji, InstrumentKind, Song, Track,
+    MUTED_STRING, STOPPED_STRING,
 };
 use crate::tbt::{dump_tbt_debug_report, export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
 use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
 use dialogs::{
-    apply_theme_to_egui, render_active_dialog, ActiveDialog, AtrMode, ControllerChoice,
-    DialogAction, HelperTab, ImportMidiRow, ImportMidiState, ImportRowDest, OptionsTab,
-    TrackPropTab,
+    apply_theme_to_egui, match_tuning_preset_name, render_active_dialog, ActiveDialog, AtrMode,
+    ControllerChoice, DialogAction, HelperTab, ImportMidiRow, ImportMidiState, ImportRowDest,
+    OptionsTab, TrackPropTab, TuningNoteUpdateMode,
 };
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Event, FontId, Key, Layout, Pos2, Rect, Sense,
@@ -382,6 +382,7 @@ impl RabitApp {
                 if out.status != ConversionStatus::Success
                     || out.out_of_bounds_count > 0
                     || out.discarded_count > 0
+                    || !out.details.is_empty()
                 {
                     self.dialog = ActiveDialog::ConversionWarning {
                         title: "MIDI Import Notice".to_string(),
@@ -659,17 +660,7 @@ impl RabitApp {
         let opts = &self.options;
         let editor = &self.current_doc().editor;
         if let Some(tr) = editor.song.tracks.get(track_idx) {
-            let matched = tuning_presets_for(tr.instrument_kind)
-                .iter()
-                .find(|p| p.offsets == tr.tuning)
-                .map(|p| p.name.to_string())
-                .or_else(|| {
-                    opts.user_tunings
-                        .iter()
-                        .find(|u| u.instrument_kind == tr.instrument_kind && u.offsets == tr.tuning)
-                        .map(|u| u.name.clone())
-                })
-                .unwrap_or_else(|| "(Custom)".to_string());
+            let matched = match_tuning_preset_name(opts, tr);
             self.dialog = ActiveDialog::TrackProperties {
                 track_idx,
                 is_new_track: false,
@@ -679,6 +670,8 @@ impl RabitApp {
                 selected_controller: ControllerChoice::PitchBend,
                 save_as_open: false,
                 save_as_name: String::new(),
+                note_update_mode: TuningNoteUpdateMode::Keep,
+                tuning_error: None,
             };
         }
     }
@@ -699,18 +692,7 @@ impl RabitApp {
             .map_or(self.current_editor().song.plain_space_count, |t| t.spaces.len());
         let mut draft = Track::new(kind, space_count, 0);
         draft.tuning = self.options.default_tuning_for(kind);
-        let matched = tuning_presets_for(kind)
-            .iter()
-            .find(|p| p.offsets == draft.tuning)
-            .map(|p| p.name.to_string())
-            .or_else(|| {
-                self.options
-                    .user_tunings
-                    .iter()
-                    .find(|u| u.instrument_kind == kind && u.offsets == draft.tuning)
-                    .map(|u| u.name.clone())
-            })
-            .unwrap_or_else(|| "(Custom)".to_string());
+        let matched = match_tuning_preset_name(&self.options, &draft);
         self.dialog = ActiveDialog::TrackProperties {
             track_idx: self.current_editor().song.tracks.len(),
             is_new_track: true,
@@ -720,6 +702,8 @@ impl RabitApp {
             selected_controller: ControllerChoice::PitchBend,
             save_as_open: false,
             save_as_name: String::new(),
+            note_update_mode: TuningNoteUpdateMode::Keep,
+            tuning_error: None,
         };
     }
 

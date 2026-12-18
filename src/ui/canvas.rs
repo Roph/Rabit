@@ -650,7 +650,7 @@ pub fn render_tab_canvas(
                     if px >= clip.left() && px <= clip.right() {
                         body_painter.line_segment(
                             [Pos2::new(px, origin.y + tl.y_top), Pos2::new(px, origin.y + tl.y_bottom)],
-                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(56, 217, 192, 200)),
+                            Stroke::new(2.0_f32, ThemeColors::ca(colors.track_effects, 210)),
                         );
                     }
                 }

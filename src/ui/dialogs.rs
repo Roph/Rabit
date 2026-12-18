@@ -3,11 +3,15 @@ use crate::editor::{
 };
 use crate::ipc::read_clipboard_text_os;
 use crate::midi::{probe_rsynth_pipe, MidiEngine, RSYNTH_PIPE_PORT_NAME};
-use crate::midi2tab::{MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS};
+use crate::midi2tab::{
+    configure_auto_new_track, retarget_clipboard_spaces, MidiImportSettings, SmfTrackInfo,
+    MAX_RABIT_TRACKS,
+};
 use crate::model::{
     gm_drum_kit_emoji, gm_drum_kit_name, gm_instrument_emoji, track_fx, track_instrument_emoji,
     track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, Track, TrackEffectChange,
-    CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS, SCALE_TEMPLATES,
+    CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS, OPEN_STRING_TO_MIDI_NOTE,
+    SCALE_TEMPLATES,
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
 use crate::theme::{
@@ -27,6 +31,13 @@ pub enum TrackPropTab {
     Main,
     Tuning,
     Playback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuningNoteUpdateMode {
+    Keep,
+    ShiftFrets,
+    MapToTuning,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +156,8 @@ pub enum ActiveDialog {
         selected_controller: ControllerChoice,
         save_as_open: bool,
         save_as_name: String,
+        note_update_mode: TuningNoteUpdateMode,
+        tuning_error: Option<String>,
     },
     TrackEffects {
         track_idx: usize,
@@ -341,6 +354,8 @@ pub fn render_active_dialog(
             selected_controller,
             save_as_open,
             save_as_name,
+            note_update_mode,
+            tuning_error,
         } => {
             let ti = *track_idx;
             let title = if *is_new_track {
@@ -365,9 +380,35 @@ pub fn render_active_dialog(
                         selected_controller,
                         save_as_open,
                         save_as_name,
+                        Some(note_update_mode),
+                        Some(tuning_error),
                         editor,
                         options,
                     );
+
+                    if let Some(err) = tuning_error.as_deref() {
+                        ui.add_space(6.0);
+                        egui::Frame::group(ui.style())
+                            .stroke(egui::Stroke::new(
+                                1.2_f32,
+                                egui::Color32::from_rgb(239, 68, 68),
+                            ))
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(icon::WARNING)
+                                            .color(egui::Color32::from_rgb(245, 158, 11)),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(err)
+                                                .color(egui::Color32::from_rgb(248, 113, 113)),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                });
+                            });
+                    }
 
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -375,12 +416,152 @@ pub fn render_active_dialog(
                             if *is_new_track {
                                 editor.insert_configured_track(draft.clone());
                                 scroll.scroll_to_cursor = true;
+                                close = true;
                             } else if ti < editor.song.tracks.len() {
-                                editor.push_undo();
-                                editor.song.tracks[ti] = draft.clone();
-                                editor.clamp_cursor();
+                                let orig = editor.song.tracks[ti].clone();
+                                let tuning_changed = orig.tuning != draft.tuning
+                                    || orig.string_count != draft.string_count
+                                    || orig.transpose_half_steps != draft.transpose_half_steps
+                                    || orig.is_drum != draft.is_drum;
+
+                                if !tuning_changed || *note_update_mode == TuningNoteUpdateMode::Keep {
+                                    editor.push_undo();
+                                    editor.song.tracks[ti] = draft.clone();
+                                    editor.clamp_cursor();
+                                    close = true;
+                                } else if *note_update_mode == TuningNoteUpdateMode::ShiftFrets {
+                                    let orig_sc = (orig.string_count as usize).clamp(1, 8);
+                                    let new_sc = (draft.string_count as usize).clamp(1, 8);
+                                    let limit = i32::from(draft.highest_note).clamp(1, 99);
+                                    let mut lost_string_notes = 0usize;
+                                    if orig_sc > new_sc {
+                                        for sp in &orig.spaces {
+                                            for &n in &sp.notes[new_sc..orig_sc] {
+                                                if n >= 0x80 {
+                                                    lost_string_notes += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let common_sc = orig_sc.min(new_sc);
+                                    let mut deltas = [0i32; 8];
+                                    for ls in 0..common_sc {
+                                        deltas[ls] = i32::from(orig.open_string_midi(ls))
+                                            - i32::from(draft.open_string_midi(ls));
+                                    }
+
+                                    let mut below_zero = 0usize;
+                                    let mut above_limit = 0usize;
+                                    for sp in &orig.spaces {
+                                        for ls in 0..common_sc {
+                                            if deltas[ls] == 0 {
+                                                continue;
+                                            }
+                                            let n = sp.notes[ls];
+                                            if n >= 0x80 {
+                                                let shifted = i32::from(n - 0x80) + deltas[ls];
+                                                if shifted < 0 {
+                                                    below_zero += 1;
+                                                } else if shifted > limit {
+                                                    above_limit += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if lost_string_notes > 0 || below_zero > 0 || above_limit > 0 {
+                                        let mut reasons = Vec::new();
+                                        if below_zero > 0 {
+                                            reasons.push(format!("{below_zero} note(s) would go below fret 0"));
+                                        }
+                                        if above_limit > 0 {
+                                            reasons.push(format!(
+                                                "{above_limit} note(s) would exceed the track fret limit ({limit})"
+                                            ));
+                                        }
+                                        if lost_string_notes > 0 {
+                                            reasons.push(format!(
+                                                "{lost_string_notes} note(s) sit on removed string(s)"
+                                            ));
+                                        }
+                                        *tuning_error = Some(format!(
+                                            "Cannot change notes to match the new tuning cleanly: {}. Please choose another option or adjust the tuning.",
+                                            reasons.join("; ")
+                                        ));
+                                    } else {
+                                        let mut updated = draft.clone();
+                                        for (dst_sp, src_sp) in
+                                            updated.spaces.iter_mut().zip(orig.spaces.iter())
+                                        {
+                                            for ls in 0..common_sc {
+                                                if deltas[ls] == 0 {
+                                                    continue;
+                                                }
+                                                let n = src_sp.notes[ls];
+                                                if n >= 0x80 {
+                                                    let shifted =
+                                                        (i32::from(n - 0x80) + deltas[ls]) as u8;
+                                                    dst_sp.notes[ls] = 0x80 | shifted;
+                                                }
+                                            }
+                                        }
+                                        editor.push_undo();
+                                        editor.song.tracks[ti] = updated;
+                                        editor.clamp_cursor();
+                                        close = true;
+                                    }
+                                } else {
+                                    // TuningNoteUpdateMode::MapToTuning
+                                    let mut retarget = retarget_clipboard_spaces(
+                                        &orig.spaces,
+                                        orig.string_count,
+                                        &orig.tuning,
+                                        orig.transpose_half_steps,
+                                        orig.is_drum,
+                                        draft,
+                                    );
+                                    for (dst_sp, src_sp) in
+                                        retarget.spaces.iter_mut().zip(orig.spaces.iter())
+                                    {
+                                        dst_sp.atr = src_sp.atr;
+                                    }
+                                    let mut updated = draft.clone();
+                                    updated.spaces = retarget.spaces;
+                                    editor.push_undo();
+                                    editor.song.tracks[ti] = updated;
+                                    editor.clamp_cursor();
+
+                                    if retarget.out_of_bounds_count > 0
+                                        || retarget.discarded_count > 0
+                                    {
+                                        let mut details = Vec::new();
+                                        if retarget.out_of_bounds_count > 0 {
+                                            details.push(format!(
+                                                "{} remapped note(s) exceeded track highest fret ({}), so fret boundaries were ignored.",
+                                                retarget.out_of_bounds_count,
+                                                draft.highest_note
+                                            ));
+                                        }
+                                        if retarget.discarded_count > 0 {
+                                            details.push(format!(
+                                                "{} remapped note(s) could not fit cleanly on the new tuning and were discarded.",
+                                                retarget.discarded_count
+                                            ));
+                                        }
+                                        next_dialog = Some(ActiveDialog::ConversionWarning {
+                                            title: "Tuning Remap Notice".to_string(),
+                                            out_of_bounds_count: retarget.out_of_bounds_count,
+                                            discarded_count: retarget.discarded_count,
+                                            details,
+                                        });
+                                    } else {
+                                        close = true;
+                                    }
+                                }
+                            } else {
+                                close = true;
                             }
-                            close = true;
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -1289,7 +1470,7 @@ pub fn render_active_dialog(
                                     );
                                     ui.add_space(10.0);
 
-                                    ui.strong("On import to a new song");
+                                    ui.strong("On import to a new song or track");
                                     ui.separator();
                                     ui.label("Strings & Tuning for imported tracks:");
                                     ui.indent("midi_import_tuning_modes", |ui| {
@@ -1307,6 +1488,14 @@ pub fn render_active_dialog(
                                             &mut draft.midi_import_tuning_mode,
                                             MidiImportTuningMode::AlwaysFreeForm,
                                             "Always Free-Form (7-string range fit)",
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.checkbox(
+                                            &mut draft.midi_import_try_user_tunings,
+                                            "Try to use my tunings before Free-Form",
+                                        )
+                                        .on_hover_text(
+                                            "Test saved custom tunings first and use the best zero-drop match if one fits",
                                         );
                                     });
                                     ui.add_space(6.0);
@@ -2281,10 +2470,15 @@ pub fn render_active_dialog(
                 .show(ctx, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal_top(|ui| {
+                        let has_warn = *discarded_count > 0 || *out_of_bounds_count > 0;
                         ui.label(
-                            egui::RichText::new(icon::WARNING)
+                            egui::RichText::new(if has_warn { icon::WARNING } else { icon::INFO })
                                 .size(24.0)
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                                .color(if has_warn {
+                                    egui::Color32::from_rgb(245, 158, 11)
+                                } else {
+                                    egui::Color32::from_rgb(96, 165, 250)
+                                }),
                         );
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
@@ -2300,6 +2494,8 @@ pub fn render_active_dialog(
                                 ui.strong(format!(
                                     "{out_of_bounds_count} note(s) exceeded track fret boundaries and were placed above the normal fret limit."
                                 ));
+                            } else if !details.is_empty() {
+                                ui.strong("Import completed with notes:");
                             }
                             if !details.is_empty() {
                                 ui.add_space(6.0);
@@ -2702,22 +2898,30 @@ pub fn render_active_dialog(
                     if let Some(ri) = open_new_track_for {
                         let row = &state.rows[ri];
                         let draft = row.new_track.clone().unwrap_or_else(|| {
-                            let kind = if row.info.is_drum {
-                                InstrumentKind::Drums6
+                            if let Ok(smf) = Smf::parse(&state.raw_bytes) {
+                                configure_auto_new_track(
+                                    &smf,
+                                    &row.info,
+                                    &MidiImportSettings::from_options(options),
+                                )
                             } else {
-                                row.info.suggested_kind
-                            };
-                            let mut tr = Track::new(kind, 16, 0);
-                            if tr.is_drum {
-                                tr.string_count = 7;
+                                let kind = if row.info.is_drum {
+                                    InstrumentKind::Drums6
+                                } else {
+                                    row.info.suggested_kind
+                                };
+                                let mut tr = Track::new(kind, 16, 0);
+                                if tr.is_drum {
+                                    tr.string_count = 7;
+                                }
+                                tr.tuning = options.default_tuning_for(kind);
+                                tr.clean_program = row.info.program;
+                                tr.muted_program = row.info.program;
+                                tr.midi_channel_cfg = if row.info.is_drum { 9 } else { -1 };
+                                tr.highest_note = if row.info.is_drum { 99 } else { 24 };
+                                tr.display_midi_notes = row.info.is_drum;
+                                tr
                             }
-                            tr.tuning = options.default_tuning_for(kind);
-                            tr.clean_program = row.info.program;
-                            tr.muted_program = row.info.program;
-                            tr.midi_channel_cfg = if row.info.is_drum { 9 } else { -1 };
-                            tr.highest_note = if row.info.is_drum { 99 } else { 24 };
-                            tr.display_midi_notes = row.info.is_drum;
-                            tr
                         });
                         let preset = match_tuning_preset_name(options, &draft);
                         state.editing_new_track = Some(NewTrackEditorState {
@@ -2808,22 +3012,13 @@ pub fn render_active_dialog(
                                                     let nt_idx = new_tracks.len();
                                                     let tr = row.new_track.clone().unwrap_or_else(
                                                         || {
-                                                            let kind = if row.info.is_drum {
-                                                                InstrumentKind::Drums6
-                                                            } else {
-                                                                row.info.suggested_kind
-                                                            };
-                                                            let mut t = Track::new(kind, 16, 0);
-                                                            if t.is_drum {
-                                                                t.string_count = 7;
-                                                            }
-                                                            t.tuning =
-                                                                options.default_tuning_for(kind);
-                                                            t.clean_program = row.info.program;
-                                                            t.muted_program = row.info.program;
-                                                            t.midi_channel_cfg =
-                                                                if row.info.is_drum { 9 } else { -1 };
-                                                            t
+                                                            configure_auto_new_track(
+                                                                &smf,
+                                                                &row.info,
+                                                                &MidiImportSettings::from_options(
+                                                                    options,
+                                                                ),
+                                                            )
                                                         },
                                                     );
                                                     new_tracks.push(tr);
@@ -2850,6 +3045,7 @@ pub fn render_active_dialog(
                                                 scroll.scroll_to_cursor = true;
                                                 if summary.out_of_bounds_count > 0
                                                     || summary.discarded_count > 0
+                                                    || !summary.details.is_empty()
                                                 {
                                                     next_dialog = Some(
                                                         ActiveDialog::ConversionWarning {
@@ -2909,6 +3105,8 @@ pub fn render_active_dialog(
                             &mut nt.selected_controller,
                             &mut nt.save_as_open,
                             &mut nt.save_as_name,
+                            None,
+                            None,
                             editor,
                             options,
                         );
@@ -2955,15 +3153,18 @@ pub fn render_active_dialog(
 }
 
 pub fn match_tuning_preset_name(options: &AppOptions, tr: &Track) -> String {
+    let n = (tr.string_count as usize).clamp(1, 8);
     tuning_presets_for(tr.instrument_kind)
         .iter()
-        .find(|p| p.offsets == tr.tuning)
+        .find(|p| p.offsets[..n] == tr.tuning[..n])
         .map(|p| p.name.to_string())
         .or_else(|| {
             options
                 .user_tunings
                 .iter()
-                .find(|u| u.instrument_kind == tr.instrument_kind && u.offsets == tr.tuning)
+                .find(|u| {
+                    u.instrument_kind == tr.instrument_kind && u.offsets[..n] == tr.tuning[..n]
+                })
                 .map(|u| u.name.clone())
         })
         .unwrap_or_else(|| "(Custom)".to_string())
@@ -2982,6 +3183,8 @@ fn render_track_properties_tabs(
     selected_controller: &mut ControllerChoice,
     save_as_open: &mut bool,
     save_as_name: &mut String,
+    mut note_update_mode: Option<&mut TuningNoteUpdateMode>,
+    mut tuning_error: Option<&mut Option<String>>,
     editor: &mut EditorState,
     options: &mut AppOptions,
 ) {
@@ -3029,7 +3232,10 @@ fn render_track_properties_tabs(
                             draft.string_count = k.string_count();
                             draft.is_drum = k.is_drum();
                             draft.tuning = options.default_tuning_for(k);
-                            *selected_preset = "(Standard)".to_string();
+                            *selected_preset = match_tuning_preset_name(options, draft);
+                            if let Some(err) = tuning_error.as_deref_mut() {
+                                *err = None;
+                            }
                             if is_new_track || was_drum != draft.is_drum {
                                 let def_prog = k.default_program();
                                 draft.clean_program = def_prog;
@@ -3052,7 +3258,14 @@ fn render_track_properties_tabs(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label("Highest number that may be entered:");
-                ui.add(egui::DragValue::new(&mut draft.highest_note).range(1..=99));
+                if ui
+                    .add(egui::DragValue::new(&mut draft.highest_note).range(1..=99))
+                    .changed()
+                {
+                    if let Some(err) = tuning_error.as_deref_mut() {
+                        *err = None;
+                    }
+                }
             });
             ui.add_space(4.0);
         }
@@ -3068,39 +3281,7 @@ fn render_track_properties_tabs(
             ui.columns(2, |cols| {
                 cols[0].strong("Tuning");
                 cols[0].separator();
-                cols[0].add_space(4.0);
-                for vs in 0..(draft.string_count as usize) {
-                    let ls = EditorState::visual_to_logical(draft, vs as isize);
-                    let (base_lbl, rel) = draft.tuning_display_pair(ls);
-                    let disp = if rel == 0 {
-                        format!("{base_lbl:<3}")
-                    } else if rel > 0 {
-                        format!("{base_lbl:<2} +{rel}")
-                    } else {
-                        format!("{base_lbl:<2} {rel}")
-                    };
-                    cols[0].horizontal(|ui| {
-                        if ui
-                            .button(icon::CARET_LEFT)
-                            .on_hover_text("Tune down 1 semitone")
-                            .clicked()
-                        {
-                            draft.tuning[ls] = (draft.tuning[ls] - 1).clamp(-64, 64);
-                        }
-                        ui.add_sized(
-                            [74.0, 22.0],
-                            egui::Button::new(egui::RichText::new(disp).monospace().strong())
-                                .frame(true),
-                        );
-                        if ui
-                            .button(icon::CARET_RIGHT)
-                            .on_hover_text("Tune up 1 semitone")
-                            .clicked()
-                        {
-                            draft.tuning[ls] = (draft.tuning[ls] + 1).clamp(-64, 64);
-                        }
-                    });
-                }
+                let left_body_top = cols[0].cursor().top();
 
                 cols[1].strong("Presets");
                 cols[1].separator();
@@ -3115,6 +3296,9 @@ fn render_track_properties_tabs(
                                 if ui.selectable_label(sel, p.name).clicked() {
                                     *selected_preset = p.name.to_string();
                                     draft.tuning = p.offsets;
+                                    if let Some(err) = tuning_error.as_deref_mut() {
+                                        *err = None;
+                                    }
                                 }
                             }
                             for up in &matching_user {
@@ -3127,6 +3311,9 @@ fn render_track_properties_tabs(
                                 if ui.selectable_label(sel, lbl).clicked() {
                                     *selected_preset = up.name.clone();
                                     draft.tuning = up.offsets;
+                                    if let Some(err) = tuning_error.as_deref_mut() {
+                                        *err = None;
+                                    }
                                 }
                             }
                         });
@@ -3150,7 +3337,7 @@ fn render_track_properties_tabs(
                         .clicked()
                     {
                         options.delete_user_tuning(draft.instrument_kind, selected_preset);
-                        *selected_preset = "(Standard)".to_string();
+                        *selected_preset = match_tuning_preset_name(options, draft);
                     }
                     if ui.button("Set Default").clicked() {
                         let target_name = if selected_preset.trim().is_empty() {
@@ -3172,7 +3359,10 @@ fn render_track_properties_tabs(
                     }
                     if ui.button("Reset...").clicked() {
                         draft.tuning = draft.instrument_kind.default_tuning();
-                        *selected_preset = "(Standard)".to_string();
+                        *selected_preset = match_tuning_preset_name(options, draft);
+                        if let Some(err) = tuning_error.as_deref_mut() {
+                            *err = None;
+                        }
                     }
                 });
 
@@ -3199,6 +3389,80 @@ fn render_track_properties_tabs(
                         }
                     });
                 }
+
+                // Render strings centered both horizontally and vertically inside the Tuning column
+                let right_body_h = (cols[1].min_rect().bottom() - left_body_top).max(0.0);
+                let n = (draft.string_count as usize).clamp(1, 8);
+                let btn_w = 24.0_f32;
+                let mid_w = 76.0_f32;
+                let row_h = 22.0_f32;
+                let h_gap = 4.0_f32;
+                let v_gap = 4.0_f32;
+                let row_w = btn_w * 2.0 + mid_w + h_gap * 2.0;
+                let strings_h = (n as f32) * row_h + ((n.saturating_sub(1)) as f32) * v_gap;
+                let pad_y = ((right_body_h - strings_h) * 0.5).max(4.0);
+                let pad_x = ((cols[0].available_width() - row_w) * 0.5).max(0.0);
+
+                cols[0].add_space(pad_y);
+                cols[0].scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = v_gap;
+                    for vs in 0..n {
+                        let ls = EditorState::visual_to_logical(draft, vs as isize);
+                        let (base_lbl, oct_off) = draft.tuning_display_pair(ls);
+                        let disp = if draft.display_midi_notes || oct_off == 0 {
+                            format!("{base_lbl:<5}")
+                        } else if oct_off > 0 {
+                            format!("{base_lbl:<2} +{oct_off}")
+                        } else {
+                            format!("{base_lbl:<2} {oct_off}")
+                        };
+                        let base = OPEN_STRING_TO_MIDI_NOTE.get(ls).copied().unwrap_or(0);
+                        let min_off = (-base).max(-128) as i8;
+                        let max_off = (127 - base).min(127) as i8;
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(pad_x);
+                            ui.spacing_mut().item_spacing.x = h_gap;
+                            if ui
+                                .add_enabled(
+                                    draft.tuning[ls] > min_off,
+                                    egui::Button::new(icon::CARET_LEFT)
+                                        .min_size(egui::Vec2::new(btn_w, row_h)),
+                                )
+                                .on_hover_text("Tune down 1 semitone")
+                                .clicked()
+                            {
+                                draft.tuning[ls] = draft.tuning[ls].saturating_sub(1).clamp(min_off, max_off);
+                                *selected_preset = match_tuning_preset_name(options, draft);
+                                if let Some(err) = tuning_error.as_deref_mut() {
+                                    *err = None;
+                                }
+                            }
+                            ui.add_sized(
+                                [mid_w, row_h],
+                                egui::Button::new(egui::RichText::new(disp).monospace().strong())
+                                    .frame(true),
+                            );
+                            if ui
+                                .add_enabled(
+                                    draft.tuning[ls] < max_off,
+                                    egui::Button::new(icon::CARET_RIGHT)
+                                        .min_size(egui::Vec2::new(btn_w, row_h)),
+                                )
+                                .on_hover_text("Tune up 1 semitone")
+                                .clicked()
+                            {
+                                draft.tuning[ls] = draft.tuning[ls].saturating_add(1).clamp(min_off, max_off);
+                                *selected_preset = match_tuning_preset_name(options, draft);
+                                if let Some(err) = tuning_error.as_deref_mut() {
+                                    *err = None;
+                                }
+                            }
+                        });
+                    }
+                });
+                cols[0].add_space(pad_y);
             });
 
             ui.add_space(6.0);
@@ -3228,8 +3492,54 @@ fn render_track_properties_tabs(
                 if changed_val || changed_dir {
                     let s = abs_val as i8;
                     draft.transpose_half_steps = if up { s } else { -s };
+                    if let Some(err) = tuning_error.as_deref_mut() {
+                        *err = None;
+                    }
                 }
             });
+
+            let has_existing_notes = !is_new_track
+                && editor.song.tracks.get(ti).is_some_and(|orig| {
+                    let sc = (orig.string_count as usize).clamp(1, 8);
+                    orig.spaces
+                        .iter()
+                        .any(|sp| sp.notes[..sc].iter().any(|&n| n >= 0x80))
+                });
+            if has_existing_notes {
+                if let Some(mode) = note_update_mode.as_deref_mut() {
+                    ui.add_space(6.0);
+                    ui.strong("Track already contains notes! Should we:");
+                    ui.indent((id_prefix, "tuning_note_update_mode"), |ui| {
+                        let mut changed = false;
+                        changed |= ui
+                            .radio_value(
+                                mode,
+                                TuningNoteUpdateMode::Keep,
+                                "Just change the tuning",
+                            )
+                            .changed();
+                        changed |= ui
+                            .radio_value(
+                                mode,
+                                TuningNoteUpdateMode::ShiftFrets,
+                                "Change notes to match new tune",
+                            )
+                            .changed();
+                        changed |= ui
+                            .radio_value(
+                                mode,
+                                TuningNoteUpdateMode::MapToTuning,
+                                "Map notes to new tuning",
+                            )
+                            .changed();
+                        if changed {
+                            if let Some(err) = tuning_error.as_deref_mut() {
+                                *err = None;
+                            }
+                        }
+                    });
+                }
+            }
         }
         TrackPropTab::Playback => {
             let auto_ch = {

@@ -76,7 +76,7 @@ fn default_horizontal_padding() -> f32 {
     4.5
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserTuningPreset {
     pub name: String,
     pub instrument_kind: InstrumentKind,
@@ -159,6 +159,8 @@ pub struct AppOptions {
     pub midi_import_detect_atrs: bool,
     #[serde(default)]
     pub midi_import_tuning_mode: MidiImportTuningMode,
+    #[serde(default)]
+    pub midi_import_try_user_tunings: bool,
     #[serde(default = "default_true")]
     pub midi_import_detect_non_ringing: bool,
     #[serde(default)]
@@ -268,6 +270,29 @@ pub fn builtin_themes() -> Vec<Theme> {
                 accent: [0x25, 0x63, 0xEB],
             },
         },
+        Theme {
+            name: "Rabit Dark".to_string(),
+            built_in: true,
+            font_normal_size: 13.0,
+            font_small_size: 10.5,
+            horizontal_padding: 4.5,
+            colors: ThemeColors {
+                background: [0x14, 0x13, 0x18],
+                lines: [0x34, 0x2B, 0x38],
+                bar_lines: [0x6E, 0x5A, 0x76],
+                tuning_text: [0xB8, 0xA8, 0xC4],
+                numbers: [0xF4, 0xEF, 0xF7],
+                effects: [0xF4, 0x72, 0xD0],
+                track_effects: [0xEC, 0x48, 0x99],
+                blank_line_text: [0xF9, 0xA8, 0xE8],
+                note_highlight: [0x4A, 0x21, 0x48],
+                chrome_bg: [0x1B, 0x1A, 0x20],
+                chrome_surface: [0x24, 0x22, 0x2B],
+                chrome_border: [0x3B, 0x35, 0x45],
+                chrome_text: [0xF2, 0xEE, 0xF5],
+                accent: [0xE0, 0x28, 0xC0],
+            },
+        },
     ]
 }
 
@@ -296,6 +321,7 @@ impl Default for AppOptions {
             display_toolbar_labels: false,
             midi_import_detect_atrs: true,
             midi_import_tuning_mode: MidiImportTuningMode::Smart,
+            midi_import_try_user_tunings: false,
             midi_import_detect_non_ringing: true,
             midi_import_detect_muted_strings: false,
             midi_import_place_stops: true,

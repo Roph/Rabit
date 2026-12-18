@@ -294,19 +294,17 @@ impl Track {
         }
     }
 
-    /// Returns `(standard_or_midi_label, semitone_offset_from_kind_default)` for TabIt-style tuning rows.
+    /// Returns `(open_note_or_midi_label, tabit_octave_offset)` for TabIt-style tuning rows.
+    /// TabIt shows the actual open-string note name and its octave offset relative to
+    /// standard guitar middle-low octaves (`E2..B2 -> 0`, `C3..B3 -> +1`, `C0 -> -3`, `G10 -> +7`).
     pub fn tuning_display_pair(&self, logical_string: usize) -> (String, i8) {
-        let base_off = self.instrument_kind.default_tuning().get(logical_string).copied().unwrap_or(0);
-        let cur_off = self.tuning.get(logical_string).copied().unwrap_or(0);
-        let rel = cur_off.saturating_sub(base_off);
         let pitch = self.open_string_midi(logical_string).clamp(0, 127) as u8;
         if self.display_midi_notes {
-            (pitch.to_string(), rel)
+            (pitch.to_string(), 0)
         } else {
-            let std_pitch = (OPEN_STRING_TO_MIDI_NOTE.get(logical_string).copied().unwrap_or(0)
-                + base_off as i16)
-                .clamp(0, 127) as u8;
-            (midi_note_name(std_pitch, false).0.to_string(), rel)
+            let name = midi_note_name(pitch, false).0.to_string();
+            let oct_offset = ((i32::from(pitch) / 12) - 3) as i8;
+            (name, oct_offset)
         }
     }
 
