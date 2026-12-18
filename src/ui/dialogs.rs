@@ -1175,7 +1175,7 @@ pub fn render_active_dialog(
                                     ui.horizontal(|ui| {
                                         ui.label("MIDI Output Device:");
                                         let sel_lbl = if draft.preferred_midi_port.is_empty() {
-                                            "(Auto — Default Windows Synth)".to_string()
+                                            "(Auto — Default System MIDI)".to_string()
                                         } else {
                                             draft.preferred_midi_port.clone()
                                         };
@@ -1186,7 +1186,7 @@ pub fn render_active_dialog(
                                                 ui.selectable_value(
                                                     &mut draft.preferred_midi_port,
                                                     String::new(),
-                                                    "(Auto — Default Windows Synth)",
+                                                    "(Auto — Default System MIDI)",
                                                 );
                                                 for p in &ports {
                                                     ui.selectable_value(

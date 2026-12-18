@@ -357,9 +357,22 @@ impl AppOptions {
 
     pub fn app_data_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
-        let base = std::env::var_os("APPDATA").map(PathBuf::from);
-        #[cfg(not(target_os = "windows"))]
-        let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"));
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let base = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"));
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            });
         base.map(|p| p.join("rabit"))
     }
 

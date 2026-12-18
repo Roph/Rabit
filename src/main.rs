@@ -249,8 +249,8 @@ fn main() {
         let mut msg = format!(
             "Rabit could not initialize graphics rendering.\n\n\
              OpenGL (Glow) error:\n{glow_err}\n\n\
-             DirectX / WGPU fallback error:\n{wgpu_err}\n\n\
-             Make sure graphics drivers are installed or Windows DirectX 12 / WARP is available."
+             WGPU fallback error:\n{wgpu_err}\n\n\
+             Make sure graphics drivers are installed (Vulkan / Metal / DirectX 12)."
         );
         if let Some(log_path) = write_error_log(&msg) {
             msg.push_str(&format!("\n\nDetails saved to:\n{}", log_path.display()));
