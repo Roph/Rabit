@@ -486,7 +486,7 @@
 <body>
 
 <div class="mobile-bar">
-  <strong>Rabit v1.2.1 User Guide</strong>
+  <strong>Rabit v1.2.2 User Guide</strong>
   <button class="theme-btn" type="button" id="menuToggle">Sections</button>
 </div>
 
@@ -497,7 +497,7 @@
         <div class="brand-badge">R</div>
         <div>
           <h1>Rabit User Guide</h1>
-          <small>v1.2.1 &middot; Tablature &amp; MIDI</small>
+          <small>v1.2.2 &middot; Tablature &amp; MIDI</small>
         </div>
       </div>
       <button class="theme-btn" type="button" id="themeToggle" title="Toggle Light/Dark Mode">Theme</button>
@@ -590,7 +590,11 @@
       <h2>2. Workspace, Toolbar &amp; Multi-Tab UI</h2>
 
       <h3>Studio Toolbar &amp; Status Bar</h3>
-      <p>Directly below the menu bar sits a single-row icon toolbar covering everyday song and transport actions. Enable <strong>Display toolbar icon labels</strong> in <strong>Options &rarr; General</strong> to expand the toolbar slightly and display compact labels (<em>New, Open, Save, Info, Cut, Copy, Paste, Undo, Redo, Play, Play All, Stop, Preview, Tempo, Met., Return, Repeat</em>) beneath every button:</p>
+      <p>Directly below the menu bar sits a toolbar covering everyday song and transport actions. Under <strong>Options &rarr; General</strong>, choose between two layouts under <strong>Display Toolbar as</strong>:</p>
+      <ul>
+        <li><strong>Original TabIt:</strong> The classic compact single-row toolbar, with an optional indented <strong>With icon labels</strong> checkbox to show text labels beneath each button.</li>
+        <li><strong>Modern Rabit:</strong> A taller, centered transport layout with theme-accented playback controls, hover-fading labels on the left icon cluster (zero layout shift), a direct-cycle <strong>Preview</strong> button (<em>Off &rarr; Track &rarr; All</em>), a two-tier <strong>Repeat</strong> / <strong>Return</strong> toggle stack, and a recessed live timing &amp; BPM pill on the right. Clicking the <strong>BPM</strong> number opens <em>Tempo &amp; Tap Tempo</em>; clicking <strong>Cur &#8644;</strong> / <strong>Song &#8644;</strong> switches between current and song tempo. On narrow windows, <em>Cut/Copy/Paste</em> hides first, followed by <em>New/Open/Save</em>.</li>
+      </ul>
       <table>
         <thead>
           <tr><th>Control</th><th>Purpose</th></tr>
@@ -599,10 +603,10 @@
           <tr><td><strong>New / Open / Save</strong></td><td>Create a blank song (<kbd>Ctrl</kbd>+<kbd>N</kbd>), open a <code>.tbt</code> file (<kbd>Ctrl</kbd>+<kbd>O</kbd>), or save (<kbd>Ctrl</kbd>+<kbd>S</kbd>).</td></tr>
           <tr><td><strong>Title &amp; Comments</strong></td><td>Edit song Title, Artist, Album, Transcribed By, and multiline Comments.</td></tr>
           <tr><td><strong>Cut / Copy / Paste / Undo / Redo</strong></td><td>Standard clipboard and history actions; buttons dim automatically when nothing is available.</td></tr>
-          <tr><td><strong>Play / Play All / Stop</strong></td><td>Start playback on the active track (<kbd>F5</kbd>), all tracks (<kbd>F6</kbd>), or stop (<kbd>F8</kbd>).</td></tr>
-          <tr><td><strong>Preview While Editing (Ear)</strong></td><td>Choose whether typing notes triggers live audio preview: <em>Off</em>, <em>Current Track</em>, or <em>All Tracks</em>.</td></tr>
-          <tr><td><strong>Tempo (BPM) Button</strong></td><td>Displays the <strong>current tempo</strong> at the cursor or playhead by default. Left-click to open the Tempo &amp; Tap Tempo dialog; <strong>right-click</strong> to toggle between showing the <em>current tempo</em> and the song's <em>original starting tempo</em>.</td></tr>
-          <tr><td><strong>Metronome / Rewind / Play Repeats</strong></td><td>Toggle audible playback clicks, cursor rewind on stop, and whether repeats are played (lit) or ignored (unlit).</td></tr>
+          <tr><td><strong>Play / Play All / Stop</strong></td><td>Start playback on the active track (<kbd>F5</kbd>), all tracks (<kbd>F6</kbd>), or stop (<kbd>F8</kbd>). In <em>Modern Rabit</em> mode, playback controls use your theme's accent color and Stop lights up red during playback.</td></tr>
+          <tr><td><strong>Preview While Editing</strong></td><td>Choose whether typing notes triggers live audio preview: <em>Off</em>, <em>Track</em> (current track), or <em>All</em> (all tracks).</td></tr>
+          <tr><td><strong>Tempo (BPM) &amp; Timing</strong></td><td>Displays live Bar &amp; <code>MM:SS</code> time and tempo. In <em>Original TabIt</em> mode, left-click Tempo for <em>Tempo &amp; Tap Tempo</em> and right-click to switch between current and song tempo. In <em>Modern Rabit</em> mode, click the time readout for <em>Time at Cursor</em>, click the BPM number for <em>Tempo &amp; Tap Tempo</em>, and click <strong>Cur &#8644;</strong> / <strong>Song &#8644;</strong> to toggle tempo display.</td></tr>
+          <tr><td><strong>Metronome / Return / Repeat</strong></td><td>Toggle audible playback clicks, cursor rewind on stop, and whether repeats are played (lit) or ignored (unlit).</td></tr>
         </tbody>
       </table>
       <p>
@@ -887,7 +891,7 @@
         <tbody>
           <tr>
             <td><strong>General</strong></td>
-            <td>Quick <strong>Help</strong> button (opens the in-app Keyboard Shortcuts &amp; Effects Guide), scrolling rules (bar-at-a-time vs smooth, vertical vs horizontal mouse wheel), <strong>Display toolbar icon labels</strong>, fret transparency, tuning gutter visibility, playback cursor &amp; note highlight toggles, and <code>.tbt</code> debug dumping.</td>
+            <td>Quick <strong>Help</strong> button (opens the in-app Keyboard Shortcuts &amp; Effects Guide), scrolling rules (bar-at-a-time vs smooth, vertical vs horizontal mouse wheel), <strong>Display Toolbar as</strong> (<em>Original TabIt</em> with optional <em>With icon labels</em>, or <em>Modern Rabit</em>), fret transparency, tuning gutter visibility, playback cursor &amp; note highlight toggles, and <code>.tbt</code> debug dumping.</td>
           </tr>
           <tr>
             <td><strong>Colors &amp; Themes</strong></td>

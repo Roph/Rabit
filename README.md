@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Roph/Rabit/refs/heads/main/assets/logo.png" width="280px" alt="Rabit Logo" />
 </p>
 
-# Rabit v1.2.1 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
+# Rabit v1.2.2 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
 
 **Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import with auto string/fret placement, and a tabbed UI.
 

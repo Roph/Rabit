@@ -1692,9 +1692,26 @@ pub fn render_active_dialog(
                                         &mut draft.rewind_on_stop,
                                         "Rewind cursor when stopping playback",
                                     );
-                                    ui.checkbox(
-                                        &mut draft.display_toolbar_labels,
-                                        "Display toolbar icon labels",
+                                    ui.add_space(4.0);
+                                    ui.strong("Display Toolbar as:");
+                                    ui.radio_value(
+                                        &mut draft.modern_toolbar,
+                                        false,
+                                        "Original TabIt",
+                                    );
+                                    ui.indent("opt_orig_toolbar_labels", |ui| {
+                                        ui.add_enabled(
+                                            !draft.modern_toolbar,
+                                            egui::Checkbox::new(
+                                                &mut draft.display_toolbar_labels,
+                                                "With icon labels",
+                                            ),
+                                        );
+                                    });
+                                    ui.radio_value(
+                                        &mut draft.modern_toolbar,
+                                        true,
+                                        "Modern Rabit",
                                     );
                                     ui.separator();
                                     ui.checkbox(

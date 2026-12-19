@@ -3,7 +3,7 @@ pub mod dialogs;
 
 use crate::editor::{EditorState, FadeShape, MidiExistingPlacement, PastePrep, PlayWhileEditingMode};
 use crate::ipc::{bring_app_to_foreground, IpcCommand, IpcPrimaryHandle};
-use crate::midi::{MidiEngine, RSYNTH_PIPE_PORT_NAME};
+use crate::midi::{MidiEngine, PlaybackShared, RSYNTH_PIPE_PORT_NAME};
 use crate::midi2tab::{
     convert_smf_to_song, inspect_smf_tracks, ConversionStatus, MidiImportSettings, MAX_RABIT_TRACKS,
 };
@@ -97,7 +97,9 @@ pub struct RabitApp {
     last_theme_name: String,
     last_window_title: String,
     status_time_cache: Option<((u64, u64, u64, bool, u16), (u64, u64, u16))>,
+    live_time_cache: Option<((u64, u64, usize, bool), u64)>,
     toolbar_show_initial_tempo: bool,
+    last_modern_toolbar: bool,
     playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
     playback_start_pos: Option<(usize, usize)>,
@@ -140,7 +142,9 @@ impl RabitApp {
             last_theme_name: options.active_theme_name.clone(),
             last_window_title: String::new(),
             status_time_cache: None,
+            live_time_cache: None,
             toolbar_show_initial_tempo: false,
+            last_modern_toolbar: options.modern_toolbar,
             playback_tab_id: None,
             playback_mode_all: None,
             playback_start_pos: None,
@@ -207,6 +211,28 @@ impl RabitApp {
         let vals = (cur_ms, dur_ms, tempo);
         self.status_time_cache = Some((key, vals));
         vals
+    }
+
+    fn cached_playback_time_ms(&mut self, plain_space: usize) -> u64 {
+        let doc = &self.tabs[self.active_tab];
+        let tab_id = doc.id;
+        let ed = &doc.editor;
+        let key = (
+            tab_id,
+            ed.song_revision,
+            plain_space,
+            ed.ignore_repeats_on_playback,
+        );
+        if let Some((cached_key, ms)) = self.live_time_cache {
+            if cached_key == key {
+                return ms;
+            }
+        }
+        let ms = ed
+            .song
+            .time_at_cursor_ms(plain_space as f64, ed.ignore_repeats_on_playback);
+        self.live_time_cache = Some((key, ms));
+        ms
     }
 
     fn normalize_path_key(path: &Path) -> String {
@@ -2579,11 +2605,29 @@ impl eframe::App for RabitApp {
                 );
             });
 
-        // Studio Toolbar (compact icon-only or labeled when enabled in General options)
+        // Studio Toolbar (Original TabIt or Modern Rabit)
+        if self.options.modern_toolbar != self.last_modern_toolbar {
+            ctx.memory_mut(|mem| mem.close_popup());
+            self.last_modern_toolbar = self.options.modern_toolbar;
+        }
         let show_labels = self.options.display_toolbar_labels;
         let btn_h = if show_labels { 38.0 } else { 24.0 };
         let lbl_opt = |s: &'static str| show_labels.then_some(s);
         let accent_fg = ThemeColors::contrast_fg(colors.accent);
+        if self.options.modern_toolbar {
+            self.render_modern_toolbar(
+                ctx,
+                &playback,
+                bg_chrome,
+                surface,
+                border_c,
+                accent_c,
+                accent_fg,
+                text_fg,
+                icon_fg,
+                disabled_fg,
+            );
+        } else {
         egui::TopBottomPanel::top("rabit_toolbar")
             .frame(
                 egui::Frame::new()
@@ -3200,6 +3244,7 @@ impl eframe::App for RabitApp {
                     }
                 });
             });
+        }
 
         // Second top row: smoothly animated Multi-Tab Bar (only visible when tabs.len() > 1)
         self.render_tab_bar(
@@ -3617,6 +3662,869 @@ fn handle_borderless_window_resize(ctx: &Context, is_maximized: bool) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
         }
     }
+}
+
+impl RabitApp {
+    #[allow(clippy::too_many_arguments)]
+    fn render_modern_toolbar(
+        &mut self,
+        ctx: &Context,
+        playback: &PlaybackShared,
+        bg_chrome: Color32,
+        surface: Color32,
+        border_c: Color32,
+        accent_c: Color32,
+        accent_fg: Color32,
+        text_fg: Color32,
+        icon_fg: Color32,
+        disabled_fg: Color32,
+    ) {
+        let active_is_playing =
+            playback.is_playing && Some(self.current_doc().id) == self.playback_tab_id;
+        let play_all_active = active_is_playing && self.playback_mode_all == Some(true);
+        let play_track_active = active_is_playing && self.playback_mode_all == Some(false);
+
+        let (cursor_time_ms, dur_time_ms, cursor_bpm) = self.cached_cursor_timing();
+        let (disp_bar, cur_time_ms, cur_bpm_f64) = if active_is_playing {
+            let live_ms = self.cached_playback_time_ms(playback.current_plain_space);
+            (
+                playback.current_bar.max(1),
+                live_ms,
+                f64::from(playback.current_bpm.clamp(30, 500)),
+            )
+        } else {
+            let ed = self.current_editor();
+            let exact_plain = ed
+                .current_track()
+                .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+            let plain = (exact_plain + 1e-6).floor() as usize;
+            let bar = ed.song.bar_number_for_plain(plain);
+            let bpm_val = if plain == 0 {
+                ed.song.effective_initial_bpm()
+            } else {
+                f64::from(cursor_bpm.clamp(30, 500))
+            };
+            (bar, cursor_time_ms, bpm_val)
+        };
+        let init_bpm_f64 = self.current_editor().song.effective_initial_bpm();
+        let disp_bpm_f64 = if self.toolbar_show_initial_tempo {
+            init_bpm_f64
+        } else {
+            cur_bpm_f64
+        };
+        let disp_bpm_u16 = disp_bpm_f64.round().clamp(30.0, 500.0) as u16;
+        let can_copy = self.current_editor().has_copyable_content();
+        let can_paste = self.current_editor().has_valid_clipboard();
+        let can_undo = !self.current_editor().undo_stack.is_empty();
+        let can_redo = !self.current_editor().redo_stack.is_empty();
+        let preview_mode = self.current_editor().play_while_editing;
+        let play_repeats = !self.current_editor().ignore_repeats_on_playback;
+        let rewind_on = self.options.rewind_on_stop;
+        let metro_on = self.options.metronome_enabled;
+        let show_initial = self.toolbar_show_initial_tempo;
+
+        let bar_h = 54.0_f32;
+        let btn_w = 36.0_f32;
+        let btn_gap = 2.0_f32;
+        let sep_w = 13.0_f32;
+        let file_w = 3.0 * btn_w + 2.0 * btn_gap;
+        let clip_w = 3.0 * btn_w + 2.0 * btn_gap;
+        let hist_w = 2.0 * btn_w + btn_gap;
+        let info_w = btn_w;
+        let full_left_w = file_w + sep_w + clip_w + sep_w + hist_w + sep_w + info_w;
+        let no_clip_left_w = file_w + sep_w + hist_w + sep_w + info_w;
+        let min_left_w = hist_w + sep_w + info_w;
+
+        let center_w = 46.0 + 10.0 + 48.0 + 8.0 + 36.0 + 8.0 + 36.0 + 10.0 + 84.0;
+        let time_zone_w = 176.0_f32;
+        let right_pill_w = time_zone_w + 92.0;
+        let right_w = right_pill_w + 8.0 + 36.0;
+        let min_gap = 14.0_f32;
+
+        egui::TopBottomPanel::top("rabit_toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(bg_chrome)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                let avail_w = ui.available_width().max(center_w);
+                let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, bar_h), Sense::hover());
+                let painter = ui.painter().clone();
+
+                // Sacrifice order on narrow windows: Cut/Copy/Paste first, then New/Open/Save.
+                let show_clip = full_left_w + min_gap + center_w + min_gap + right_w <= avail_w;
+                let show_file =
+                    show_clip || no_clip_left_w + min_gap + center_w + min_gap + right_w <= avail_w;
+                let show_left_min =
+                    show_file || min_left_w + min_gap + center_w + min_gap + right_w <= avail_w;
+                let left_w = if show_clip {
+                    full_left_w
+                } else if show_file {
+                    no_clip_left_w
+                } else if show_left_min {
+                    min_left_w
+                } else {
+                    0.0
+                };
+
+                let right_x = (row_rect.right() - right_w).max(row_rect.left());
+                let left_end = row_rect.left() + left_w;
+                let ideal_center_x = row_rect.center().x - center_w * 0.5;
+                let min_center_x = left_end + if show_left_min { min_gap } else { 0.0 };
+                let max_center_x = (right_x - center_w - min_gap).max(min_center_x);
+                let center_x = ideal_center_x.clamp(min_center_x, max_center_x);
+
+                // Smooth hover-fade labels for the left icon cluster (fixed slot size, zero jitter).
+                let left_zone = Rect::from_min_max(
+                    row_rect.left_top(),
+                    Pos2::new(left_end, row_rect.bottom()),
+                );
+                let left_hovered = show_left_min
+                    && ctx
+                        .pointer_hover_pos()
+                        .is_some_and(|p| left_zone.contains(p));
+                let label_t = ctx.animate_bool_with_time(
+                    ui.make_persistent_id("modern_tb_left_labels"),
+                    left_hovered,
+                    0.16,
+                );
+
+                let draw_sep = |x: f32| {
+                    let sx = x + sep_w * 0.5;
+                    painter.line_segment(
+                        [
+                            Pos2::new(sx, row_rect.top() + 14.0),
+                            Pos2::new(sx, row_rect.bottom() - 14.0),
+                        ],
+                        Stroke::new(1.0_f32, border_c),
+                    );
+                };
+
+                let mut lx = row_rect.left();
+                let open_tint = Color32::from_rgb(0xEB, 0xE6, 0xA9);
+                let save_tint = Color32::from_rgb(0x54, 0x54, 0xE9);
+
+                // --- Left Group ---
+                if show_file {
+                    let r_new = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_new,
+                        "new",
+                        "New",
+                        label_t,
+                        true,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "New Song (Ctrl+N)",
+                        |p, c, _| {
+                            p.text(c, Align2::CENTER_CENTER, icon::FILE_PLUS, FontId::proportional(18.0), icon_fg);
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.dialog = ActiveDialog::NewSong {
+                            spaces_per_bar: 16,
+                            num_bars: 8,
+                            tempo: 120,
+                        };
+                    }
+                    lx += btn_w + btn_gap;
+
+                    let r_open = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_open,
+                        "open",
+                        "Open",
+                        label_t,
+                        true,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Open .tbt (Ctrl+O)",
+                        |p, c, _| {
+                            paint_duotone_icon(p, c, icon::FOLDER_OPEN, 18.0, open_tint, true);
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.open_tbt_dialog();
+                    }
+                    lx += btn_w + btn_gap;
+
+                    let r_save = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_save,
+                        "save",
+                        "Save",
+                        label_t,
+                        true,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Save .tbt (Ctrl+S)",
+                        |p, c, _| {
+                            paint_duotone_icon(p, c, icon::FLOPPY_DISK, 18.0, save_tint, false);
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.save_tbt(false);
+                    }
+                    lx += btn_w;
+                    draw_sep(lx);
+                    lx += sep_w;
+                }
+
+                if show_clip {
+                    let r_cut = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_cut,
+                        "cut",
+                        "Cut",
+                        label_t,
+                        can_copy,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Cut (Ctrl+X)",
+                        |p, c, en| {
+                            p.text(
+                                c,
+                                Align2::CENTER_CENTER,
+                                icon::SCISSORS,
+                                FontId::proportional(18.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.current_editor_mut().copy(true);
+                    }
+                    lx += btn_w + btn_gap;
+
+                    let r_copy = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_copy,
+                        "copy",
+                        "Copy",
+                        label_t,
+                        can_copy,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Copy (Ctrl+C)",
+                        |p, c, en| {
+                            p.text(
+                                c,
+                                Align2::CENTER_CENTER,
+                                icon::COPY,
+                                FontId::proportional(18.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.current_editor_mut().copy(false);
+                    }
+                    lx += btn_w + btn_gap;
+
+                    let r_paste = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_paste,
+                        "paste",
+                        "Paste",
+                        label_t,
+                        can_paste,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Paste (Ctrl+V)",
+                        |p, c, en| {
+                            p.text(
+                                c,
+                                Align2::CENTER_CENTER,
+                                icon::CLIPBOARD,
+                                FontId::proportional(18.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.trigger_paste();
+                    }
+                    lx += btn_w;
+                    draw_sep(lx);
+                    lx += sep_w;
+                }
+
+                if show_left_min {
+                    let r_undo = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_undo,
+                        "undo",
+                        "Undo",
+                        label_t,
+                        can_undo,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Undo (Ctrl+Z)",
+                        |p, c, en| {
+                            p.text(
+                                c,
+                                Align2::CENTER_CENTER,
+                                icon::ARROW_COUNTER_CLOCKWISE,
+                                FontId::proportional(18.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.current_editor_mut().undo();
+                    }
+                    lx += btn_w + btn_gap;
+
+                    let r_redo = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_redo,
+                        "redo",
+                        "Redo",
+                        label_t,
+                        can_redo,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Redo (Ctrl+Y)",
+                        |p, c, en| {
+                            p.text(
+                                c,
+                                Align2::CENTER_CENTER,
+                                icon::ARROW_CLOCKWISE,
+                                FontId::proportional(18.0),
+                                if en { icon_fg } else { disabled_fg },
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.current_editor_mut().redo();
+                    }
+                    lx += btn_w;
+                    draw_sep(lx);
+                    lx += sep_w;
+
+                    let r_info = Rect::from_min_size(Pos2::new(lx, row_rect.top()), Vec2::new(btn_w, bar_h));
+                    if modern_tb_icon_btn(
+                        ui,
+                        r_info,
+                        "info",
+                        "Info",
+                        label_t,
+                        true,
+                        surface,
+                        text_fg,
+                        disabled_fg,
+                        "Title & Song Information...",
+                        |p, c, _| {
+                            p.text(c, Align2::CENTER_CENTER, icon::INFO, FontId::proportional(18.0), icon_fg);
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.open_title_comments_dialog();
+                    }
+                }
+
+                // --- Center Group (Playback) ---
+                let cy = row_rect.center().y;
+                let mut cx = center_x;
+
+                // Preview cycle button (Off -> Track -> All -> Off)
+                let preview_rect = Rect::from_center_size(Pos2::new(cx + 23.0, cy), Vec2::new(46.0, 48.0));
+                let preview_resp = ui
+                    .interact(preview_rect, ui.make_persistent_id("modern_tb_preview"), Sense::click())
+                    .on_hover_text(match preview_mode {
+                        PlayWhileEditingMode::Off => "Preview While Editing: Off (click to cycle)",
+                        PlayWhileEditingMode::CurrentTrack => {
+                            "Preview While Editing: Track (click to cycle)"
+                        }
+                        PlayWhileEditingMode::AllTracks => {
+                            "Preview While Editing: All Tracks (click to cycle)"
+                        }
+                    });
+                let (prev_lbl, prev_on) = match preview_mode {
+                    PlayWhileEditingMode::Off => ("Off", false),
+                    PlayWhileEditingMode::CurrentTrack => ("Track", true),
+                    PlayWhileEditingMode::AllTracks => ("All", true),
+                };
+                if preview_resp.hovered() {
+                    painter.rect_filled(preview_rect, CornerRadius::same(8), surface);
+                }
+                let prev_col = if prev_on { accent_c } else { icon_fg };
+                painter.text(
+                    Pos2::new(preview_rect.center().x, preview_rect.center().y - 8.0),
+                    Align2::CENTER_CENTER,
+                    icon::HEADPHONES,
+                    FontId::proportional(18.0),
+                    prev_col,
+                );
+                painter.text(
+                    Pos2::new(preview_rect.center().x, preview_rect.bottom() - 10.0),
+                    Align2::CENTER_CENTER,
+                    prev_lbl,
+                    FontId::proportional(10.5),
+                    if prev_on { text_fg } else { disabled_fg },
+                );
+                if preview_resp.clicked() {
+                    let ed = self.current_editor_mut();
+                    ed.play_while_editing = match ed.play_while_editing {
+                        PlayWhileEditingMode::Off => PlayWhileEditingMode::CurrentTrack,
+                        PlayWhileEditingMode::CurrentTrack => PlayWhileEditingMode::AllTracks,
+                        PlayWhileEditingMode::AllTracks => PlayWhileEditingMode::Off,
+                    };
+                }
+                cx += 46.0 + 10.0;
+
+                // Large Play All circular button
+                let play_all_d = 48.0_f32;
+                let play_all_c = Pos2::new(cx + play_all_d * 0.5, cy);
+                let play_all_rect = Rect::from_center_size(play_all_c, Vec2::splat(play_all_d));
+                let play_all_resp = ui
+                    .interact(play_all_rect, ui.make_persistent_id("modern_tb_play_all"), Sense::click())
+                    .on_hover_text("Play All Tracks (F6)");
+                let pa_fill = if play_all_resp.hovered() || play_all_resp.is_pointer_button_down_on() {
+                    Color32::from_rgb(
+                        accent_c.r().saturating_add(18),
+                        accent_c.g().saturating_add(18),
+                        accent_c.b().saturating_add(18),
+                    )
+                } else {
+                    accent_c
+                };
+                if play_all_active {
+                    painter.circle_stroke(
+                        play_all_c,
+                        play_all_d * 0.5 + 2.0,
+                        Stroke::new(
+                            1.5_f32,
+                            Color32::from_rgba_unmultiplied(accent_c.r(), accent_c.g(), accent_c.b(), 140),
+                        ),
+                    );
+                }
+                painter.circle_filled(play_all_c, play_all_d * 0.5, pa_fill);
+                painter.text(
+                    Pos2::new(play_all_c.x - 4.5, play_all_c.y),
+                    Align2::CENTER_CENTER,
+                    icon::PLAY,
+                    FontId::proportional(15.0),
+                    accent_fg,
+                );
+                painter.text(
+                    Pos2::new(play_all_c.x + 4.5, play_all_c.y),
+                    Align2::CENTER_CENTER,
+                    icon::PLAY,
+                    FontId::proportional(15.0),
+                    accent_fg,
+                );
+                if play_all_resp.clicked() {
+                    self.start_play(false);
+                }
+                cx += play_all_d + 8.0;
+
+                // Smaller Play Current Track circular button
+                let sub_d = 36.0_f32;
+                let play_tr_c = Pos2::new(cx + sub_d * 0.5, cy);
+                let play_tr_rect = Rect::from_center_size(play_tr_c, Vec2::splat(sub_d));
+                let play_tr_resp = ui
+                    .interact(play_tr_rect, ui.make_persistent_id("modern_tb_play_track"), Sense::click())
+                    .on_hover_text("Play Current Track (F5)");
+                let pt_fill = if play_track_active {
+                    accent_c
+                } else if play_tr_resp.hovered() {
+                    Color32::from_rgb(
+                        surface.r().saturating_add(18),
+                        surface.g().saturating_add(18),
+                        surface.b().saturating_add(18),
+                    )
+                } else {
+                    surface
+                };
+                painter.circle_filled(play_tr_c, sub_d * 0.5, pt_fill);
+                if play_track_active {
+                    painter.circle_stroke(
+                        play_tr_c,
+                        sub_d * 0.5 + 1.5,
+                        Stroke::new(
+                            1.2_f32,
+                            Color32::from_rgba_unmultiplied(accent_c.r(), accent_c.g(), accent_c.b(), 140),
+                        ),
+                    );
+                }
+                painter.text(
+                    Pos2::new(play_tr_c.x + 1.0, play_tr_c.y),
+                    Align2::CENTER_CENTER,
+                    icon::PLAY,
+                    FontId::proportional(15.0),
+                    if play_track_active { accent_fg } else { icon_fg },
+                );
+                if play_tr_resp.clicked() {
+                    self.start_play(true);
+                }
+                cx += sub_d + 8.0;
+
+                // Stop circular button (lights up red during playback)
+                let red_stop = Color32::from_rgb(0xEF, 0x44, 0x44);
+                let stop_c = Pos2::new(cx + sub_d * 0.5, cy);
+                let stop_rect = Rect::from_center_size(stop_c, Vec2::splat(sub_d));
+                let stop_sense = if playback.is_playing {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let stop_resp = ui
+                    .interact(stop_rect, ui.make_persistent_id("modern_tb_stop"), stop_sense)
+                    .on_hover_text("Stop Playback (F8)");
+                let stop_fill = if playback.is_playing {
+                    if stop_resp.hovered() {
+                        Color32::from_rgb(0xF8, 0x71, 0x71)
+                    } else {
+                        red_stop
+                    }
+                } else {
+                    surface
+                };
+                painter.circle_filled(stop_c, sub_d * 0.5, stop_fill);
+                painter.text(
+                    stop_c,
+                    Align2::CENTER_CENTER,
+                    icon::STOP,
+                    FontId::proportional(15.0),
+                    if playback.is_playing { Color32::WHITE } else { disabled_fg },
+                );
+                if stop_resp.clicked() {
+                    self.stop_playback_now(true);
+                }
+                cx += sub_d + 10.0;
+
+                // Two-tier Repeat / Return toggles
+                let stack_w = 84.0_f32;
+                let pill_h = 22.0_f32;
+                let rep_rect = Rect::from_min_size(
+                    Pos2::new(cx, cy - pill_h - 2.0),
+                    Vec2::new(stack_w, pill_h),
+                );
+                if modern_tb_pill_toggle(
+                    ui,
+                    rep_rect,
+                    "modern_tb_repeat",
+                    icon::ARROWS_COUNTER_CLOCKWISE,
+                    "Repeat",
+                    play_repeats,
+                    surface,
+                    accent_c,
+                    text_fg,
+                    icon_fg,
+                    disabled_fg,
+                    if play_repeats {
+                        "Playing repeats (click to ignore)"
+                    } else {
+                        "Ignoring repeats (click to play)"
+                    },
+                )
+                .clicked()
+                {
+                    let ed = self.current_editor_mut();
+                    ed.ignore_repeats_on_playback = !ed.ignore_repeats_on_playback;
+                }
+
+                let ret_rect = Rect::from_min_size(
+                    Pos2::new(cx, cy + 2.0),
+                    Vec2::new(stack_w, pill_h),
+                );
+                if modern_tb_pill_toggle(
+                    ui,
+                    ret_rect,
+                    "modern_tb_return",
+                    icon::SKIP_BACK,
+                    "Return",
+                    rewind_on,
+                    surface,
+                    accent_c,
+                    text_fg,
+                    icon_fg,
+                    disabled_fg,
+                    if rewind_on {
+                        "Rewind on Stop: On (cursor returns to playback start)"
+                    } else {
+                        "Rewind on Stop: Off (cursor stays at stopped position)"
+                    },
+                )
+                .clicked()
+                {
+                    self.options.rewind_on_stop = !self.options.rewind_on_stop;
+                    self.options.save();
+                }
+
+                // --- Right Group (Timing Pill + Metronome) ---
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(right_x + right_pill_w * 0.5, cy),
+                    Vec2::new(right_pill_w, 44.0),
+                );
+                let pill_bg = Color32::from_rgb(
+                    bg_chrome.r().saturating_sub(14),
+                    bg_chrome.g().saturating_sub(14),
+                    bg_chrome.b().saturating_sub(14),
+                );
+                painter.rect_filled(pill_rect, CornerRadius::same(8), pill_bg);
+                painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, border_c),
+                    StrokeKind::Inside,
+                );
+
+                let div_x = pill_rect.left() + time_zone_w;
+                painter.line_segment(
+                    [
+                        Pos2::new(div_x, pill_rect.top() + 8.0),
+                        Pos2::new(div_x, pill_rect.bottom() - 8.0),
+                    ],
+                    Stroke::new(1.0_f32, border_c),
+                );
+
+                // Bar & Time (clickable -> Time at Cursor)
+                let time_zone = Rect::from_min_max(pill_rect.left_top(), Pos2::new(div_x, pill_rect.bottom()));
+                let time_resp = ui
+                    .interact(time_zone, ui.make_persistent_id("modern_tb_time"), Sense::click())
+                    .on_hover_text("Time at Cursor / Song Duration (click for details, Ctrl+#)");
+                let time_str = format!(
+                    "Bar {}  {} / {}",
+                    disp_bar,
+                    fmt_mmss(cur_time_ms),
+                    fmt_mmss(dur_time_ms),
+                );
+                painter.text(
+                    time_zone.center(),
+                    Align2::CENTER_CENTER,
+                    time_str,
+                    FontId::monospace(11.0),
+                    if time_resp.hovered() { accent_c } else { text_fg },
+                );
+                if time_resp.clicked() {
+                    self.dialog = ActiveDialog::TimeAtCursor;
+                }
+
+                // BPM number (top half -> opens Tempo dialog)
+                let bpm_top = Rect::from_min_max(
+                    Pos2::new(div_x + 2.0, pill_rect.top() + 2.0),
+                    Pos2::new(pill_rect.right() - 2.0, pill_rect.center().y + 1.0),
+                );
+                let bpm_resp = ui
+                    .interact(bpm_top, ui.make_persistent_id("modern_tb_bpm_val"), Sense::click())
+                    .on_hover_text(format!(
+                        "{} Tempo: {} BPM\nClick to open Tempo & Tap Tempo...",
+                        if show_initial { "Song" } else { "Current" },
+                        fmt_bpm_display(disp_bpm_f64),
+                    ));
+                let bpm_text = format!("{} BPM", fmt_bpm_display(disp_bpm_f64));
+                painter.text(
+                    Pos2::new(bpm_top.center().x, bpm_top.center().y + 1.0),
+                    Align2::CENTER_CENTER,
+                    bpm_text,
+                    FontId::monospace(12.0),
+                    if bpm_resp.hovered() { accent_c } else { text_fg },
+                );
+                if bpm_resp.clicked() {
+                    let at_song_start = self.current_editor().cursor.space_idx == 0;
+                    self.dialog = ActiveDialog::Tempo {
+                        bpm: disp_bpm_u16,
+                        apply_initial: show_initial || at_song_start,
+                        last_tap: None,
+                        tap_intervals: Vec::new(),
+                    };
+                }
+
+                // Cur / Song toggle (bottom half -> toggles toolbar_show_initial_tempo)
+                let bpm_bot = Rect::from_min_max(
+                    Pos2::new(div_x + 2.0, pill_rect.center().y + 1.0),
+                    Pos2::new(pill_rect.right() - 2.0, pill_rect.bottom() - 2.0),
+                );
+                let mode_resp = ui
+                    .interact(bpm_bot, ui.make_persistent_id("modern_tb_bpm_mode"), Sense::click())
+                    .on_hover_text("Click to switch between Current and Song tempo");
+                let mode_col = if mode_resp.hovered() { text_fg } else { disabled_fg };
+                let mode_lbl = if show_initial { "Song" } else { "Cur" };
+                painter.text(
+                    Pos2::new(bpm_bot.center().x - 7.0, bpm_bot.center().y - 1.0),
+                    Align2::CENTER_CENTER,
+                    mode_lbl,
+                    FontId::proportional(10.5),
+                    mode_col,
+                );
+                paint_swap_arrows(
+                    &painter,
+                    Pos2::new(bpm_bot.center().x + 16.0, bpm_bot.center().y - 1.0),
+                    mode_col,
+                );
+                if mode_resp.clicked() {
+                    self.toolbar_show_initial_tempo = !self.toolbar_show_initial_tempo;
+                }
+
+                // Metronome toggle
+                let metro_rect = Rect::from_center_size(
+                    Pos2::new(right_x + right_pill_w + 8.0 + 18.0, cy),
+                    Vec2::splat(36.0),
+                );
+                let metro_resp = ui
+                    .interact(metro_rect, ui.make_persistent_id("modern_tb_metro"), Sense::click())
+                    .on_hover_text(if metro_on {
+                        "Metronome: On (click to mute)"
+                    } else {
+                        "Metronome: Off (click to enable)"
+                    });
+                let metro_fill = if metro_on {
+                    accent_c
+                } else if metro_resp.hovered() {
+                    surface
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if metro_fill != Color32::TRANSPARENT {
+                    painter.rect_filled(metro_rect, CornerRadius::same(8), metro_fill);
+                }
+                painter.text(
+                    metro_rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon::METRONOME,
+                    FontId::proportional(18.0),
+                    if metro_on { accent_fg } else { icon_fg },
+                );
+                if metro_resp.clicked() {
+                    self.toggle_metronome();
+                }
+            });
+    }
+}
+
+fn fmt_bpm_display(bpm: f64) -> String {
+    let rounded = bpm.round();
+    if (bpm - rounded).abs() < 0.005 {
+        format!("{:.0}", rounded)
+    } else {
+        let s = format!("{bpm:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modern_tb_icon_btn(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_key: &str,
+    label: &str,
+    label_t: f32,
+    enabled: bool,
+    surface: Color32,
+    text_fg: Color32,
+    disabled_fg: Color32,
+    tooltip: &str,
+    paint_glyph: impl FnOnce(&egui::Painter, Pos2, bool),
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui
+        .interact(rect, ui.make_persistent_id(("modern_tb_btn", id_key)), sense)
+        .on_hover_text(tooltip);
+    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        let fill_rect = rect.shrink2(Vec2::new(0.0, 4.0));
+        ui.painter()
+            .rect_filled(fill_rect, CornerRadius::same(6), surface);
+    }
+    let icon_center = Pos2::new(rect.center().x, rect.center().y - 5.5 * label_t);
+    paint_glyph(ui.painter(), icon_center, enabled);
+    if label_t > 0.02 {
+        let base_c = if enabled { text_fg } else { disabled_fg };
+        let col = Color32::from_rgba_unmultiplied(
+            base_c.r(),
+            base_c.g(),
+            base_c.b(),
+            (label_t * 225.0).clamp(0.0, 255.0) as u8,
+        );
+        ui.painter().text(
+            Pos2::new(rect.center().x, rect.bottom() - 8.5),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(9.5),
+            col,
+        );
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modern_tb_pill_toggle(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_key: &str,
+    glyph: &str,
+    label: &str,
+    active: bool,
+    surface: Color32,
+    accent_c: Color32,
+    text_fg: Color32,
+    icon_fg: Color32,
+    disabled_fg: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = ui
+        .interact(rect, ui.make_persistent_id(id_key), Sense::click())
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), surface);
+    }
+    let glyph_fg = if active { accent_c } else { icon_fg };
+    let label_fg = if active { text_fg } else { disabled_fg };
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(13.0),
+        glyph_fg,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        label_fg,
+    );
+    resp
+}
+
+fn paint_swap_arrows(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.0_f32, color);
+    let y_top = center.y - 2.0;
+    let y_bot = center.y + 2.0;
+    let x0 = center.x - 4.0;
+    let x1 = center.x + 4.0;
+    painter.line_segment([Pos2::new(x0, y_top), Pos2::new(x1, y_top)], s);
+    painter.line_segment([Pos2::new(x1 - 2.2, y_top - 1.8), Pos2::new(x1, y_top)], s);
+    painter.line_segment([Pos2::new(x1, y_bot), Pos2::new(x0, y_bot)], s);
+    painter.line_segment([Pos2::new(x0 + 2.2, y_bot + 1.8), Pos2::new(x0, y_bot)], s);
 }
 
 #[allow(clippy::too_many_arguments)]

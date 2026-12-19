@@ -261,6 +261,8 @@ pub struct AppOptions {
     pub debug: bool,
     #[serde(default)]
     pub display_toolbar_labels: bool,
+    #[serde(default)]
+    pub modern_toolbar: bool,
     #[serde(default = "default_true")]
     pub midi_import_detect_atrs: bool,
     #[serde(default)]
@@ -435,6 +437,7 @@ impl Default for AppOptions {
             recent_files: Vec::new(),
             debug: false,
             display_toolbar_labels: false,
+            modern_toolbar: false,
             midi_import_detect_atrs: true,
             midi_import_tuning_mode: MidiImportTuningMode::Smart,
             midi_import_try_user_tunings: false,
