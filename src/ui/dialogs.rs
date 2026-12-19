@@ -9,9 +9,12 @@ use crate::midi2tab::{
 };
 use crate::model::{
     gm_drum_kit_emoji, gm_drum_kit_name, gm_instrument_emoji, track_fx, track_instrument_emoji,
-    track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, Track, TrackEffectChange,
-    CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS, OPEN_STRING_TO_MIDI_NOTE,
-    SCALE_TEMPLATES,
+    track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, SongSection, Track,
+    TrackEffectChange, CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS,
+    OPEN_STRING_TO_MIDI_NOTE, SCALE_TEMPLATES,
+};
+use crate::rbt_ext::{
+    estimate_comment_bytes, normalize_hex_color, parse_hex_rgb, IntegrityStatus, MAX_COMMENT_BYTES,
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
 use crate::theme::{
@@ -146,7 +149,14 @@ pub struct ImportMidiState {
 #[derive(Clone, Debug)]
 pub enum ActiveDialog {
     None,
-    TitleComments(Metadata),
+    TitleComments {
+        meta: Metadata,
+        sections: Vec<SongSection>,
+        bpm_decimal_text: String,
+        new_section_name: String,
+        new_section_space: usize,
+        new_section_color: String,
+    },
     TrackProperties {
         track_idx: usize,
         is_new_track: bool,
@@ -186,6 +196,14 @@ pub enum ActiveDialog {
         reverb_val: u8,
         en_chorus: bool,
         chorus_val: u8,
+        en_ext_cc7: bool,
+        ext_cc7_val: u8,
+        en_ext_cc11: bool,
+        ext_cc11_val: u8,
+        en_ext_title: bool,
+        ext_title_val: String,
+        en_ext_color: bool,
+        ext_color_val: String,
     },
     FadeSlide {
         fade_volume: bool,
@@ -194,6 +212,8 @@ pub enum ActiveDialog {
         fade_reverb: bool,
         fade_chorus: bool,
         fade_pitch_bend: bool,
+        fade_ext_cc7: bool,
+        fade_ext_cc11: bool,
         from_val: i32,
         to_val: i32,
         increase_res: bool,
@@ -284,6 +304,13 @@ pub enum ActiveDialog {
         details: Vec<String>,
     },
     ImportMidi(ImportMidiState),
+    ExtendedFormatNotice {
+        dont_show_again: bool,
+        summary: String,
+    },
+    ExtIntegrityWarning {
+        warning_lines: Vec<String>,
+    },
 }
 
 impl Default for ActiveDialog {
@@ -309,35 +336,315 @@ pub fn render_active_dialog(
 
     match dlg {
         ActiveDialog::None => {}
-        ActiveDialog::TitleComments(meta) => {
+        ActiveDialog::TitleComments {
+            meta,
+            sections,
+            bpm_decimal_text,
+            new_section_name,
+            new_section_space,
+            new_section_color,
+        } => {
             egui::Window::new("Title & Song Information")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(440.0)
+                .default_width(520.0)
                 .show(ctx, |ui| {
-                    egui::Grid::new("meta_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.label("Title:");
-                        ui.text_edit_singleline(&mut meta.title);
-                        ui.end_row();
-                        ui.label("Artist:");
-                        ui.text_edit_singleline(&mut meta.artist);
-                        ui.end_row();
-                        ui.label("Album:");
-                        ui.text_edit_singleline(&mut meta.album);
-                        ui.end_row();
-                        ui.label("Transcribed By:");
-                        ui.text_edit_singleline(&mut meta.transcribed_by);
-                        ui.end_row();
-                    });
-                    ui.add_space(6.0);
-                    ui.label("Comments:");
-                    ui.add(egui::TextEdit::multiline(&mut meta.comment).desired_rows(4).desired_width(f32::INFINITY));
-                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("title_comments_scroll")
+                        .max_height(520.0)
+                        .show(ui, |ui| {
+                            if editor.song.ext_integrity_status == IntegrityStatus::Modified {
+                                egui::Frame::group(ui.style())
+                                    .stroke(egui::Stroke::new(
+                                        1.2_f32,
+                                        egui::Color32::from_rgb(245, 158, 11),
+                                    ))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_top(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(icon::WARNING)
+                                                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    "Layout changed outside Rabit: extended sections and track effects may be shifted.",
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Wrap),
+                                            );
+                                        });
+                                        if ui.small_button("Re-anchor to current layout").clicked() {
+                                            editor.song.ext_integrity_status =
+                                                IntegrityStatus::Match;
+                                            editor.song.ext_warnings.clear();
+                                            editor.dirty = true;
+                                            editor.status_notice = Some(
+                                                "Extended data integrity re-anchored; will update on save."
+                                                    .to_string(),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+
+                            egui::Grid::new("meta_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Title:");
+                                    ui.text_edit_singleline(&mut meta.title);
+                                    ui.end_row();
+                                    ui.label("Artist:");
+                                    ui.text_edit_singleline(&mut meta.artist);
+                                    ui.end_row();
+                                    ui.label("Album:");
+                                    ui.text_edit_singleline(&mut meta.album);
+                                    ui.end_row();
+                                    ui.label("Transcribed By:");
+                                    ui.text_edit_singleline(&mut meta.transcribed_by);
+                                    ui.end_row();
+                                });
+                            ui.add_space(6.0);
+                            let comment_max_h =
+                                ui.text_style_height(&egui::TextStyle::Body) * 9.0 + 12.0;
+                            ui.label("Comments:");
+                            egui::ScrollArea::vertical()
+                                .id_salt("native_comment_scroll")
+                                .max_height(comment_max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut meta.comment)
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.strong("Rabit Extended Metadata");
+                                ui.weak("(saved in .tbt comment; optional)");
+                            });
+                            ui.add_space(4.0);
+                            egui::Grid::new("ext_meta_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Year:");
+                                    ui.text_edit_singleline(&mut meta.ext_meta.year);
+                                    ui.end_row();
+                                    ui.label("Genre:");
+                                    ui.text_edit_singleline(&mut meta.ext_meta.genre);
+                                    ui.end_row();
+                                    ui.label("URL:");
+                                    ui.text_edit_singleline(&mut meta.ext_meta.url);
+                                    ui.end_row();
+                                    ui.label("Copyright:");
+                                    ui.text_edit_singleline(&mut meta.ext_meta.copyright);
+                                    ui.end_row();
+                                    ui.label("Decimal BPM:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(bpm_decimal_text)
+                                                .desired_width(90.0)
+                                                .hint_text(format!(
+                                                    "{}",
+                                                    editor.song.initial_tempo
+                                                )),
+                                        );
+                                        ui.weak("Overrides integer BPM (30.0–500.0)");
+                                    });
+                                    ui.end_row();
+                                });
+                            ui.add_space(4.0);
+                            ui.label("Extended Notes:");
+                            egui::ScrollArea::vertical()
+                                .id_salt("ext_notes_scroll")
+                                .max_height(comment_max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut meta.ext_meta.notes)
+                                            .desired_rows(2)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.strong("Sections");
+                                ui.weak("(markers shown along the top ruler)");
+                            });
+                            ui.add_space(4.0);
+                            let mut remove_idx: Option<usize> = None;
+                            let mut jump_space: Option<usize> = None;
+                            let max_space = editor.song.plain_space_count;
+                            for (idx, sec) in sections.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let bar_num = editor.song.bar_number_for_plain(sec.space);
+                                    ui.weak(format!("B{bar_num}"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut sec.space)
+                                            .range(0..=max_space)
+                                            .prefix("sp "),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut sec.name)
+                                            .desired_width(130.0),
+                                    );
+                                    let mut rgb = sec
+                                        .color
+                                        .as_deref()
+                                        .and_then(parse_hex_rgb)
+                                        .unwrap_or([99, 102, 241]);
+                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                        sec.color =
+                                            Some(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+                                    }
+                                    if sec.color.is_some()
+                                        && ui
+                                            .small_button("x")
+                                            .on_hover_text("Clear section color")
+                                            .clicked()
+                                    {
+                                        sec.color = None;
+                                    }
+                                    if ui.small_button("Jump").clicked() {
+                                        jump_space = Some(sec.space);
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(sp) = jump_space {
+                                let ti = editor.cursor.track_idx;
+                                let local_sp = editor
+                                    .song
+                                    .tracks
+                                    .get(ti)
+                                    .map_or(0, |t| t.plain_to_track_space(sp));
+                                editor.set_cursor(ti, local_sp, editor.cursor.visual_string);
+                                scroll.scroll_to_cursor = true;
+                            }
+                            if let Some(idx) = remove_idx {
+                                sections.remove(idx);
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(new_section_name)
+                                        .desired_width(130.0)
+                                        .hint_text("Verse, Chorus..."),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(new_section_space)
+                                        .range(0..=max_space)
+                                        .prefix("sp "),
+                                );
+                                if ui.small_button("Use Cursor").clicked() {
+                                    *new_section_space = editor
+                                        .current_track()
+                                        .map_or(0, |t| t.track_space_to_plain(editor.cursor.space_idx));
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(new_section_color)
+                                        .desired_width(72.0)
+                                        .hint_text("#RRGGBB"),
+                                );
+                                if ui.button("Add").clicked() {
+                                    let trimmed = new_section_name.trim();
+                                    if !trimmed.is_empty() {
+                                        let norm_col = if new_section_color.trim().is_empty() {
+                                            None
+                                        } else {
+                                            normalize_hex_color(new_section_color)
+                                        };
+                                        sections.push(SongSection {
+                                            space: (*new_section_space).min(max_space),
+                                            name: trimmed.to_string(),
+                                            color: norm_col,
+                                        });
+                                        sections.sort_by_key(|s| s.space);
+                                        new_section_name.clear();
+                                        new_section_color.clear();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            let mut preview_song = editor.song.clone();
+                            preview_song.metadata = meta.clone();
+                            preview_song.metadata.ext_meta.bpm_decimal = bpm_decimal_text
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite() && (30.0..=500.0).contains(v));
+                            preview_song.sections = sections.clone();
+                            let est_bytes = estimate_comment_bytes(&preview_song);
+                            let pct = (est_bytes as f64 / MAX_COMMENT_BYTES as f64) * 100.0;
+                            let budget_col = if est_bytes > MAX_COMMENT_BYTES {
+                                egui::Color32::from_rgb(239, 68, 68)
+                            } else if pct > 80.0 {
+                                egui::Color32::from_rgb(245, 158, 11)
+                            } else {
+                                ui.visuals().weak_text_color()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Extended comment size: {est_bytes} / {MAX_COMMENT_BYTES} bytes ({pct:.1}%)"
+                                ))
+                                .small()
+                                .color(budget_col),
+                            );
+                        });
+
+                    ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            editor.push_undo();
-                            editor.song.metadata = meta.clone();
-                            close = true;
+                            let parsed_bpm = if bpm_decimal_text.trim().is_empty() {
+                                Ok(None)
+                            } else {
+                                match bpm_decimal_text.trim().parse::<f64>() {
+                                    Ok(v) if v.is_finite() && (30.0..=500.0).contains(&v) => {
+                                        Ok(Some(v))
+                                    }
+                                    _ => Err(
+                                        "Decimal BPM must be a number between 30.0 and 500.0."
+                                            .to_string(),
+                                    ),
+                                }
+                            };
+                            match parsed_bpm {
+                                Err(err) => {
+                                    next_error = Some(err);
+                                }
+                                Ok(dec_bpm) => {
+                                    let mut next_meta = meta.clone();
+                                    next_meta.ext_meta.bpm_decimal = dec_bpm;
+                                    let mut next_sections: Vec<SongSection> = sections
+                                        .iter()
+                                        .filter(|s| !s.name.trim().is_empty())
+                                        .cloned()
+                                        .collect();
+                                    next_sections.sort_by_key(|s| s.space);
+                                    let uses_ext =
+                                        !next_meta.ext_meta.is_empty() || !next_sections.is_empty();
+                                    editor.push_undo();
+                                    editor.song.metadata = next_meta;
+                                    editor.song.sections = next_sections;
+                                    if uses_ext && !options.seen_extended_format_notice {
+                                        next_dialog = Some(ActiveDialog::ExtendedFormatNotice {
+                                            dont_show_again: false,
+                                            summary: "Extended metadata or section markers have been added to this song.".to_string(),
+                                        });
+                                    } else {
+                                        close = true;
+                                    }
+                                }
+                            }
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -413,7 +720,43 @@ pub fn render_active_dialog(
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            if *is_new_track {
+                            let color_valid = if let Some(raw_col) = draft.ext_color.clone() {
+                                if raw_col.trim().is_empty() {
+                                    draft.ext_color = None;
+                                    true
+                                } else if let Some(norm) = normalize_hex_color(&raw_col) {
+                                    draft.ext_color = Some(norm);
+                                    true
+                                } else {
+                                    *tuning_error = Some(format!(
+                                        "Invalid Track Color \"{}\". Use #RRGGBB or leave blank.",
+                                        raw_col.trim()
+                                    ));
+                                    false
+                                }
+                            } else {
+                                true
+                            };
+                            let draft_uses_ext = draft
+                                .ext_title
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                || draft
+                                    .ext_subtitle
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                || draft
+                                    .ext_color
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                || draft.capo.is_some_and(|c| c > 0)
+                                || draft.initial_cc7.is_some_and(|v| v != 127)
+                                || draft.initial_cc11.is_some_and(|v| v != 127);
+                            let mut queue_ext_notice =
+                                draft_uses_ext && !options.seen_extended_format_notice;
+                            if !color_valid {
+                                queue_ext_notice = false;
+                            } else if *is_new_track {
                                 editor.insert_configured_track(draft.clone());
                                 scroll.scroll_to_cursor = true;
                                 close = true;
@@ -560,7 +903,15 @@ pub fn render_active_dialog(
                                     }
                                 }
                             } else {
+                                queue_ext_notice = false;
                                 close = true;
+                            }
+                            if queue_ext_notice && next_dialog.is_none() && next_error.is_none() {
+                                next_dialog = Some(ActiveDialog::ExtendedFormatNotice {
+                                    dont_show_again: false,
+                                    summary: "Extended track properties (title, subtitle, color, capo, or initial CC7/CC11) are now active on this track.".to_string(),
+                                });
+                                close = false;
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -596,6 +947,14 @@ pub fn render_active_dialog(
             reverb_val,
             en_chorus,
             chorus_val,
+            en_ext_cc7,
+            ext_cc7_val,
+            en_ext_cc11,
+            ext_cc11_val,
+            en_ext_title,
+            ext_title_val,
+            en_ext_color,
+            ext_color_val,
         } => {
             let ti = *track_idx;
             let sp = *space_idx;
@@ -779,76 +1138,210 @@ pub fn render_active_dialog(
                             });
                     });
 
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong("Rabit Extended");
+                        ui.weak("(corner pip & subtle tint below track; ignored by original TabIt)");
+                    });
+                    ui.add_space(4.0);
+                    egui::Grid::new("fx_ext_grid")
+                        .num_columns(3)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.checkbox(en_ext_cc7, "Track Volume (CC7) [L]:");
+                            ui.add_enabled(
+                                *en_ext_cc7,
+                                egui::Slider::new(ext_cc7_val, 0..=127).show_value(false),
+                            );
+                            ui.add_enabled(
+                                *en_ext_cc7,
+                                egui::DragValue::new(ext_cc7_val).range(0..=127),
+                            );
+                            ui.end_row();
+
+                            ui.checkbox(en_ext_cc11, "Expression (CC11) [E]:");
+                            ui.add_enabled(
+                                *en_ext_cc11,
+                                egui::Slider::new(ext_cc11_val, 0..=127).show_value(false),
+                            );
+                            ui.add_enabled(
+                                *en_ext_cc11,
+                                egui::DragValue::new(ext_cc11_val).range(0..=127),
+                            );
+                            ui.end_row();
+
+                            ui.checkbox(en_ext_title, "Track Title Change [N]:");
+                            ui.add_enabled(
+                                *en_ext_title,
+                                egui::TextEdit::singleline(ext_title_val)
+                                    .desired_width(180.0)
+                                    .hint_text("blank = revert to default"),
+                            );
+                            ui.weak("");
+                            ui.end_row();
+
+                            ui.checkbox(en_ext_color, "Track Color Change [K]:");
+                            ui.horizontal(|ui| {
+                                let mut rgb = parse_hex_rgb(ext_color_val)
+                                    .unwrap_or([99, 102, 241]);
+                                ui.add_enabled_ui(*en_ext_color, |ui| {
+                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                        *ext_color_val = format!(
+                                            "#{:02X}{:02X}{:02X}",
+                                            rgb[0], rgb[1], rgb[2]
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(ext_color_val)
+                                            .desired_width(82.0)
+                                            .hint_text("#RRGGBB"),
+                                    );
+                                    if ui
+                                        .small_button("Revert")
+                                        .on_hover_text("Revert to track default color")
+                                        .clicked()
+                                    {
+                                        ext_color_val.clear();
+                                    }
+                                });
+                            });
+                            ui.weak("");
+                            ui.end_row();
+                        });
+
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            let mut list = Vec::new();
-                            if *en_tempo {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::TEMPO,
-                                    value: (*tempo_val).clamp(30, 500),
-                                });
+                            let parsed_ext_color = if *en_ext_color
+                                && !ext_color_val.trim().is_empty()
+                            {
+                                match normalize_hex_color(ext_color_val) {
+                                    Some(c) => Ok(Some(c)),
+                                    None => Err(format!(
+                                        "Invalid hex color \"{}\". Use #RRGGBB (or leave blank to revert).",
+                                        ext_color_val.trim()
+                                    )),
+                                }
+                            } else if *en_ext_color {
+                                Ok(Some(String::new()))
+                            } else {
+                                Ok(None)
+                            };
+
+                            match parsed_ext_color {
+                                Err(err) => {
+                                    next_error = Some(err);
+                                }
+                                Ok(ext_col_opt) => {
+                                    let mut list = Vec::new();
+                                    if *en_tempo {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::TEMPO,
+                                            value: (*tempo_val).clamp(30, 500),
+                                        });
+                                    }
+                                    if *en_instr {
+                                        let dont_ring = !*let_ring;
+                                        let value = (if *use_bank { 0x8000 } else { 0 })
+                                            | (((*bank_val & 0x7F) as u16) << 8)
+                                            | (if dont_ring { 0x80 } else { 0 })
+                                            | ((*prog_val & 0x7F) as u16);
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::INSTRUMENT,
+                                            value,
+                                        });
+                                    }
+                                    if *en_volume {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::VOLUME,
+                                            value: *vol_val as u16,
+                                        });
+                                    }
+                                    if *stroke_down {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::STROKE_DOWN,
+                                            value: 0,
+                                        });
+                                    } else if *stroke_up {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::STROKE_UP,
+                                            value: 0,
+                                        });
+                                    }
+                                    if *en_pitch_bend {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::PITCH_BEND,
+                                            value: *pb_val as u16,
+                                        });
+                                    }
+                                    if *en_modulation {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::MODULATION,
+                                            value: *mod_val as u16,
+                                        });
+                                    }
+                                    if *en_pan {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::PAN,
+                                            value: *pan_val as u16,
+                                        });
+                                    }
+                                    if *en_reverb {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::REVERB,
+                                            value: *reverb_val as u16,
+                                        });
+                                    }
+                                    if *en_chorus {
+                                        list.push(TrackEffectChange {
+                                            id: track_fx::CHORUS,
+                                            value: *chorus_val as u16,
+                                        });
+                                    }
+                                    editor.set_track_effects_at(ti, sp, list);
+                                    let used_ext = *en_ext_cc7
+                                        || *en_ext_cc11
+                                        || *en_ext_title
+                                        || *en_ext_color;
+                                    if let Some(tr) = editor.song.tracks.get_mut(ti) {
+                                        let plain = tr.track_space_to_plain(sp);
+                                        if *en_ext_cc7 {
+                                            tr.ext_cc7.insert(plain, (*ext_cc7_val).min(127));
+                                            editor.last_track_fx_id = Some(track_fx::EXT_CC7);
+                                        } else {
+                                            tr.ext_cc7.remove(&plain);
+                                        }
+                                        if *en_ext_cc11 {
+                                            tr.ext_cc11.insert(plain, (*ext_cc11_val).min(127));
+                                            editor.last_track_fx_id = Some(track_fx::EXT_CC11);
+                                        } else {
+                                            tr.ext_cc11.remove(&plain);
+                                        }
+                                        if *en_ext_title {
+                                            tr.ext_titles
+                                                .insert(plain, ext_title_val.trim().to_string());
+                                            editor.last_track_fx_id = Some(track_fx::EXT_TITLE);
+                                        } else {
+                                            tr.ext_titles.remove(&plain);
+                                        }
+                                        if let Some(c) = ext_col_opt {
+                                            tr.ext_colors.insert(plain, c);
+                                            editor.last_track_fx_id = Some(track_fx::EXT_COLOR);
+                                        } else {
+                                            tr.ext_colors.remove(&plain);
+                                        }
+                                    }
+                                    if used_ext && !options.seen_extended_format_notice {
+                                        next_dialog = Some(ActiveDialog::ExtendedFormatNotice {
+                                            dont_show_again: false,
+                                            summary: "Extended track effects (CC7, CC11, title change, or color change) were applied at this space.".to_string(),
+                                        });
+                                    } else {
+                                        close = true;
+                                    }
+                                }
                             }
-                            if *en_instr {
-                                let dont_ring = !*let_ring;
-                                let value = (if *use_bank { 0x8000 } else { 0 })
-                                    | (((*bank_val & 0x7F) as u16) << 8)
-                                    | (if dont_ring { 0x80 } else { 0 })
-                                    | ((*prog_val & 0x7F) as u16);
-                                list.push(TrackEffectChange {
-                                    id: track_fx::INSTRUMENT,
-                                    value,
-                                });
-                            }
-                            if *en_volume {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::VOLUME,
-                                    value: *vol_val as u16,
-                                });
-                            }
-                            if *stroke_down {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::STROKE_DOWN,
-                                    value: 0,
-                                });
-                            } else if *stroke_up {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::STROKE_UP,
-                                    value: 0,
-                                });
-                            }
-                            if *en_pitch_bend {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::PITCH_BEND,
-                                    value: *pb_val as u16,
-                                });
-                            }
-                            if *en_modulation {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::MODULATION,
-                                    value: *mod_val as u16,
-                                });
-                            }
-                            if *en_pan {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::PAN,
-                                    value: *pan_val as u16,
-                                });
-                            }
-                            if *en_reverb {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::REVERB,
-                                    value: *reverb_val as u16,
-                                });
-                            }
-                            if *en_chorus {
-                                list.push(TrackEffectChange {
-                                    id: track_fx::CHORUS,
-                                    value: *chorus_val as u16,
-                                });
-                            }
-                            editor.set_track_effects_at(ti, sp, list);
-                            close = true;
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -863,6 +1356,8 @@ pub fn render_active_dialog(
             fade_reverb,
             fade_chorus,
             fade_pitch_bend,
+            fade_ext_cc7,
+            fade_ext_cc11,
             from_val,
             to_val,
             increase_res,
@@ -872,7 +1367,7 @@ pub fn render_active_dialog(
             egui::Window::new("Fade / Slide Track Effect")
                 .collapsible(false)
                 .resizable(false)
-                .default_width(430.0)
+                .default_width(450.0)
                 .show(ctx, |ui| {
                     let has_atr = editor.selection_contains_atr();
                     if has_atr {
@@ -882,7 +1377,7 @@ pub fn render_active_dialog(
                     ui.horizontal_top(|ui| {
                         // Left Column: Fade target checkboxes
                         ui.vertical(|ui| {
-                            ui.set_width(145.0);
+                            ui.set_width(170.0);
                             ui.strong("Fade:");
                             ui.add_space(4.0);
                             let mut cc_changed = false;
@@ -891,12 +1386,21 @@ pub fn render_active_dialog(
                             cc_changed |= ui.checkbox(fade_modulation, "Modulation").changed();
                             cc_changed |= ui.checkbox(fade_reverb, "Reverb").changed();
                             cc_changed |= ui.checkbox(fade_chorus, "Chorus").changed();
+                            ui.add_space(2.0);
+                            ui.separator();
+                            ui.weak("Rabit Extended");
+                            cc_changed |=
+                                ui.checkbox(fade_ext_cc7, "Track Volume (CC7)").changed();
+                            cc_changed |=
+                                ui.checkbox(fade_ext_cc11, "Expression (CC11)").changed();
                             if cc_changed
                                 && (*fade_volume
                                     || *fade_pan
                                     || *fade_modulation
                                     || *fade_reverb
-                                    || *fade_chorus)
+                                    || *fade_chorus
+                                    || *fade_ext_cc7
+                                    || *fade_ext_cc11)
                             {
                                 *fade_pitch_bend = false;
                                 *from_val = (*from_val).clamp(0, 127);
@@ -904,6 +1408,7 @@ pub fn render_active_dialog(
                             }
 
                             ui.add_space(2.0);
+                            ui.separator();
                             if ui.checkbox(fade_pitch_bend, "Pitch Bend").changed() && *fade_pitch_bend
                             {
                                 *fade_volume = false;
@@ -911,6 +1416,8 @@ pub fn render_active_dialog(
                                 *fade_modulation = false;
                                 *fade_reverb = false;
                                 *fade_chorus = false;
+                                *fade_ext_cc7 = false;
+                                *fade_ext_cc11 = false;
                             }
                         });
 
@@ -998,6 +1505,8 @@ pub fn render_active_dialog(
                         || *fade_modulation
                         || *fade_reverb
                         || *fade_chorus
+                        || *fade_ext_cc7
+                        || *fade_ext_cc11
                         || *fade_pitch_bend;
                     ui.horizontal(|ui| {
                         if ui
@@ -1005,6 +1514,7 @@ pub fn render_active_dialog(
                             .clicked()
                         {
                             let mut ids = Vec::new();
+                            let used_ext = *fade_ext_cc7 || *fade_ext_cc11;
                             if *fade_pitch_bend {
                                 ids.push(track_fx::PITCH_BEND);
                             } else {
@@ -1023,6 +1533,12 @@ pub fn render_active_dialog(
                                 if *fade_chorus {
                                     ids.push(track_fx::CHORUS);
                                 }
+                                if *fade_ext_cc7 {
+                                    ids.push(track_fx::EXT_CC7);
+                                }
+                                if *fade_ext_cc11 {
+                                    ids.push(track_fx::EXT_CC11);
+                                }
                             }
                             let res = if *increase_res && !has_atr {
                                 Some(*res_mult)
@@ -1030,7 +1546,16 @@ pub fn render_active_dialog(
                                 None
                             };
                             match editor.apply_fade_slide(&ids, *from_val, *to_val, res, *shape) {
-                                Ok(()) => close = true,
+                                Ok(()) => {
+                                    if used_ext && !options.seen_extended_format_notice {
+                                        next_dialog = Some(ActiveDialog::ExtendedFormatNotice {
+                                            dont_show_again: false,
+                                            summary: "Extended CC7/CC11 fade/slide automation was applied to the selection.".to_string(),
+                                        });
+                                    } else {
+                                        close = true;
+                                    }
+                                }
                                 Err(err) => next_error = Some(err),
                             }
                         }
@@ -3149,6 +3674,117 @@ pub fn render_active_dialog(
                 }
             }
         }
+        ActiveDialog::ExtendedFormatNotice {
+            dont_show_again,
+            summary,
+        } => {
+            egui::Window::new("Rabit Extended Format")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(icon::INFO)
+                                .size(24.0)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(summary.as_str())
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    "This song goes beyond original TabIt's capabilities. It still saves as a compatible .tbt file that opens in TabIt, but extra metadata, sections, colors, titles, and CC7/CC11 effects only display or play in Rabit and other Extended Format clients.",
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                            ui.add_space(4.0);
+                            ui.weak("Removing all extended data automatically reverts the file to a classic .tbt.");
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.checkbox(dont_show_again, "Don't show this message again");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("   OK   ").clicked() {
+                            if *dont_show_again {
+                                options.seen_extended_format_notice = true;
+                                options.save();
+                            }
+                            close = true;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::ExtIntegrityWarning { warning_lines } => {
+            egui::Window::new("Extended Data Layout Changed")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(icon::WARNING)
+                                .size(24.0)
+                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    "This .tbt file appears to have been edited outside Rabit (for example, in original TabIt). Its bar layout no longer matches the stored integrity check, so timeline-anchored extended markers (sections, CC7/CC11, title/color changes) may be shifted.",
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                            if !warning_lines.is_empty() {
+                                ui.add_space(6.0);
+                                for line in warning_lines.iter().take(6) {
+                                    ui.weak(format!("• {line}"));
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        if ui.button("Keep (shifted) & review").clicked() {
+                            editor.status_notice = Some(
+                                "Kept extended data as loaded. Review markers or re-anchor in Title & Comments.".to_string(),
+                            );
+                            close = true;
+                        }
+                        if ui.button("Re-anchor to current layout").clicked() {
+                            editor.song.ext_integrity_status = IntegrityStatus::Match;
+                            editor.song.ext_warnings.clear();
+                            editor.dirty = true;
+                            editor.status_notice = Some(
+                                "Re-anchored extended data to current layout. Save to update the integrity check.".to_string(),
+                            );
+                            close = true;
+                        }
+                        if ui
+                            .button("Strip timeline extended data (keep metadata)")
+                            .clicked()
+                        {
+                            editor.push_undo();
+                            editor.song.strip_timeline_ext_data();
+                            editor.song.ext_integrity_status = IntegrityStatus::None;
+                            editor.song.ext_warnings.clear();
+                            editor.status_notice = Some(
+                                "Stripped timeline extended events while preserving song metadata.".to_string(),
+                            );
+                            close = true;
+                        }
+                    });
+                });
+        }
     }
 
     if let Some(err) = next_error {
@@ -3278,6 +3914,103 @@ fn render_track_properties_tabs(
                     }
                 }
             });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Rabit Extended");
+                ui.weak("(optional; ignored by original TabIt)");
+            });
+            ui.add_space(4.0);
+            egui::Grid::new((id_prefix, "ext_main_grid"))
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Custom Title:");
+                    let mut title_buf = draft.ext_title.clone().unwrap_or_default();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut title_buf)
+                                .desired_width(210.0)
+                                .hint_text("Defaults to instrument name"),
+                        )
+                        .changed()
+                    {
+                        draft.ext_title = if title_buf.trim().is_empty() {
+                            None
+                        } else {
+                            Some(title_buf)
+                        };
+                    }
+                    ui.end_row();
+
+                    ui.label("Subtitle:");
+                    let mut sub_buf = draft.ext_subtitle.clone().unwrap_or_default();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut sub_buf)
+                                .desired_width(210.0)
+                                .hint_text("e.g., Rhythm, Lead, Clean"),
+                        )
+                        .changed()
+                    {
+                        draft.ext_subtitle = if sub_buf.trim().is_empty() {
+                            None
+                        } else {
+                            Some(sub_buf)
+                        };
+                    }
+                    ui.end_row();
+
+                    ui.label("Track Color:");
+                    ui.horizontal(|ui| {
+                        let mut rgb = draft
+                            .ext_color
+                            .as_deref()
+                            .and_then(parse_hex_rgb)
+                            .unwrap_or([99, 102, 241]);
+                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                            draft.ext_color =
+                                Some(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+                        }
+                        let mut hex_buf = draft.ext_color.clone().unwrap_or_default();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut hex_buf)
+                                    .desired_width(82.0)
+                                    .hint_text("#RRGGBB"),
+                            )
+                            .changed()
+                        {
+                            draft.ext_color = if hex_buf.trim().is_empty() {
+                                None
+                            } else {
+                                Some(normalize_hex_color(&hex_buf).unwrap_or(hex_buf))
+                            };
+                        }
+                        if draft.ext_color.is_some() && ui.small_button("Clear").clicked() {
+                            draft.ext_color = None;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Capo:");
+                    ui.horizontal(|ui| {
+                        let mut capo_val = draft.capo.unwrap_or(0);
+                        if ui
+                            .add(egui::DragValue::new(&mut capo_val).range(0..=24))
+                            .changed()
+                        {
+                            draft.capo = if capo_val == 0 {
+                                None
+                            } else {
+                                Some(capo_val)
+                            };
+                        }
+                        ui.weak("(visual only; does not shift playback)");
+                    });
+                    ui.end_row();
+                });
             ui.add_space(4.0);
         }
         TrackPropTab::Tuning => {
@@ -3732,6 +4465,54 @@ fn render_track_properties_tabs(
                                 );
                             }
                         });
+                    ui.end_row();
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Rabit Extended MIDI");
+                ui.weak("(default 127 stays classic .tbt compatible)");
+            });
+            ui.add_space(4.0);
+            egui::Grid::new((id_prefix, "ext_pb_grid"))
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Track Volume (CC7)");
+                    ui.horizontal(|ui| {
+                        let mut cc7 = draft.initial_cc7.unwrap_or(127);
+                        let s_chg = ui
+                            .add(egui::Slider::new(&mut cc7, 0..=127).show_value(false))
+                            .changed();
+                        let d_chg = ui
+                            .add(egui::DragValue::new(&mut cc7).range(0..=127))
+                            .changed();
+                        if s_chg || d_chg {
+                            draft.initial_cc7 = if cc7 == 127 { None } else { Some(cc7) };
+                        }
+                        if cc7 == 127 {
+                            ui.weak("(Default)");
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Expression (CC11)");
+                    ui.horizontal(|ui| {
+                        let mut cc11 = draft.initial_cc11.unwrap_or(127);
+                        let s_chg = ui
+                            .add(egui::Slider::new(&mut cc11, 0..=127).show_value(false))
+                            .changed();
+                        let d_chg = ui
+                            .add(egui::DragValue::new(&mut cc11).range(0..=127))
+                            .changed();
+                        if s_chg || d_chg {
+                            draft.initial_cc11 = if cc11 == 127 { None } else { Some(cc11) };
+                        }
+                        if cc11 == 127 {
+                            ui.weak("(Default)");
+                        }
+                    });
                     ui.end_row();
                 });
         }

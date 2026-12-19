@@ -11,6 +11,7 @@ use crate::model::{
     string_effect_from_char, track_fx, track_instrument_emoji, InstrumentKind, Song, Track,
     MUTED_STRING, STOPPED_STRING,
 };
+use crate::rbt_ext::IntegrityStatus;
 use crate::tbt::{dump_tbt_debug_report, export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
 use canvas::{render_tab_canvas, CanvasAction, CanvasScrollState};
@@ -94,6 +95,8 @@ pub struct RabitApp {
     pub dialog: ActiveDialog,
     pub logo_tex: Option<egui::TextureHandle>,
     last_theme_name: String,
+    last_window_title: String,
+    status_time_cache: Option<((u64, u64, u64, bool, u16), (u64, u64, u16))>,
     toolbar_show_initial_tempo: bool,
     playback_tab_id: Option<u64>,
     playback_mode_all: Option<bool>,
@@ -135,6 +138,8 @@ impl RabitApp {
             ensure_active_tab_visible: false,
             dragging_tab: None,
             last_theme_name: options.active_theme_name.clone(),
+            last_window_title: String::new(),
+            status_time_cache: None,
             toolbar_show_initial_tempo: false,
             playback_tab_id: None,
             playback_mode_all: None,
@@ -173,6 +178,37 @@ impl RabitApp {
         &mut self.current_doc_mut().editor
     }
 
+    fn cached_cursor_timing(&mut self) -> (u64, u64, u16) {
+        let doc = &self.tabs[self.active_tab];
+        let tab_id = doc.id;
+        let ed = &doc.editor;
+        let exact_plain = ed
+            .current_track()
+            .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
+        let key = (
+            tab_id,
+            ed.song_revision,
+            exact_plain.to_bits(),
+            ed.ignore_repeats_on_playback,
+            ed.song.initial_tempo,
+        );
+        if let Some((cached_key, vals)) = self.status_time_cache {
+            if cached_key == key {
+                return vals;
+            }
+        }
+        let cur_ms = ed
+            .song
+            .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
+        let dur_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
+        let tempo = ed
+            .song
+            .tempo_at_cursor(exact_plain, ed.ignore_repeats_on_playback);
+        let vals = (cur_ms, dur_ms, tempo);
+        self.status_time_cache = Some((key, vals));
+        vals
+    }
+
     fn normalize_path_key(path: &Path) -> String {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
             if path.is_absolute() {
@@ -202,6 +238,13 @@ impl RabitApp {
         title_fallback: Option<String>,
         notice: String,
     ) {
+        let ext_status = song.ext_integrity_status;
+        let ext_warnings = song.ext_warnings.clone();
+        let notice = if ext_status != IntegrityStatus::Modified && !ext_warnings.is_empty() {
+            format!("{notice} ({})", ext_warnings.join("; "))
+        } else {
+            notice
+        };
         if self.tabs.len() == 1
             && !self.tabs[0].editor.dirty
             && self.tabs[0].editor.file_path.is_none()
@@ -227,6 +270,11 @@ impl RabitApp {
             self.tabs.push(doc);
             self.active_tab = self.tabs.len() - 1;
             self.ensure_active_tab_visible = true;
+        }
+        if ext_status == IntegrityStatus::Modified {
+            self.dialog = ActiveDialog::ExtIntegrityWarning {
+                warning_lines: ext_warnings,
+            };
         }
     }
 
@@ -707,6 +755,36 @@ impl RabitApp {
         };
     }
 
+    fn open_title_comments_dialog(&mut self) {
+        let (meta, sections, bpm_decimal_text, cursor_plain) = {
+            let editor = self.current_editor();
+            let cursor_plain = editor
+                .current_track()
+                .map_or(0, |t| t.track_space_to_plain(editor.cursor.space_idx));
+            let bpm_decimal_text = editor
+                .song
+                .metadata
+                .ext_meta
+                .bpm_decimal
+                .map(|v| format!("{v}"))
+                .unwrap_or_default();
+            (
+                editor.song.metadata.clone(),
+                editor.song.sections.clone(),
+                bpm_decimal_text,
+                cursor_plain,
+            )
+        };
+        self.dialog = ActiveDialog::TitleComments {
+            meta,
+            sections,
+            bpm_decimal_text,
+            new_section_name: String::new(),
+            new_section_space: cursor_plain,
+            new_section_color: String::new(),
+        };
+    }
+
     fn open_track_effects(&mut self, quick_last: bool) {
         let editor = self.current_editor();
         let ti = editor.cursor.track_idx;
@@ -821,6 +899,47 @@ impl RabitApp {
             }
         }
 
+        let mut en_ext_cc7 = false;
+        let mut ext_cc7_val = 127u8;
+        let mut en_ext_cc11 = false;
+        let mut ext_cc11_val = 127u8;
+        let mut en_ext_title = false;
+        let mut ext_title_val = String::new();
+        let mut en_ext_color = false;
+        let mut ext_color_val = String::new();
+
+        if let Some(tr) = editor.song.tracks.get(ti) {
+            let plain = tr.track_space_to_plain(sp);
+            ext_cc7_val = tr
+                .ext_cc7
+                .range(..=plain)
+                .next_back()
+                .map(|(_, &v)| v.min(127))
+                .or(tr.initial_cc7.map(|v| v.min(127)))
+                .unwrap_or(127);
+            en_ext_cc7 = tr.ext_cc7.contains_key(&plain);
+            ext_cc11_val = tr
+                .ext_cc11
+                .range(..=plain)
+                .next_back()
+                .map(|(_, &v)| v.min(127))
+                .or(tr.initial_cc11.map(|v| v.min(127)))
+                .unwrap_or(127);
+            en_ext_cc11 = tr.ext_cc11.contains_key(&plain);
+            if let Some(t) = tr.ext_titles.get(&plain) {
+                en_ext_title = true;
+                ext_title_val = t.clone();
+            } else if let Some(t) = tr.ext_title.as_deref() {
+                ext_title_val = t.to_string();
+            }
+            if let Some(c) = tr.ext_colors.get(&plain) {
+                en_ext_color = true;
+                ext_color_val = c.clone();
+            } else if let Some(c) = tr.ext_color.as_deref() {
+                ext_color_val = c.to_string();
+            }
+        }
+
         if quick_last
             && !(en_tempo
                 || en_instr
@@ -831,7 +950,11 @@ impl RabitApp {
                 || en_modulation
                 || en_pan
                 || en_reverb
-                || en_chorus)
+                || en_chorus
+                || en_ext_cc7
+                || en_ext_cc11
+                || en_ext_title
+                || en_ext_color)
         {
             match editor.last_track_fx_id.unwrap_or(track_fx::VOLUME) {
                 track_fx::TEMPO => en_tempo = true,
@@ -844,6 +967,10 @@ impl RabitApp {
                 track_fx::PAN => en_pan = true,
                 track_fx::REVERB => en_reverb = true,
                 track_fx::CHORUS => en_chorus = true,
+                track_fx::EXT_CC7 => en_ext_cc7 = true,
+                track_fx::EXT_CC11 => en_ext_cc11 = true,
+                track_fx::EXT_TITLE => en_ext_title = true,
+                track_fx::EXT_COLOR => en_ext_color = true,
                 _ => en_volume = true,
             }
         }
@@ -875,6 +1002,14 @@ impl RabitApp {
             reverb_val,
             en_chorus,
             chorus_val,
+            en_ext_cc7,
+            ext_cc7_val,
+            en_ext_cc11,
+            ext_cc11_val,
+            en_ext_title,
+            ext_title_val,
+            en_ext_color,
+            ext_color_val,
         };
     }
 
@@ -897,6 +1032,8 @@ impl RabitApp {
             fade_reverb: false,
             fade_chorus: false,
             fade_pitch_bend: false,
+            fade_ext_cc7: false,
+            fade_ext_cc11: false,
             from_val: 0,
             to_val: 127,
             increase_res: false,
@@ -1637,8 +1774,7 @@ impl RabitApp {
 
         ui.menu_button("Song", |ui| {
             if ui.button("Title & Comments...").clicked() {
-                self.dialog =
-                    ActiveDialog::TitleComments(self.current_editor().song.metadata.clone());
+                self.open_title_comments_dialog();
                 ui.close_menu();
             }
             if ui.button("Tempo & Tap Tempo...").clicked() {
@@ -2249,7 +2385,11 @@ impl eframe::App for RabitApp {
         handle_borderless_window_resize(ctx, is_maximized);
 
         let doc_name = self.current_doc().display_name();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{doc_name} — Rabit")));
+        let window_title = format!("{doc_name} — Rabit");
+        if self.last_window_title != window_title {
+            self.last_window_title = window_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title));
+        }
 
         self.handle_global_shortcuts(ctx);
 
@@ -2566,8 +2706,7 @@ impl eframe::App for RabitApp {
                     )
                     .clicked()
                     {
-                        self.dialog =
-                            ActiveDialog::TitleComments(self.current_editor().song.metadata.clone());
+                        self.open_title_comments_dialog();
                     }
 
                     ui.separator();
@@ -2895,12 +3034,7 @@ impl eframe::App for RabitApp {
                     let cur_bpm = if active_is_playing {
                         playback.current_bpm.clamp(30, 500)
                     } else {
-                        let ed = self.current_editor();
-                        let exact_plain = ed
-                            .current_track()
-                            .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
-                        ed.song
-                            .tempo_at_cursor(exact_plain, ed.ignore_repeats_on_playback)
+                        self.cached_cursor_timing().2
                     };
                     let init_bpm = self.current_editor().song.initial_tempo.clamp(30, 500);
                     let disp_bpm = if self.toolbar_show_initial_tempo {
@@ -3089,16 +3223,13 @@ impl eframe::App for RabitApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let mut open_time_dialog = false;
+                    let (cur_time_ms, dur_time_ms, _) = self.cached_cursor_timing();
                     let ed = self.current_editor();
                     let exact_plain = ed
                         .current_track()
                         .map_or(0.0, |t| t.track_space_to_plain_exact(ed.cursor.space_idx));
                     let plain = (exact_plain + 1e-6).floor() as usize;
                     let bar = ed.song.bar_number_for_plain(plain);
-                    let cur_time_ms = ed
-                        .song
-                        .time_at_cursor_ms(exact_plain, ed.ignore_repeats_on_playback);
-                    let dur_time_ms = ed.song.song_duration_ms(ed.ignore_repeats_on_playback);
 
                     ui.label(format!(
                         "Track {}  |  Bar {}",

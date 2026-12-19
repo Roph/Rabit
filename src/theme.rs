@@ -277,6 +277,8 @@ pub struct AppOptions {
     pub midi_import_skip_close_stops: bool,
     #[serde(default = "default_stop_gap")]
     pub midi_import_stop_gap_spaces: u8,
+    #[serde(default)]
+    pub seen_extended_format_notice: bool,
 
     /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
     #[serde(skip)]
@@ -441,6 +443,7 @@ impl Default for AppOptions {
             midi_import_place_stops: true,
             midi_import_skip_close_stops: false,
             midi_import_stop_gap_spaces: 1,
+            seen_extended_format_notice: false,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
         }

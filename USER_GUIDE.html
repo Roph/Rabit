@@ -486,7 +486,7 @@
 <body>
 
 <div class="mobile-bar">
-  <strong>Rabit v1.1.2 User Guide</strong>
+  <strong>Rabit v1.2.1 User Guide</strong>
   <button class="theme-btn" type="button" id="menuToggle">Sections</button>
 </div>
 
@@ -497,7 +497,7 @@
         <div class="brand-badge">R</div>
         <div>
           <h1>Rabit User Guide</h1>
-          <small>v1.1.2 &middot; Tablature &amp; MIDI</small>
+          <small>v1.2.1 &middot; Tablature &amp; MIDI</small>
         </div>
       </div>
       <button class="theme-btn" type="button" id="themeToggle" title="Toggle Light/Dark Mode">Theme</button>
@@ -520,6 +520,7 @@
       <li><a class="nav-link nav-sub" href="#string-effects">String Effects</a></li>
       <li><a class="nav-link nav-sub" href="#track-effects">Unified Track Effects</a></li>
       <li><a class="nav-link nav-sub" href="#fade-slide">Fade/Slide &amp; Clear Submenu</a></li>
+      <li><a class="nav-link nav-sub" href="#extended-format">Rabit Extended Format (.tbt)</a></li>
       <li><a class="nav-link" href="#tracks-tunings">6. Tracks, Tunings &amp; Drums</a></li>
       <li><a class="nav-link" href="#playback-rsynth">7. Playback, Metronome &amp; rSynth</a></li>
       <li><a class="nav-link" href="#options-files">8. Options, Themes &amp; Files</a></li>
@@ -541,6 +542,7 @@
         <span class="pill">Fade/Slide Controller Curves</span>
         <span class="pill">Alternate-Time Regions</span>
         <span class="pill">rSynth Direct Link</span>
+        <span class="pill">Rabit Extended Format</span>
         <span class="pill">Shareable JSON Themes</span>
       </div>
     </div>
@@ -761,8 +763,47 @@
         <li><strong>Additive Merging:</strong> Only spaces where the calculated controller value changes are written, and existing effects of other types on those spaces are preserved so you can layer multiple sweeps (for example, swelling Volume first and panning left-to-right afterward).</li>
       </ul>
       <p>
-        Also in the right-click selection menu, the <strong>Clear...</strong> submenu lets you erase only a specific Track Effect category (<em>Volume</em>, <em>Pan</em>, <em>Modulation</em>, <em>Reverb</em>, <em>Chorus</em>, <em>Pitch Bend</em>, <em>Tempo</em>, <em>Instrument</em>, or <em>Strokes U/D</em>), <em>All Track Effects</em>, or <em>Spaces &amp; Notes</em>.
+        Press <kbd>Ctrl</kbd>+<kbd>Backspace</kbd> at any time to clear all Track Effects (both classic TabIt and Rabit Extended effects) at the cursor or across your selection.
       </p>
+      <p>
+        Also in the right-click selection menu, the <strong>Clear...</strong> submenu lets you erase only a specific classic Track Effect category (<em>Volume</em>, <em>Pan</em>, <em>Modulation</em>, <em>Reverb</em>, <em>Chorus</em>, <em>Pitch Bend</em>, <em>Tempo</em>, <em>Instrument</em>, or <em>Strokes U/D</em>), a specific <strong>Rabit Extended</strong> effect (<em>Track Volume (CC7)</em>, <em>Expression (CC11)</em>, <em>Track Title Changes</em>, <em>Track Color Changes</em>, or <em>All Extended Effects</em>), <em>All Track Effects</em>, or <em>Spaces &amp; Notes</em>.
+      </p>
+
+      <h3 id="extended-format">Rabit Extended Format (Optional &amp; TabIt-Compatible)</h3>
+      <p>
+        Rabit <strong>1.2.0</strong> adds optional <strong>Rabit Extended Format</strong> fields and effects stored cleanly inside the standard <code>.tbt</code> song comment block (<code>&lt;?rbt ... ?&gt;</code>).
+        Original TabIt continues to open, play, and save your song normally — extended features are simply ignored by TabIt and read by Rabit (or other Extended Format clients).
+        New songs contain <strong>no extended data by default</strong>, and removing all extended fields and effects automatically reverts the file to a classic <code>.tbt</code>.
+      </p>
+      <div class="grid-2">
+        <div class="card">
+          <h4>Extended Song Information &amp; Sections</h4>
+          <p>Available in <strong>Song &rarr; Title &amp; Comments...</strong> alongside the classic fields:</p>
+          <ul>
+            <li><strong>Year, Genre, URL, Copyright:</strong> Optional catalog details.</li>
+            <li><strong>Decimal BPM:</strong> Fractional tempo override (<code>30.0</code>–<code>500.0</code>) when integer BPM isn't exact.</li>
+            <li><strong>Extended Notes:</strong> Extra song notes separate from the classic TabIt comment. Both native <em>Comments</em> and <em>Extended Notes</em> cap at 9 visible lines with their own scrollbars, matching TabIt.</li>
+            <li><strong>Sections:</strong> Named markers (<em>Intro</em>, <em>Verse</em>, <em>Chorus</em>, etc.) with optional <code>#RRGGBB</code> color displayed as flags along the top ruler, with one-click Jump.</li>
+            <li><strong>Size Readout:</strong> Live byte counter showing usage against the <code>65,535</code>-byte <code>.tbt</code> comment limit.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h4>Extended Track Properties &amp; Effects</h4>
+          <p>To preserve 25+ years of TabIt naming, velocity remains <strong>Volume</strong> while MIDI CC7 is called <strong>Track Volume</strong>:</p>
+          <ul>
+            <li><strong>Track Volume (CC7) — Letter <code>L</code>:</strong> Independent MIDI channel volume automation (<code>0</code>–<code>127</code>), also available as an initial track value and in <strong>Fade/Slide Effect</strong>.</li>
+            <li><strong>Expression (CC11) — Letter <code>E</code>:</strong> Smooth dynamics/swell controller (<code>0</code>–<code>127</code>), also available as an initial track value and in <strong>Fade/Slide Effect</strong>.</li>
+            <li><strong>Track Title Change — Letter <code>N</code>:</strong> Changes the displayed track banner title from that space forward (blank reverts to default).</li>
+            <li><strong>Track Color Change — Letter <code>K</code>:</strong> Changes the track banner accent color from that space forward (blank reverts to default).</li>
+            <li><strong>Track Properties:</strong> Adds optional <em>Custom Title</em>, <em>Subtitle</em>, <em>Track Color</em>, and visual-only <em>Capo</em> (<code>0</code>–<code>24</code>, does not shift playback) on Main, plus initial <em>Track Volume (CC7)</em> and <em>Expression (CC11)</em> on Playback (default <code>127</code> stays classic <code>.tbt</code>).</li>
+          </ul>
+        </div>
+      </div>
+      <ul>
+        <li><strong>Subtle Visual Markers:</strong> Whenever a space contains any extended effect (whether a single letter like <code>L</code>, <code>E</code>, <code>N</code>, <code>K</code> or a combined <code>+</code>), its FX marker shows a soft tinted gradient wash and a crisp <strong>top-right corner pip</strong> in your theme accent color — or tinted with the new color itself when a Track Color change (<code>K</code>) sits on that space — keeping every letter fully readable.</li>
+        <li><strong>First-Time Notice:</strong> The first time you apply an extended feature (on OK/Apply), Rabit shows a brief compatibility reminder with a <em>Don't show this message again</em> option.</li>
+        <li><strong>External-Edit Protection:</strong> If a song containing extended data is later modified outside Rabit (for example, adding or removing bars in original TabIt), Rabit detects the layout change on open and offers three choices: <em>Keep (shifted) &amp; review</em>, <em>Re-anchor to current layout</em> (updates the check on next save), or <em>Strip timeline extended data (keep metadata)</em>.</li>
+      </ul>
 
       <figure class="screenshot" data-img="screenshots/fade-slide-effect.png">
         <img src="screenshots/fade-slide-effect.png" alt="Fade/Slide Effect dialog showing Fade controller checkboxes, From/To inputs, Resolution Multiplier slider, and Linear/Accel/Decel shape options" />
@@ -784,9 +825,9 @@
         <div class="card">
           <h4>Track Properties (<kbd>Ctrl</kbd>+<kbd>A</kbd>)</h4>
           <ul>
-            <li><strong>Main Tab:</strong> Track name/title, Instrument type (<em>Guitar 6/7</em>, <em>Bass 4/5</em>, <em>Banjo 5</em>, <em>Drums 6</em>), MIDI Channel (<code>Auto</code> or forced <code>1</code>–<code>16</code>), MIDI Program / Ch 10 Drum Kit picker with emojis, Bank (CC0), Highest Fret, and Let Notes Ring.</li>
+            <li><strong>Main Tab:</strong> Instrument type (<em>Guitar 6/7</em>, <em>Bass 4/5</em>, <em>Banjo 5</em>, <em>Drums 6</em>), Text Lines, Highest Fret, plus optional <em>Rabit Extended</em> fields (<em>Custom Title</em>, <em>Subtitle</em>, <em>Track Color</em>, visual-only <em>Capo</em>).</li>
             <li><strong>Tuning Tab:</strong> Choose built-in or user tuning presets, edit individual string offsets, or click <strong>Save Tuning...</strong> / <strong>Set as Default</strong> to store custom presets under <code>%APPDATA%\rabit\tuning\</code>.</li>
-            <li><strong>Playback Tab:</strong> Set initial Volume, Pan, Modulation, Reverb, Chorus, Pitch Bend, and Channel Mode (<em>Force Bank</em>, etc.).</li>
+            <li><strong>Playback Tab:</strong> Set initial Volume, Pan, Modulation, Reverb, Chorus, Pitch Bend, Channel, and optional <em>Rabit Extended MIDI</em> defaults (<em>Track Volume (CC7)</em> and <em>Expression (CC11)</em>).</li>
           </ul>
         </div>
         <div class="card">

@@ -1,9 +1,9 @@
 use crate::editor::{EditorState, SelectionRange};
 use crate::midi::PlaybackShared;
 use crate::model::{
-    track_fx, track_instrument_emoji, track_instrument_name, Song, Track, MUTED_STRING,
-    STOPPED_STRING,
+    track_fx, track_instrument_emoji, Song, Track, MUTED_STRING, STOPPED_STRING,
 };
+use crate::rbt_ext::parse_hex_rgb;
 use crate::theme::{AppOptions, ThemeColors};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -523,6 +523,11 @@ pub fn render_tab_canvas(
         let mut toggle_solo: Option<usize> = None;
         let mut toggle_hide_text: Option<usize> = None;
         let mut toggle_collapse: Option<usize> = None;
+        let active_plain = editor
+            .song
+            .tracks
+            .get(editor.cursor.track_idx)
+            .map_or(0, |t| t.track_space_to_plain(editor.cursor.space_idx));
 
         // 2. Track Rows (string lines, notes, text, effects, inline M/S/Text/Eye + title)
         for tl in &layouts {
@@ -795,64 +800,183 @@ pub fn render_tab_canvas(
                         }
                     }
 
-                    // Track effects row below staff
-                    if let Some(effs) = tr.track_effects.get(&sp_idx) {
-                        if !effs.is_empty() {
-                            let sym = if effs.len() > 1 { '+' } else { effs[0].letter() };
-                            let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
-                            let fx_rect = Rect::from_center_size(
-                                fx_center,
-                                Vec2::new((sp_l.w - 3.0).clamp(11.0 * zoom, 15.0 * zoom), fx_row_h - 2.0),
+                    // Track effects row below staff (base TabIt + Rabit extended events)
+                    let base_effs = tr
+                        .track_effects
+                        .get(&sp_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let plain = tr.track_space_to_plain(sp_idx);
+                    let is_ext_anchor = tr.plain_to_track_space(plain) == sp_idx;
+                    let ext_count = if is_ext_anchor {
+                        tr.ext_event_count_at(plain)
+                    } else {
+                        0
+                    };
+                    let total_fx_count = base_effs.len() + ext_count;
+                    if total_fx_count > 0 {
+                        let sym = if total_fx_count > 1 {
+                            '+'
+                        } else if !base_effs.is_empty() {
+                            base_effs[0].letter()
+                        } else {
+                            tr.ext_single_letter_at(plain).unwrap_or('+')
+                        };
+                        let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
+                        let fx_rect = Rect::from_center_size(
+                            fx_center,
+                            Vec2::new(
+                                (sp_l.w - 3.0).clamp(11.0 * zoom, 15.0 * zoom),
+                                fx_row_h - 2.0,
+                            ),
+                        );
+                        let ext_accent = if ext_count > 0 {
+                            Some(
+                                tr.ext_colors
+                                    .get(&plain)
+                                    .and_then(|hex| parse_hex_rgb(hex))
+                                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                    .unwrap_or(accent_color),
+                            )
+                        } else {
+                            None
+                        };
+                        if draw_fx_box {
+                            body_painter.rect_filled(fx_rect, CornerRadius::same(2), fx_box_fill);
+                        }
+                        if let Some(ext_col) = ext_accent {
+                            let wash_rect = if draw_fx_box {
+                                fx_rect.shrink(1.0)
+                            } else {
+                                fx_rect
+                            };
+                            let top_tint = Color32::from_rgba_unmultiplied(
+                                ext_col.r(),
+                                ext_col.g(),
+                                ext_col.b(),
+                                8,
                             );
-                            if draw_fx_box {
-                                body_painter.rect(
-                                    fx_rect,
-                                    CornerRadius::same(2),
-                                    fx_box_fill,
-                                    Stroke::new(1.0_f32, fx_box_border),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            body_painter.text(
-                                fx_center,
-                                Align2::CENTER_CENTER,
-                                sym.to_string(),
-                                FontId::monospace(small_font),
-                                if draw_fx_box { fx_box_letter } else { fx_color },
+                            let bot_tint = Color32::from_rgba_unmultiplied(
+                                ext_col.r(),
+                                ext_col.g(),
+                                ext_col.b(),
+                                56,
                             );
+                            let mut wash = egui::Mesh::default();
+                            wash.vertices.push(egui::epaint::Vertex {
+                                pos: wash_rect.left_top(),
+                                uv: egui::epaint::WHITE_UV,
+                                color: top_tint,
+                            });
+                            wash.vertices.push(egui::epaint::Vertex {
+                                pos: wash_rect.right_top(),
+                                uv: egui::epaint::WHITE_UV,
+                                color: top_tint,
+                            });
+                            wash.vertices.push(egui::epaint::Vertex {
+                                pos: wash_rect.right_bottom(),
+                                uv: egui::epaint::WHITE_UV,
+                                color: bot_tint,
+                            });
+                            wash.vertices.push(egui::epaint::Vertex {
+                                pos: wash_rect.left_bottom(),
+                                uv: egui::epaint::WHITE_UV,
+                                color: bot_tint,
+                            });
+                            wash.add_triangle(0, 1, 2);
+                            wash.add_triangle(0, 2, 3);
+                            body_painter.add(egui::Shape::mesh(wash));
+                        }
+                        if draw_fx_box {
+                            body_painter.rect_stroke(
+                                fx_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0_f32, fx_box_border),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        body_painter.text(
+                            fx_center,
+                            Align2::CENTER_CENTER,
+                            sym.to_string(),
+                            FontId::monospace(small_font),
+                            if draw_fx_box { fx_box_letter } else { fx_color },
+                        );
+                        if let Some(ext_col) = ext_accent {
+                            let inset = if draw_fx_box { 1.0 } else { 0.0 };
+                            let pip = (4.5 * zoom).clamp(3.5, 5.5);
+                            let r = fx_rect.right() - inset;
+                            let t = fx_rect.top() + inset;
+                            let mut tri = egui::Mesh::default();
+                            tri.vertices.push(egui::epaint::Vertex {
+                                pos: Pos2::new(r - pip, t),
+                                uv: egui::epaint::WHITE_UV,
+                                color: ext_col,
+                            });
+                            tri.vertices.push(egui::epaint::Vertex {
+                                pos: Pos2::new(r, t),
+                                uv: egui::epaint::WHITE_UV,
+                                color: ext_col,
+                            });
+                            tri.vertices.push(egui::epaint::Vertex {
+                                pos: Pos2::new(r, t + pip),
+                                uv: egui::epaint::WHITE_UV,
+                                color: ext_col,
+                            });
+                            tri.add_triangle(0, 1, 2);
+                            body_painter.add(egui::Shape::mesh(tri));
+                        }
 
-                            if tl.expand_t > 0.5 {
-                                let tip = effs
-                                    .iter()
-                                    .map(|e| e.describe())
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                ui.interact(
-                                    fx_rect.expand(3.0),
-                                    egui::Id::new(("fx_tip", tl.track_idx, sp_idx)),
-                                    egui::Sense::hover(),
-                                )
-                                .on_hover_text(tip);
+                        if tl.expand_t > 0.5 {
+                            let mut tip_lines: Vec<String> =
+                                base_effs.iter().map(|e| e.describe()).collect();
+                            if is_ext_anchor && ext_count > 0 {
+                                tip_lines.extend(tr.ext_event_descriptions_at(plain));
                             }
+                            let tip = tip_lines.join("\n");
+                            ui.interact(
+                                fx_rect.expand(3.0),
+                                egui::Id::new(("fx_tip", tl.track_idx, sp_idx)),
+                                egui::Sense::hover(),
+                            )
+                            .on_hover_text(tip);
                         }
                     }
                 }
             }
 
-            // Sticky track header: Mute + Solo + HideText + Collapse icons | Track N · Instrument · Ch · Vol
+            // Sticky track header: Mute + Solo + HideText + Collapse icons | Track N · Title · Ch · Vol
             let hdr_left = (clip.left() + gutter_w + 6.0 * zoom).max(grid_origin_x + 4.0);
             let hdr_y = origin.y + tl.y_top + track_header_h * 0.5;
             let ch_zero = ch_map.get(tl.track_idx).copied().unwrap_or(0);
             let ch_disp = ch_zero + 1;
             let instr_emoji = track_instrument_emoji(tr, ch_zero == 9);
-            let instr_name = track_instrument_name(tr, ch_zero == 9);
+            let eff_title = tr.effective_title_at(active_plain, ch_zero == 9);
+            let sub_suffix = tr
+                .ext_subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let capo_suffix = tr
+                .capo
+                .filter(|&c| c > 0)
+                .map(|c| format!(" · Capo {c}"))
+                .unwrap_or_default();
+            let ext_track_rgb = tr
+                .effective_color_at(active_plain)
+                .and_then(parse_hex_rgb)
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b));
             let hdr_text = format!(
-                "{} Track {} · {} · Ch {} · Vol {}{}{}",
+                "{} Track {} · {}{} · Ch {} · Vol {}{}{}{}",
                 instr_emoji,
                 tl.track_idx + 1,
-                instr_name,
+                eff_title,
+                sub_suffix,
                 ch_disp,
                 tr.volume,
+                capo_suffix,
                 if tr.ui_muted { " [MUTED]" } else { "" },
                 if tr.ui_solo { " [SOLO]" } else { "" },
             );
@@ -888,6 +1012,23 @@ pub fn render_tab_canvas(
                 Pos2::new(text_x + hdr_galley.size().x + 6.0 * zoom, origin.y + tl.y_top + track_header_h),
             );
             painter.rect_filled(hdr_bg, CornerRadius::ZERO, bg_color);
+            if let Some(tr_rgb) = ext_track_rgb {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(hdr_bg.left(), hdr_bg.top() + 1.0),
+                        Pos2::new(hdr_bg.left() + 3.0 * zoom, hdr_bg.bottom() - 1.0),
+                    ),
+                    CornerRadius::ZERO,
+                    tr_rgb,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(text_x, hdr_bg.bottom() - 1.0),
+                        Pos2::new(hdr_bg.right() - 4.0 * zoom, hdr_bg.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.5_f32, tr_rgb),
+                );
+            }
 
             let m_bg = if tr.ui_muted {
                 [185, 65, 65]
@@ -1204,6 +1345,62 @@ pub fn render_tab_canvas(
                     ThemeColors::ca(colors.tuning_text, 220),
                 );
             }
+        }
+
+        // Extended Format section markers along the top ruler
+        for sec in &editor.song.sections {
+            if sec.space > editor.song.plain_space_count {
+                continue;
+            }
+            let sec_x = grid_origin_x + time_grid.plain_col_x(sec.space);
+            if sec_x < clip.left() + gutter_w - 4.0 || sec_x > clip.right() + 4.0 {
+                continue;
+            }
+            let sec_col = sec
+                .color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                .unwrap_or(accent_color);
+            let at_bar = editor.song.bar_lines.contains_key(&sec.space);
+            let label_x = if at_bar {
+                sec_x + 22.0 * zoom
+            } else {
+                sec_x + 4.0 * zoom
+            };
+            let sec_galley = painter.layout_no_wrap(
+                sec.name.clone(),
+                FontId::proportional((small_font * 0.92).max(8.5)),
+                sec_col,
+            );
+            let flag_rect = Rect::from_min_max(
+                Pos2::new(label_x - 3.0, ruler_rect.top() + 2.0),
+                Pos2::new(label_x + sec_galley.size().x + 3.0, ruler_rect.top() + ruler_h * 0.62),
+            );
+            painter.rect_filled(
+                flag_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(sec_col.r(), sec_col.g(), sec_col.b(), 34),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(flag_rect.left(), flag_rect.top()),
+                    Pos2::new(flag_rect.right(), flag_rect.top()),
+                ],
+                Stroke::new(2.0_f32, sec_col),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(sec_x, ruler_rect.top()),
+                    Pos2::new(sec_x, ruler_rect.bottom()),
+                ],
+                Stroke::new(1.2_f32, sec_col),
+            );
+            painter.galley(
+                Pos2::new(label_x, flag_rect.center().y - sec_galley.size().y * 0.5),
+                sec_galley,
+                sec_col,
+            );
         }
 
         // Subdivision ticks driven by the active track's spaces (including ATR notches)
@@ -1646,6 +1843,32 @@ pub fn render_tab_canvas(
                                         editor.clear_specific_track_effects_in_selection(ids, lbl);
                                         ui.close_menu();
                                     }
+                                }
+                                ui.separator();
+                                ui.weak("Rabit Extended");
+                                let ext_fx_choices: &[(&str, &[u16])] = &[
+                                    ("Track Volume (CC7)", &[track_fx::EXT_CC7]),
+                                    ("Expression (CC11)", &[track_fx::EXT_CC11]),
+                                    ("Track Title Changes", &[track_fx::EXT_TITLE]),
+                                    ("Track Color Changes", &[track_fx::EXT_COLOR]),
+                                ];
+                                for &(lbl, ids) in ext_fx_choices {
+                                    if ui.button(lbl).clicked() {
+                                        editor.clear_specific_track_effects_in_selection(ids, lbl);
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.button("All Extended Effects").clicked() {
+                                    editor.clear_specific_track_effects_in_selection(
+                                        &[
+                                            track_fx::EXT_CC7,
+                                            track_fx::EXT_CC11,
+                                            track_fx::EXT_TITLE,
+                                            track_fx::EXT_COLOR,
+                                        ],
+                                        "All Extended Effects",
+                                    );
+                                    ui.close_menu();
                                 }
                                 ui.separator();
                                 if ui.button("All Track Effects").clicked() {

@@ -5,6 +5,7 @@ mod ipc;
 mod midi;
 mod midi2tab;
 mod model;
+mod rbt_ext;
 mod tbt;
 mod theme;
 mod ui;
@@ -213,26 +214,43 @@ fn main() {
 
     let ipc_slot = Arc::new(Mutex::new(Some(ipc_handle)));
 
-    // Try OpenGL (Glow) first; if initialization fails (common on clean Windows
-    // installs with Microsoft Basic Display / OpenGL 1.1 drivers), fall back to
-    // DirectX 12 / WARP via wgpu instead of exiting silently.
+    // Prefer native Metal via Wgpu on macOS (avoiding deprecated OpenGL translation);
+    // elsewhere try OpenGL (Glow) first and fall back to Wgpu if initialization fails
+    // (common on clean Windows installs with Microsoft Basic Display / OpenGL 1.1 drivers).
+    let (primary_renderer, primary_name, fallback_renderer, fallback_name) =
+        if cfg!(target_os = "macos") {
+            (
+                eframe::Renderer::Wgpu,
+                "WGPU (Metal)",
+                eframe::Renderer::Glow,
+                "OpenGL (Glow)",
+            )
+        } else {
+            (
+                eframe::Renderer::Glow,
+                "OpenGL (Glow)",
+                eframe::Renderer::Wgpu,
+                "WGPU",
+            )
+        };
+
     SUPPRESS_PANIC_DIALOG.store(true, Ordering::SeqCst);
-    let glow_res = run_with_renderer(
-        eframe::Renderer::Glow,
+    let primary_res = run_with_renderer(
+        primary_renderer,
         icon.clone(),
         cli_paths.clone(),
         Arc::clone(&ipc_slot),
     );
     SUPPRESS_PANIC_DIALOG.store(false, Ordering::SeqCst);
 
-    let glow_err = match glow_res {
+    let primary_err = match primary_res {
         Ok(()) => return,
         Err(err) => err,
     };
 
-    let can_retry_wgpu = ipc_slot.lock().map(|g| g.is_some()).unwrap_or(false);
-    if !can_retry_wgpu {
-        let mut msg = format!("Rabit failed after startup:\n\n{glow_err}");
+    let can_retry_fallback = ipc_slot.lock().map(|g| g.is_some()).unwrap_or(false);
+    if !can_retry_fallback {
+        let mut msg = format!("Rabit failed after startup:\n\n{primary_err}");
         if let Some(log_path) = write_error_log(&msg) {
             msg.push_str(&format!("\n\nDetails saved to:\n{}", log_path.display()));
         }
@@ -240,16 +258,16 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(wgpu_err) = run_with_renderer(
-        eframe::Renderer::Wgpu,
+    if let Err(fallback_err) = run_with_renderer(
+        fallback_renderer,
         icon,
         cli_paths,
         ipc_slot,
     ) {
         let mut msg = format!(
             "Rabit could not initialize graphics rendering.\n\n\
-             OpenGL (Glow) error:\n{glow_err}\n\n\
-             WGPU fallback error:\n{wgpu_err}\n\n\
+             {primary_name} error:\n{primary_err}\n\n\
+             {fallback_name} fallback error:\n{fallback_err}\n\n\
              Make sure graphics drivers are installed (Vulkan / Metal / DirectX 12)."
         );
         if let Some(log_path) = write_error_log(&msg) {
