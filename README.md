@@ -2,11 +2,12 @@
   <img src="https://raw.githubusercontent.com/Roph/Rabit/refs/heads/main/assets/logo.png" width="280px" alt="Rabit Logo" />
 </p>
 
-# Rabit v1.2.3 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
+# Rabit v1.2.4 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
 
 **Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import with auto string/fret placement, and a tabbed UI.
 
-<p align="center"><img width="1206" height="865" alt="image" src="https://github.com/user-attachments/assets/d19f2552-c3f2-4fe6-929b-2ef44503f295" /></p>
+<p align="center"><img width="1634" height="1032" alt="image" src="https://github.com/user-attachments/assets/7c5d32fa-605a-45f0-b45b-4163a689e083" />
+</p>
 
 
 
@@ -18,7 +19,7 @@
 - **Extended Features** - Rabit supports [additional features](https://github.com/Roph/Rabit/wiki/Rabit-Extended-Data) in your songs like Track titles, sections, track color hints and even new effects like changing a track's volume over time.
 - **MIDI import** - Import regular MIDI files, either as a whole new song or pick and choose tracks from a MIDI to add to your existing Rabit song - either replacing tracks, adding as new ones, or even appending in-place.
 
-<p align="center"><img width="553" height="443" alt="image" src="https://github.com/user-attachments/assets/b455583f-7ddf-4f10-a289-66fe063ad32a" /></p>
+<p align="center"><img width="548" height="483" alt="image" src="https://github.com/user-attachments/assets/ad4429ef-080a-4581-b5bb-cf4fe652e1c9" /></p>
 
 
 - **Scarily Smart Tab writing algorithm** - Rabit will scan your imported midi and try to write the most faithful guitarist finger and fret-accurate tab from its notes for you. If you don't care about it being playable IRL and just want the raw notes or to write MIDI songs, you can go with looser restrictions that near-guarantee successful input.
@@ -27,7 +28,7 @@
 - **Smart Cross-Track Copy & Paste** - When pasting between tracks with different string counts or tunings, Rabit offers to run the same algorithm on your notes to preserve sounding pitches, or just replicate TabIt's raw paste behaviour.
 - **Clever Tuning** - Adjust a track's tuning without having to redo your notes. You may instantly auto-transpose (if possible), or trigger the same rewriting algorithm to preserve your work.
 - **Fade/Slide Controller Automation** - SuperTabit, right inside Rabit! Smoothly write a range of Volume, Pan, Modulation, Reverb, Chorus, Pitch Bend markers along with Rabit's extended Track Volume and Expression effects across a selection. *But additionally*, you can increase the resolution (places an alternate time region and fills it) and choose a plain linear or a logarithmic accelerating or decelerating curve. So, so much time saved ♥
-- **Tabbed UI** - Open many song at once, inspect another tab while a different one plays, cross-song copy paste etc.
+- **Tabbed UI** - Open many songs at once, inspect another tab while a different one plays, cross-song copy paste etc.
 - **Extra info, but less info, or more info?** - Tracks receive sticky headers that scroll with you; no more scrolling back to the beginning or checking properties to remember what's what. Tracks can also be individually soloed or muted. Hide the top/bottom text lines to save space, or collapse tracks entirely to fit more useful tracks on screen. With Rabit's extended features, tracks can have their own titles and colour hints, and these can even be updated mid-song. Zoom is also supported, as is customisable horizontal padding. 
 - **Direct rSynth Audio & MIDI Playback** - Standard MIDI output a la TabIt, but if you also use [my free rSynth synthesizer](https://github.com/Roph/rSynth), the two apps can connect to each other directly and negate the need for installing a virtual MIDI device when you want fancier samples.
 
@@ -36,28 +37,36 @@
 
 
 Some sample .tbt songs are embedded to get you started:
-<br><img width="551" height="468" alt="image" src="https://github.com/user-attachments/assets/6523196b-8032-48d8-ac6f-fd989398e645" />
+<br><img width="542" height="422" alt="image" src="https://github.com/user-attachments/assets/dec0ee79-e2d6-4ba6-9d93-d6de8ba1eba8" />
+
 
 Remap notes for pastes between incompatible tracks:
-<br><img width="459" height="133" alt="image" src="https://github.com/user-attachments/assets/fdb60ddb-dede-4e94-88c5-7fe801473317" />
+<br><img width="481" height="149" alt="image" src="https://github.com/user-attachments/assets/381bb281-04e3-4519-841f-13eb71fca639" />
+
 
 Alternate Time Regions display their ratios right on tracks:
-<br><img width="343" height="148" alt="alternate-time-region" src="https://github.com/user-attachments/assets/71f1fd95-52b4-4bfe-a5a4-c6cd59633fdb" />
+<br><img width="925" height="235" alt="image" src="https://github.com/user-attachments/assets/54fd79c4-388b-4926-839b-a09a20d503f0" />
+
 
 Track effects all show at once:
-<br><img width="711" height="416" alt="image" src="https://github.com/user-attachments/assets/20f8b749-4e6a-415d-826d-05a03a53baa8" />
+<br><img width="751" height="543" alt="image" src="https://github.com/user-attachments/assets/9f600853-7cdf-4bfe-a280-8c8b0566cd9b" />
+
 
 Extended Metadata too:
-<br><img width="493" height="597" alt="image" src="https://github.com/user-attachments/assets/ac035dff-fc9c-4763-94ec-4b88aac58f0a" />
+<br><img width="546" height="604" alt="image" src="https://github.com/user-attachments/assets/489c58ae-9aec-4a13-9075-f011f6f882ff" />
+
 
 Full theme support, in a shareable format:
-<br><img width="835" height="494" alt="options-themes-songs" src="https://github.com/user-attachments/assets/238155b6-4426-46fc-9593-4e0dc0ddc347" />
+<br><img width="549" height="483" alt="image" src="https://github.com/user-attachments/assets/053d8375-4158-4379-a263-1cfc9cc477f6" />
+
 
 Yes, a blinding TabIt inspired theme is included...
-<br><img width="608" height="245" alt="multi-tab-bar" src="https://github.com/user-attachments/assets/187b6951-f7f0-463a-92ac-804811b2dcf1" />
+<br><img width="1627" height="1032" alt="image" src="https://github.com/user-attachments/assets/1e0279f2-2189-4986-9ab8-bb17871da1f9" />
+
 
 SuperTabit, built in and enhanced.
-<br><img width="480" height="329" alt="image" src="https://github.com/user-attachments/assets/1a9abb88-6a02-4a77-98de-cccbed4d2ca3" />
+<br><img width="472" height="363" alt="image" src="https://github.com/user-attachments/assets/f8ca2248-fde7-4767-b1e4-a887ccb926fa" />
+
 
 
 [Connect directly with rSynth](https://github.com/Roph/rSynth) for MIDI driver/device-free fancier playback:
