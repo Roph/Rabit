@@ -107,6 +107,9 @@ pub struct RabitApp {
     playback_start_pos: Option<(usize, usize)>,
     was_playing: bool,
     allow_close: bool,
+    #[allow(dead_code)]
+    win_v_was_down: bool,
+    paste_event_suppress_until: Option<Instant>,
     _ipc_handle: Option<IpcPrimaryHandle>,
     ipc_rx: Option<mpsc::Receiver<IpcCommand>>,
 }
@@ -153,6 +156,8 @@ impl RabitApp {
             playback_start_pos: None,
             was_playing: false,
             allow_close: false,
+            win_v_was_down: false,
+            paste_event_suppress_until: None,
             options,
             midi,
             dialog: ActiveDialog::None,
@@ -1217,6 +1222,24 @@ impl RabitApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        // egui-winit 0.31 swallows Ctrl+V (no Key::V event and no Event::Paste) whenever the OS
+        // clipboard is empty or holds non-text (e.g. an image). Detect the physical V edge on
+        // Windows so pasting Rabit's internal note clipboard always works reliably.
+        #[cfg(target_os = "windows")]
+        let win_v_edge = {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(v_key: i32) -> i16;
+            }
+            const VK_V: i32 = 0x56;
+            let v_down = unsafe { (GetAsyncKeyState(VK_V) as u16 & 0x8000) != 0 };
+            let edge = v_down && !self.win_v_was_down;
+            self.win_v_was_down = v_down;
+            edge
+        };
+        #[cfg(not(target_os = "windows"))]
+        let win_v_edge = false;
+
         let dialog_open = !matches!(self.dialog, ActiveDialog::None);
         if dialog_open {
             if matches!(self.dialog, ActiveDialog::Error(_))
@@ -1239,6 +1262,7 @@ impl RabitApp {
         let ctrl = mods.ctrl || mods.command;
         let shift = mods.shift;
         let alt = mods.alt;
+        let focused = ctx.input(|i| i.focused);
         let key_del_or_ins = ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Insert));
 
         let mut want_cut = false;
@@ -1281,7 +1305,17 @@ impl RabitApp {
             self.current_editor_mut().copy(false);
             return;
         }
-        if want_paste || (ctrl && ctx.input(|i| i.key_pressed(Key::V))) {
+        let hw_paste = win_v_edge && ctrl && !alt && focused;
+        let now = Instant::now();
+        let paste_suppressed = self
+            .paste_event_suppress_until
+            .is_some_and(|until| now < until);
+        if hw_paste {
+            self.paste_event_suppress_until = Some(now + Duration::from_millis(80));
+            self.trigger_paste();
+            return;
+        }
+        if !paste_suppressed && (want_paste || (ctrl && ctx.input(|i| i.key_pressed(Key::V)))) {
             self.trigger_paste();
             return;
         }

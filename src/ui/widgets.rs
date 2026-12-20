@@ -166,6 +166,7 @@ pub fn modern_window(
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
+        .movable(false)
         .auto_sized()
         .current_pos(pos)
         .frame(frame)
@@ -856,7 +857,9 @@ pub fn modern_number_box<Num: egui::emath::Numeric>(
             v.widgets.active.bg_stroke = Stroke::NONE;
             v.widgets.hovered.expansion = 0.0;
             v.widgets.active.expansion = 0.0;
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
             v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
             ui.add_sized(
                 Vec2::new(ui.available_width(), 16.0),
                 egui::DragValue::new(val).range(range),
@@ -933,6 +936,7 @@ pub fn modern_combo<R>(
         v.widgets.inactive.bg_fill = palette.input_bg;
         v.widgets.inactive.weak_bg_fill = palette.input_bg;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
         v.widgets.inactive.corner_radius = CornerRadius::same(4);
         v.widgets.hovered.bg_fill = palette.surface;
         v.widgets.hovered.weak_bg_fill = palette.surface;
@@ -943,11 +947,13 @@ pub fn modern_combo<R>(
         v.widgets.active.bg_fill = palette.surface;
         v.widgets.active.weak_bg_fill = palette.surface;
         v.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
         v.widgets.active.corner_radius = CornerRadius::same(4);
         v.widgets.active.expansion = 0.0;
         v.widgets.open.bg_fill = palette.surface;
         v.widgets.open.weak_bg_fill = palette.surface;
         v.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+        v.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
         v.widgets.open.corner_radius = CornerRadius::same(4);
         ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
         ui.spacing_mut().interact_size.y = 22.0;
