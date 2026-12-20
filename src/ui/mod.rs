@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod dialogs;
+pub mod widgets;
 
 use crate::editor::{EditorState, FadeShape, MidiExistingPlacement, PastePrep, PlayWhileEditingMode};
 use crate::ipc::{bring_app_to_foreground, IpcCommand, IpcPrimaryHandle};
@@ -4062,7 +4063,9 @@ impl RabitApp {
         let center_w = 46.0 + 10.0 + 48.0 + 8.0 + 36.0 + 8.0 + 36.0 + 10.0 + 84.0;
         let time_zone_w = 176.0_f32;
         let right_pill_w = time_zone_w + 92.0;
-        let right_w = right_pill_w + 8.0 + 36.0;
+        let opts_btn_w = 40.0_f32;
+        let opts_gap = 4.0_f32;
+        let right_w = right_pill_w + 8.0 + 36.0 + opts_gap + opts_btn_w;
         let min_gap = 14.0_f32;
 
         egui::TopBottomPanel::top("rabit_toolbar")
@@ -4566,7 +4569,6 @@ impl RabitApp {
                     surface,
                     accent_c,
                     text_fg,
-                    icon_fg,
                     disabled_fg,
                     if play_repeats {
                         "Playing repeats (click to ignore)"
@@ -4594,7 +4596,6 @@ impl RabitApp {
                     surface,
                     accent_c,
                     text_fg,
-                    icon_fg,
                     disabled_fg,
                     if rewind_on {
                         "Rewind on Stop: On (F9 to toggle)"
@@ -4745,6 +4746,53 @@ impl RabitApp {
                 if metro_resp.clicked() {
                     self.toggle_metronome();
                 }
+
+                // Options cog button (far right edge, hover-fade label like left actions)
+                let opts_rect = Rect::from_min_size(
+                    Pos2::new(right_x + right_pill_w + 8.0 + 36.0 + opts_gap, row_rect.top()),
+                    Vec2::new(opts_btn_w, bar_h),
+                );
+                let opts_hovered = ctx
+                    .pointer_hover_pos()
+                    .is_some_and(|p| opts_rect.contains(p));
+                let opts_label_t = ctx.animate_bool_with_time(
+                    ui.make_persistent_id("modern_tb_opts_label"),
+                    opts_hovered,
+                    0.16,
+                );
+                if modern_tb_icon_btn(
+                    ui,
+                    opts_rect,
+                    "options",
+                    "Options",
+                    opts_label_t,
+                    true,
+                    surface,
+                    text_fg,
+                    disabled_fg,
+                    if cfg!(target_os = "macos") {
+                        "Options... (Cmd+,)"
+                    } else {
+                        "Options... (Ctrl+,)"
+                    },
+                    |p, c, _| {
+                        p.text(
+                            c,
+                            Align2::CENTER_CENTER,
+                            icon::GEAR,
+                            FontId::proportional(18.0),
+                            icon_fg,
+                        );
+                    },
+                )
+                .clicked()
+                {
+                    self.dialog = ActiveDialog::Options {
+                        tab: OptionsTab::General,
+                        draft: self.options.clone(),
+                        new_theme_name: String::new(),
+                    };
+                }
             });
     }
 }
@@ -4814,7 +4862,6 @@ fn modern_tb_pill_toggle(
     surface: Color32,
     accent_c: Color32,
     text_fg: Color32,
-    icon_fg: Color32,
     disabled_fg: Color32,
     tooltip: &str,
 ) -> egui::Response {
@@ -4824,7 +4871,7 @@ fn modern_tb_pill_toggle(
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), surface);
     }
-    let glyph_fg = if active { accent_c } else { icon_fg };
+    let glyph_fg = if active { accent_c } else { disabled_fg };
     let label_fg = if active { text_fg } else { disabled_fg };
     ui.painter().text(
         Pos2::new(rect.left() + 14.0, rect.center().y),
