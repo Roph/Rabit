@@ -82,7 +82,8 @@ pub const STRING_EFFECTS: &[StringEffectMeta] = &[
 ];
 
 pub fn string_effect_from_char(ch: char) -> Option<u8> {
-    STRING_EFFECTS.iter().find(|e| e.symbol == ch).map(|e| e.code)
+    let lower = ch.to_ascii_lowercase();
+    STRING_EFFECTS.iter().find(|e| e.symbol == lower).map(|e| e.code)
 }
 
 pub mod track_fx {
@@ -754,6 +755,22 @@ impl Song {
             }
         }
         bar
+    }
+
+    pub fn status_info_summary(&self) -> Option<String> {
+        let parts: Vec<&str> = [
+            self.metadata.title.trim(),
+            self.metadata.artist.trim(),
+            self.metadata.transcribed_by.trim(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" / "))
+        }
     }
 
     pub fn compute_midi_channel_map(&self) -> Vec<u8> {

@@ -360,6 +360,118 @@ impl EditorState {
         self.digit_session = None;
     }
 
+    pub fn move_cursor_track(&mut self, delta: isize, extend_selection: bool) {
+        if delta == 0 || self.song.tracks.is_empty() {
+            return;
+        }
+        let old_ti = self.cursor.track_idx.min(self.song.tracks.len() - 1);
+        let old_sp = self.cursor.space_idx;
+        let next_ti = (old_ti as isize + delta)
+            .clamp(0, (self.song.tracks.len() as isize - 1).max(0)) as usize;
+        if next_ti == old_ti {
+            if extend_selection && self.selection.is_some() && !self.select_all_tracks {
+                self.select_all_tracks = true;
+                self.status_notice = Some("Selection Mode: All Tracks".to_string());
+            }
+            return;
+        }
+        let cur_plain = self.song.tracks[old_ti].track_space_to_plain(old_sp);
+        let next_sp = self.song.tracks[next_ti].plain_to_track_space(cur_plain);
+        if extend_selection {
+            let anchor = self.selection_anchor.unwrap_or((old_ti, old_sp));
+            let anchor_plain = self
+                .song
+                .tracks
+                .get(anchor.0)
+                .map_or(0, |t| t.track_space_to_plain(anchor.1));
+            let anchor_on_next = self.song.tracks[next_ti].plain_to_track_space(anchor_plain);
+            self.selection_anchor = Some((next_ti, anchor_on_next));
+            self.selection = Some(SelectionRange {
+                track_idx: next_ti,
+                start_space: anchor_on_next.min(next_sp),
+                end_space: anchor_on_next.max(next_sp),
+            });
+            if !self.select_all_tracks {
+                self.select_all_tracks = true;
+                self.status_notice = Some("Selection Mode: All Tracks".to_string());
+            }
+        } else {
+            self.selection = None;
+            self.selection_anchor = None;
+            self.select_all_tracks = false;
+        }
+        self.cursor.track_idx = next_ti;
+        self.cursor.space_idx = next_sp;
+        self.clamp_cursor();
+        self.digit_session = None;
+    }
+
+    pub fn move_cursor_staff_break(&mut self, delta: isize, extend_selection: bool) {
+        if delta == 0 {
+            return;
+        }
+        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
+        let cur_plain = tr.track_space_to_plain(self.cursor.space_idx);
+        let breaks: Vec<usize> = self
+            .song
+            .bar_lines
+            .iter()
+            .filter(|(_, b)| b.is_double_bar)
+            .map(|(&p, _)| p)
+            .collect();
+        let target_plain = if delta < 0 {
+            breaks.iter().copied().rfind(|&p| p < cur_plain).unwrap_or(0)
+        } else {
+            let Some(tp) = breaks.iter().copied().find(|&p| p > cur_plain) else {
+                return;
+            };
+            tp
+        };
+        let next_sp = tr.plain_to_track_space(target_plain);
+        let old_sp = self.cursor.space_idx;
+        if extend_selection {
+            let anchor = self.selection_anchor.unwrap_or((self.cursor.track_idx, old_sp));
+            self.selection_anchor = Some(anchor);
+            self.selection = Some(SelectionRange {
+                track_idx: self.cursor.track_idx,
+                start_space: anchor.1.min(next_sp),
+                end_space: anchor.1.max(next_sp),
+            });
+        } else {
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        self.cursor.space_idx = next_sp;
+        self.digit_session = None;
+    }
+
+    pub fn move_cursor_song_edge(&mut self, to_end: bool, extend_selection: bool) {
+        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
+        let next_sp = if to_end {
+            tr.spaces
+                .iter()
+                .rposition(|sp| sp.notes.iter().any(|&n| n != 0))
+                .unwrap_or_else(|| tr.spaces.len().saturating_sub(1))
+        } else {
+            0
+        };
+        let old_sp = self.cursor.space_idx;
+        if extend_selection {
+            let anchor = self.selection_anchor.unwrap_or((self.cursor.track_idx, old_sp));
+            self.selection_anchor = Some(anchor);
+            self.selection = Some(SelectionRange {
+                track_idx: self.cursor.track_idx,
+                start_space: anchor.1.min(next_sp),
+                end_space: anchor.1.max(next_sp),
+            });
+        } else {
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        self.cursor.space_idx = next_sp;
+        self.digit_session = None;
+    }
+
     pub fn begin_drag_selection(&mut self, track_idx: usize, space_idx: usize, visual_string: isize) {
         self.cursor = CursorPos {
             track_idx,
@@ -671,6 +783,50 @@ impl EditorState {
         *cell = if *cell == code { 0 } else { code };
     }
 
+    pub fn toggle_track_stroke(&mut self, down: bool) {
+        let ti = self.cursor.track_idx;
+        let sp = self.cursor.space_idx;
+        let Some(tr) = self.song.tracks.get(ti) else { return };
+        if sp >= tr.spaces.len() {
+            return;
+        }
+        let target_id = if down {
+            track_fx::STROKE_DOWN
+        } else {
+            track_fx::STROKE_UP
+        };
+        let other_id = if down {
+            track_fx::STROKE_UP
+        } else {
+            track_fx::STROKE_DOWN
+        };
+        self.push_undo();
+        let list = self.song.tracks[ti].track_effects.entry(sp).or_default();
+        let had_target = list.iter().any(|fx| fx.id == target_id);
+        list.retain(|fx| fx.id != target_id && fx.id != other_id);
+        if !had_target {
+            list.push(TrackEffectChange {
+                id: target_id,
+                value: 0,
+            });
+            self.last_track_fx_id = Some(target_id);
+            self.status_notice = Some(if down {
+                "Added Stroke Down.".to_string()
+            } else {
+                "Added Stroke Up.".to_string()
+            });
+        } else {
+            if list.is_empty() {
+                self.song.tracks[ti].track_effects.remove(&sp);
+            }
+            self.status_notice = Some(if down {
+                "Removed Stroke Down.".to_string()
+            } else {
+                "Removed Stroke Up.".to_string()
+            });
+        }
+    }
+
     /// Pitch-preserving vertical move across adjacent strings (aborts if out-of-range or occupied).
     pub fn move_note_vertical(&mut self, visual_dir: isize) -> bool {
         let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return false };
@@ -727,24 +883,8 @@ impl EditorState {
         true
     }
 
-    pub fn shift_notes(&mut self, all_tracks: bool, dir: isize) -> Result<(), String> {
-        if dir == 0 {
-            return Ok(());
-        }
-        let indices: Vec<usize> = if all_tracks {
-            (0..self.song.tracks.len()).collect()
-        } else {
-            vec![self.cursor.track_idx]
-        };
-        let anchor_sp = self.cursor.space_idx;
-        let anchor_plain = self
-            .song
-            .tracks
-            .get(self.cursor.track_idx)
-            .map_or(0, |t| t.track_space_to_plain(anchor_sp));
-
-        // Validate before mutating: inserting/deleting inside an ATR is disallowed in TabIt
-        for &ti in &indices {
+    fn validate_shift_notes(&self, indices: &[usize], anchor_sp: usize, anchor_plain: usize, dir: isize) -> Result<(), String> {
+        for &ti in indices {
             let Some(tr) = self.song.tracks.get(ti) else { continue };
             let start = if ti == self.cursor.track_idx {
                 anchor_sp
@@ -772,9 +912,11 @@ impl EditorState {
                 );
             }
         }
+        Ok(())
+    }
 
-        self.push_undo();
-        for ti in indices {
+    fn apply_shift_notes_unlocked(&mut self, indices: &[usize], anchor_sp: usize, anchor_plain: usize, dir: isize) {
+        for &ti in indices {
             let Some(tr) = self.song.tracks.get_mut(ti) else { continue };
             let start = if ti == self.cursor.track_idx {
                 anchor_sp
@@ -816,16 +958,9 @@ impl EditorState {
                 tr.shift_ext_events(plain_start, -1);
             }
         }
-        Ok(())
     }
 
-    pub fn shift_bar_lines(&mut self, dir: isize) {
-        if dir == 0 {
-            return;
-        }
-        let Some(tr) = self.current_track() else { return };
-        let plain = tr.track_space_to_plain(self.cursor.space_idx);
-        self.push_undo();
+    fn apply_shift_bars_unlocked(&mut self, plain: usize, dir: isize) {
         let max_sp = self.song.plain_space_count;
         let mut next_bars = BTreeMap::new();
         for (&pos, &bl) in &self.song.bar_lines {
@@ -839,6 +974,58 @@ impl EditorState {
             }
         }
         self.song.bar_lines = next_bars;
+    }
+
+    pub fn shift_notes(&mut self, all_tracks: bool, dir: isize) -> Result<(), String> {
+        if dir == 0 {
+            return Ok(());
+        }
+        let indices: Vec<usize> = if all_tracks {
+            (0..self.song.tracks.len()).collect()
+        } else {
+            vec![self.cursor.track_idx]
+        };
+        let anchor_sp = self.cursor.space_idx;
+        let anchor_plain = self
+            .song
+            .tracks
+            .get(self.cursor.track_idx)
+            .map_or(0, |t| t.track_space_to_plain(anchor_sp));
+
+        self.validate_shift_notes(&indices, anchor_sp, anchor_plain, dir)?;
+        self.push_undo();
+        self.apply_shift_notes_unlocked(&indices, anchor_sp, anchor_plain, dir);
+        Ok(())
+    }
+
+    pub fn shift_bar_lines(&mut self, dir: isize) {
+        if dir == 0 {
+            return;
+        }
+        let Some(tr) = self.current_track() else { return };
+        let plain = tr.track_space_to_plain(self.cursor.space_idx);
+        self.push_undo();
+        self.apply_shift_bars_unlocked(plain, dir);
+    }
+
+    pub fn shift_notes_and_bars(&mut self, dir: isize) -> Result<(), String> {
+        if dir == 0 {
+            return Ok(());
+        }
+        let indices: Vec<usize> = (0..self.song.tracks.len()).collect();
+        let anchor_sp = self.cursor.space_idx;
+        let anchor_plain = self
+            .song
+            .tracks
+            .get(self.cursor.track_idx)
+            .map_or(0, |t| t.track_space_to_plain(anchor_sp));
+
+        self.validate_shift_notes(&indices, anchor_sp, anchor_plain, dir)?;
+        self.push_undo();
+        self.apply_shift_notes_unlocked(&indices, anchor_sp, anchor_plain, dir);
+        self.apply_shift_bars_unlocked(anchor_plain, dir);
+        self.song.shift_sections(anchor_plain, dir);
+        Ok(())
     }
 
     pub fn copy(&mut self, cut: bool) {
@@ -1287,146 +1474,6 @@ impl EditorState {
             .copied()
             .unwrap_or(self.song.plain_space_count);
         (start, end.max(start + 1))
-    }
-
-    /// Duplicates the bar at the cursor across all tracks immediately after the current bar.
-    pub fn duplicate_current_bar(&mut self) {
-        let (bar_start, bar_end) = self.current_bar_plain_bounds();
-        let bar_len = bar_end - bar_start;
-        self.push_undo();
-
-        // Shift bar lines at or after bar_end forward by bar_len, preserving bars inside [bar_start, bar_end)
-        let mut next_bars = BTreeMap::new();
-        for (&pos, &bl) in &self.song.bar_lines {
-            if pos <= bar_end {
-                next_bars.insert(pos, bl);
-            } else {
-                next_bars.insert(pos + bar_len, bl);
-            }
-        }
-        // Insert new closing bar line for duplicated bar
-        next_bars.entry(bar_end + bar_len).or_insert_with(BarLine::default);
-        self.song.bar_lines = next_bars;
-        self.song.plain_space_count += bar_len;
-        self.song.shift_sections(bar_end, bar_len as isize);
-
-        for tr in &mut self.song.tracks {
-            let s0 = tr.plain_to_track_space(bar_start);
-            let s1 = tr.plain_to_track_space(bar_end).min(tr.spaces.len());
-            if s1 <= s0 {
-                continue;
-            }
-            let slice = tr.spaces[s0..s1].to_vec();
-            let slice_len = slice.len();
-            tr.spaces.splice(s1..s1, slice);
-
-            let mut updated_fx = BTreeMap::new();
-            for (&sp, effs) in &tr.track_effects {
-                if sp < s1 {
-                    updated_fx.insert(sp, effs.clone());
-                    if sp >= s0 {
-                        updated_fx.insert(sp + slice_len, effs.clone());
-                    }
-                } else {
-                    updated_fx.insert(sp + slice_len, effs.clone());
-                }
-            }
-            tr.track_effects = updated_fx;
-
-            fn dup_ext<T: Clone>(map: &mut BTreeMap<usize, T>, bar_start: usize, bar_end: usize, bar_len: usize) {
-                let old = std::mem::take(map);
-                for (p, v) in old {
-                    if p < bar_end {
-                        map.insert(p, v.clone());
-                        if p >= bar_start {
-                            map.insert(p + bar_len, v);
-                        }
-                    } else {
-                        map.insert(p + bar_len, v);
-                    }
-                }
-            }
-            dup_ext(&mut tr.ext_cc7, bar_start, bar_end, bar_len);
-            dup_ext(&mut tr.ext_cc11, bar_start, bar_end, bar_len);
-            dup_ext(&mut tr.ext_titles, bar_start, bar_end, bar_len);
-            dup_ext(&mut tr.ext_colors, bar_start, bar_end, bar_len);
-        }
-        self.status_notice = Some(format!("Duplicated {bar_len}-space bar."));
-    }
-
-    /// Copies the current bar's contents and overwrites the next bar on the active track.
-    pub fn paste_bar_into_next(&mut self) {
-        let (bar_start, bar_end) = self.current_bar_plain_bounds();
-        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return };
-        let s0 = tr.plain_to_track_space(bar_start);
-        let s1 = tr.plain_to_track_space(bar_end).min(tr.spaces.len());
-        if s1 <= s0 {
-            return;
-        }
-        let len = s1 - s0;
-        let dst0 = s1;
-        if dst0 >= tr.spaces.len() {
-            self.status_notice = Some("No following bar to paste into — try Duplicate Bar instead.".to_string());
-            return;
-        }
-        self.push_undo();
-        let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
-        let src_spaces = tr_mut.spaces[s0..s1].to_vec();
-        let mut copied_fx = Vec::new();
-        let mut copied_c7 = Vec::new();
-        let mut copied_c11 = Vec::new();
-        let mut copied_titles = Vec::new();
-        let mut copied_colors = Vec::new();
-        for offset in 0..len {
-            if dst0 + offset >= tr_mut.spaces.len() {
-                break;
-            }
-            tr_mut.spaces[dst0 + offset] = src_spaces[offset].clone();
-            if let Some(effs) = tr_mut.track_effects.get(&(s0 + offset)) {
-                copied_fx.push((dst0 + offset, effs.clone()));
-            } else {
-                tr_mut.track_effects.remove(&(dst0 + offset));
-            }
-            let src_p = tr_mut.track_space_to_plain(s0 + offset);
-            let dst_p = tr_mut.track_space_to_plain(dst0 + offset);
-            if let Some(&v) = tr_mut.ext_cc7.get(&src_p) {
-                copied_c7.push((dst_p, v));
-            } else {
-                tr_mut.ext_cc7.remove(&dst_p);
-            }
-            if let Some(&v) = tr_mut.ext_cc11.get(&src_p) {
-                copied_c11.push((dst_p, v));
-            } else {
-                tr_mut.ext_cc11.remove(&dst_p);
-            }
-            if let Some(s) = tr_mut.ext_titles.get(&src_p) {
-                copied_titles.push((dst_p, s.clone()));
-            } else {
-                tr_mut.ext_titles.remove(&dst_p);
-            }
-            if let Some(s) = tr_mut.ext_colors.get(&src_p) {
-                copied_colors.push((dst_p, s.clone()));
-            } else {
-                tr_mut.ext_colors.remove(&dst_p);
-            }
-        }
-        for (dst, effs) in copied_fx {
-            tr_mut.track_effects.insert(dst, effs);
-        }
-        for (p, v) in copied_c7 {
-            tr_mut.ext_cc7.insert(p, v);
-        }
-        for (p, v) in copied_c11 {
-            tr_mut.ext_cc11.insert(p, v);
-        }
-        for (p, s) in copied_titles {
-            tr_mut.ext_titles.insert(p, s);
-        }
-        for (p, s) in copied_colors {
-            tr_mut.ext_colors.insert(p, s);
-        }
-        self.cursor.space_idx = dst0;
-        self.status_notice = Some("Copied current bar into next bar.".to_string());
     }
 
     pub fn insert_chord(&mut self, root_fret: u8, template_idx: usize, start_visual_str: usize) -> bool {

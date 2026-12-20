@@ -146,6 +146,22 @@ pub struct ImportMidiState {
     pub conflict_flash: Option<(usize, usize, Instant)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackEffectFocus {
+    None,
+    Tempo,
+    Instrument,
+    Volume,
+    Controller,
+    Pan,
+    PitchBend,
+    Reverb,
+    Modulation,
+    Chorus,
+    ExtCc7,
+    ExtCc11,
+}
+
 #[derive(Clone, Debug)]
 pub enum ActiveDialog {
     None,
@@ -170,6 +186,7 @@ pub enum ActiveDialog {
         tuning_error: Option<String>,
     },
     TrackEffects {
+        initial_focus: TrackEffectFocus,
         track_idx: usize,
         space_idx: usize,
         en_tempo: bool,
@@ -921,6 +938,7 @@ pub fn render_active_dialog(
                 });
         }
         ActiveDialog::TrackEffects {
+            initial_focus,
             track_idx,
             space_idx,
             en_tempo,
@@ -960,6 +978,58 @@ pub fn render_active_dialog(
             let sp = *space_idx;
             let is_ch10 = editor.song.compute_midi_channel_map().get(ti).copied() == Some(9);
 
+            let mut focus_req = std::mem::replace(initial_focus, TrackEffectFocus::None);
+            if focus_req == TrackEffectFocus::None && !ctx.wants_keyboard_input() {
+                let jump = ctx.input(|i| {
+                    if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+                        return TrackEffectFocus::None;
+                    }
+                    if i.key_pressed(egui::Key::T) {
+                        TrackEffectFocus::Tempo
+                    } else if i.key_pressed(egui::Key::I) {
+                        TrackEffectFocus::Instrument
+                    } else if i.key_pressed(egui::Key::V) {
+                        TrackEffectFocus::Volume
+                    } else if i.key_pressed(egui::Key::P) {
+                        TrackEffectFocus::Pan
+                    } else if i.key_pressed(egui::Key::B) {
+                        TrackEffectFocus::PitchBend
+                    } else if i.key_pressed(egui::Key::R) {
+                        TrackEffectFocus::Reverb
+                    } else if i.key_pressed(egui::Key::M) {
+                        TrackEffectFocus::Modulation
+                    } else if i.key_pressed(egui::Key::C) {
+                        TrackEffectFocus::Chorus
+                    } else if i.key_pressed(egui::Key::L) {
+                        TrackEffectFocus::ExtCc7
+                    } else if i.key_pressed(egui::Key::E) {
+                        TrackEffectFocus::ExtCc11
+                    } else {
+                        TrackEffectFocus::None
+                    }
+                });
+                if jump != TrackEffectFocus::None {
+                    focus_req = jump;
+                }
+            }
+            match focus_req {
+                TrackEffectFocus::Tempo => *en_tempo = true,
+                TrackEffectFocus::Instrument => *en_instr = true,
+                TrackEffectFocus::Volume => *en_volume = true,
+                TrackEffectFocus::Pan => *en_pan = true,
+                TrackEffectFocus::PitchBend => *en_pitch_bend = true,
+                TrackEffectFocus::Reverb => *en_reverb = true,
+                TrackEffectFocus::Modulation => *en_modulation = true,
+                TrackEffectFocus::Chorus => *en_chorus = true,
+                TrackEffectFocus::ExtCc7 => *en_ext_cc7 = true,
+                TrackEffectFocus::ExtCc11 => *en_ext_cc11 = true,
+                TrackEffectFocus::Controller | TrackEffectFocus::None => {}
+            }
+
+            let had_kb_input = ctx.wants_keyboard_input();
+            let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut any_input_confirmed = false;
+
             egui::Window::new(format!("Create Track Effects — Track {} Space {}", ti + 1, sp + 1))
                 .collapsible(false)
                 .resizable(true)
@@ -972,8 +1042,17 @@ pub fn render_active_dialog(
                         cols[0].add_space(4.0);
 
                         cols[0].horizontal(|ui| {
-                            ui.checkbox(en_tempo, "Tempo:");
-                            ui.add_enabled(*en_tempo, egui::DragValue::new(tempo_val).range(30..=500));
+                            ui.checkbox(en_tempo, "Tempo (T):");
+                            let r = ui.add_enabled(
+                                *en_tempo,
+                                egui::DragValue::new(tempo_val).range(30..=500),
+                            );
+                            if focus_req == TrackEffectFocus::Tempo {
+                                r.request_focus();
+                            }
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                             if ui.add_enabled(*en_tempo, egui::Button::new("Tap...")).clicked() {
                                 *tap_open = !*tap_open;
                             }
@@ -1008,7 +1087,7 @@ pub fn render_active_dialog(
 
                         cols[0].add_space(4.0);
                         cols[0].horizontal(|ui| {
-                            ui.checkbox(en_instr, "Instrument:");
+                            ui.checkbox(en_instr, "Instrument (I):");
                             let cur_em = if is_ch10 {
                                 gm_drum_kit_emoji(*prog_val)
                             } else {
@@ -1022,24 +1101,30 @@ pub fn render_active_dialog(
                                     .copied()
                                     .unwrap_or("Instrument")
                             };
-                            ui.add_enabled_ui(*en_instr, |ui| {
-                                egui::ComboBox::from_id_salt("fx_prog_combo")
-                                    .width(205.0)
-                                    .selected_text(format!("{cur_em} {}: {cur_n}", *prog_val))
-                                    .show_ui(ui, |ui| {
-                                        if is_ch10 {
-                                            for &(i, n) in GM_DRUM_KITS {
-                                                let em = gm_drum_kit_emoji(i);
-                                                ui.selectable_value(prog_val, i, format!("{em} {i}: {n}"));
+                            let combo_resp = ui
+                                .add_enabled_ui(*en_instr, |ui| {
+                                    egui::ComboBox::from_id_salt("fx_prog_combo")
+                                        .width(205.0)
+                                        .selected_text(format!("{cur_em} {}: {cur_n}", *prog_val))
+                                        .show_ui(ui, |ui| {
+                                            if is_ch10 {
+                                                for &(i, n) in GM_DRUM_KITS {
+                                                    let em = gm_drum_kit_emoji(i);
+                                                    ui.selectable_value(prog_val, i, format!("{em} {i}: {n}"));
+                                                }
+                                            } else {
+                                                for (i, n) in GM_INSTRUMENTS.iter().enumerate() {
+                                                    let em = gm_instrument_emoji(i as u8);
+                                                    ui.selectable_value(prog_val, i as u8, format!("{em} {i}: {n}"));
+                                                }
                                             }
-                                        } else {
-                                            for (i, n) in GM_INSTRUMENTS.iter().enumerate() {
-                                                let em = gm_instrument_emoji(i as u8);
-                                                ui.selectable_value(prog_val, i as u8, format!("{em} {i}: {n}"));
-                                            }
-                                        }
-                                    });
-                            });
+                                        })
+                                        .response
+                                })
+                                .inner;
+                            if focus_req == TrackEffectFocus::Instrument {
+                                combo_resp.request_focus();
+                            }
                         });
                         cols[0].horizontal(|ui| {
                             ui.add_space(22.0);
@@ -1048,20 +1133,32 @@ pub fn render_active_dialog(
                         cols[0].horizontal(|ui| {
                             ui.add_space(22.0);
                             ui.add_enabled(*en_instr, egui::Checkbox::new(use_bank, "Select Bank:"));
-                            ui.add_enabled(
+                            let r = ui.add_enabled(
                                 *en_instr && *use_bank,
                                 egui::DragValue::new(bank_val).range(0..=127),
                             );
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                         });
 
                         cols[0].add_space(6.0);
                         cols[0].horizontal(|ui| {
-                            ui.checkbox(en_volume, "Volume:");
+                            ui.checkbox(en_volume, "Volume (V):");
                             ui.add_enabled(
                                 *en_volume,
                                 egui::Slider::new(vol_val, 0..=127).show_value(false),
                             );
-                            ui.add_enabled(*en_volume, egui::DragValue::new(vol_val).range(0..=127));
+                            let r = ui.add_enabled(
+                                *en_volume,
+                                egui::DragValue::new(vol_val).range(0..=127),
+                            );
+                            if focus_req == TrackEffectFocus::Volume {
+                                r.request_focus();
+                            }
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                         });
 
                         cols[0].add_space(6.0);
@@ -1081,59 +1178,91 @@ pub fn render_active_dialog(
                             .num_columns(3)
                             .spacing([8.0, 10.0])
                             .show(&mut cols[1], |ui| {
-                                ui.checkbox(en_pitch_bend, "Pitch Bend:");
+                                ui.checkbox(en_pitch_bend, "Pitch Bend (B):");
                                 ui.add_enabled(
                                     *en_pitch_bend,
                                     egui::Slider::new(pb_val, -2400..=2400).show_value(false),
                                 );
-                                ui.add_enabled(
+                                let r = ui.add_enabled(
                                     *en_pitch_bend,
                                     egui::DragValue::new(pb_val).range(-2400..=2400),
                                 );
+                                if focus_req == TrackEffectFocus::PitchBend {
+                                    r.request_focus();
+                                }
+                                if enter_pressed && r.lost_focus() {
+                                    any_input_confirmed = true;
+                                }
                                 ui.end_row();
 
-                                ui.checkbox(en_modulation, "Modulation:");
+                                ui.checkbox(en_modulation, "Modulation (M):");
                                 ui.add_enabled(
                                     *en_modulation,
                                     egui::Slider::new(mod_val, 0..=127).show_value(false),
                                 );
-                                ui.add_enabled(
+                                let r = ui.add_enabled(
                                     *en_modulation,
                                     egui::DragValue::new(mod_val).range(0..=127),
                                 );
+                                if focus_req == TrackEffectFocus::Modulation {
+                                    r.request_focus();
+                                }
+                                if enter_pressed && r.lost_focus() {
+                                    any_input_confirmed = true;
+                                }
                                 ui.end_row();
 
-                                ui.checkbox(en_pan, "Pan:");
+                                ui.checkbox(en_pan, "Pan (P):");
                                 ui.add_enabled(
                                     *en_pan,
                                     egui::Slider::new(pan_val, 0..=127).show_value(false),
                                 );
-                                ui.add_enabled(
+                                let r = ui.add_enabled(
                                     *en_pan,
                                     egui::DragValue::new(pan_val).range(0..=127),
                                 );
+                                if focus_req == TrackEffectFocus::Pan
+                                    || focus_req == TrackEffectFocus::Controller
+                                {
+                                    r.request_focus();
+                                }
+                                if enter_pressed && r.lost_focus() {
+                                    any_input_confirmed = true;
+                                }
                                 ui.end_row();
 
-                                ui.checkbox(en_reverb, "Reverb:");
+                                ui.checkbox(en_reverb, "Reverb (R):");
                                 ui.add_enabled(
                                     *en_reverb,
                                     egui::Slider::new(reverb_val, 0..=127).show_value(false),
                                 );
-                                ui.add_enabled(
+                                let r = ui.add_enabled(
                                     *en_reverb,
                                     egui::DragValue::new(reverb_val).range(0..=127),
                                 );
+                                if focus_req == TrackEffectFocus::Reverb {
+                                    r.request_focus();
+                                }
+                                if enter_pressed && r.lost_focus() {
+                                    any_input_confirmed = true;
+                                }
                                 ui.end_row();
 
-                                ui.checkbox(en_chorus, "Chorus:");
+                                ui.checkbox(en_chorus, "Chorus (C):");
                                 ui.add_enabled(
                                     *en_chorus,
                                     egui::Slider::new(chorus_val, 0..=127).show_value(false),
                                 );
-                                ui.add_enabled(
+                                let r = ui.add_enabled(
                                     *en_chorus,
                                     egui::DragValue::new(chorus_val).range(0..=127),
                                 );
+                                if focus_req == TrackEffectFocus::Chorus {
+                                    r.request_focus();
+                                }
+                                if enter_pressed && r.lost_focus() {
+                                    any_input_confirmed = true;
+                                }
                                 ui.end_row();
                             });
                     });
@@ -1154,10 +1283,16 @@ pub fn render_active_dialog(
                                 *en_ext_cc7,
                                 egui::Slider::new(ext_cc7_val, 0..=127).show_value(false),
                             );
-                            ui.add_enabled(
+                            let r = ui.add_enabled(
                                 *en_ext_cc7,
                                 egui::DragValue::new(ext_cc7_val).range(0..=127),
                             );
+                            if focus_req == TrackEffectFocus::ExtCc7 {
+                                r.request_focus();
+                            }
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                             ui.end_row();
 
                             ui.checkbox(en_ext_cc11, "Expression (CC11) [E]:");
@@ -1165,19 +1300,28 @@ pub fn render_active_dialog(
                                 *en_ext_cc11,
                                 egui::Slider::new(ext_cc11_val, 0..=127).show_value(false),
                             );
-                            ui.add_enabled(
+                            let r = ui.add_enabled(
                                 *en_ext_cc11,
                                 egui::DragValue::new(ext_cc11_val).range(0..=127),
                             );
+                            if focus_req == TrackEffectFocus::ExtCc11 {
+                                r.request_focus();
+                            }
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                             ui.end_row();
 
                             ui.checkbox(en_ext_title, "Track Title Change [N]:");
-                            ui.add_enabled(
+                            let r = ui.add_enabled(
                                 *en_ext_title,
                                 egui::TextEdit::singleline(ext_title_val)
                                     .desired_width(180.0)
                                     .hint_text("blank = revert to default"),
                             );
+                            if enter_pressed && r.lost_focus() {
+                                any_input_confirmed = true;
+                            }
                             ui.weak("");
                             ui.end_row();
 
@@ -1192,11 +1336,14 @@ pub fn render_active_dialog(
                                             rgb[0], rgb[1], rgb[2]
                                         );
                                     }
-                                    ui.add(
+                                    let r = ui.add(
                                         egui::TextEdit::singleline(ext_color_val)
                                             .desired_width(82.0)
                                             .hint_text("#RRGGBB"),
                                     );
+                                    if enter_pressed && r.lost_focus() {
+                                        any_input_confirmed = true;
+                                    }
                                     if ui
                                         .small_button("Revert")
                                         .on_hover_text("Revert to track default color")
@@ -1212,7 +1359,14 @@ pub fn render_active_dialog(
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        let ok_resp = ui.button("OK");
+                        if enter_pressed
+                            && !ctx.wants_keyboard_input()
+                            && (any_input_confirmed || had_kb_input)
+                        {
+                            ok_resp.request_focus();
+                        }
+                        if ok_resp.clicked() {
                             let parsed_ext_color = if *en_ext_color
                                 && !ext_color_val.trim().is_empty()
                             {
@@ -1779,6 +1933,7 @@ pub fn render_active_dialog(
                                                 existing.font_small_size = base.font_small_size;
                                                 existing.horizontal_padding = base.horizontal_padding;
                                                 existing.draw_track_effect_box = base.draw_track_effect_box;
+                                                existing.show_subdivision_lines = base.show_subdivision_lines;
                                                 existing.built_in = false;
                                             } else {
                                                 draft.themes.push(Theme {
@@ -1789,6 +1944,7 @@ pub fn render_active_dialog(
                                                     font_small_size: base.font_small_size,
                                                     horizontal_padding: base.horizontal_padding,
                                                     draw_track_effect_box: base.draw_track_effect_box,
+                                                    show_subdivision_lines: base.show_subdivision_lines,
                                                 });
                                             }
                                             draft.active_theme_name = name;
@@ -1880,8 +2036,12 @@ pub fn render_active_dialog(
                                                     active.horizontal_padding = 4.5;
                                                 }
                                                 ui.add_space(12.0);
-                                                ui.strong("Effects Display");
+                                                ui.strong("Grid & Effects Display");
                                                 ui.add_space(4.0);
+                                                ui.checkbox(
+                                                    &mut active.show_subdivision_lines,
+                                                    "Show beat subdivision vertical lines",
+                                                );
                                                 ui.checkbox(
                                                     &mut active.draw_track_effect_box,
                                                     "Draw a box around track effects",
@@ -2172,10 +2332,14 @@ pub fn render_active_dialog(
                         // Right Pane: About Rabit
                         let right_resp = ui.vertical_centered(|ui| {
                             ui.set_width(250.0);
+                            let pane_top = ui.cursor().top();
                             ui.add_space(8.0);
                             if let Some(tex) = logo_tex {
+                                let logo_w = 168.0_f32;
+                                let aspect = tex.aspect_ratio().max(0.25);
+                                let logo_size = egui::Vec2::new(logo_w, logo_w / aspect);
                                 let (img_r, img_resp) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(72.0),
+                                    logo_size,
                                     egui::Sense::click(),
                                 );
                                 ui.painter().image(
@@ -2215,33 +2379,63 @@ pub fn render_active_dialog(
                                 ctx.open_url(egui::OpenUrl::new_tab("https://roph.eu"));
                             }
 
-                            ui.add_space(8.0);
-                            ui.label(
-                                "A native Windows tablature workstation and MIDI player with fast editing and direct rSynth streaming.",
-                            );
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.label("Built for ");
-                                ui.hyperlink_to("TabIt", "https://www.tabit.net");
-                                ui.label(" (.tbt) compatibility.");
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.label(".tbt support thanks to ");
-                                ui.hyperlink_to(
-                                    "Brenton Bostick",
-                                    "https://github.com/bostick/tabit-file-format",
+                                ui.label(
+                                    "A native desktop tablature editing suite, both created in homage to and extending in features beyond the beloved ",
                                 );
-                                ui.label("'s research.");
+                                ui.hyperlink_to("TabIt", "https://www.tabit.net/");
+                                ui.label(".");
                             });
-                            ui.add_space(20.0);
-                            ui.weak(
-                                egui::RichText::new("Written with Gemini, in Rust")
-                                    .italics()
-                                    .size(11.0),
-                            );
+
+                            let intro_end_y = ui.cursor().top();
+                            let target_h = left_resp.rect.height().max(420.0);
+                            let footer_h_id = egui::Id::new("rabit_options_about_footer_h");
+                            let est_footer_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(footer_h_id))
+                                .unwrap_or(68.0);
+                            let target_footer_top = pane_top
+                                + (target_h - est_footer_h).max(intro_end_y - pane_top + 16.0);
+                            ui.add_space((target_footer_top - intro_end_y).max(16.0));
+
+                            let footer_resp = ui.vertical_centered(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label("Get new versions, source code and help at ");
+                                    ui.hyperlink_to("GitHub", "https://github.com/Roph/Rabit");
+                                    ui.label(".");
+                                });
+                                ui.add_space(8.0);
+                                ui.weak(
+                                    egui::RichText::new("Written with Gemini, in Rust")
+                                        .italics()
+                                        .size(11.0),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label(
+                                        egui::RichText::new(".tbt support thanks to ")
+                                            .weak()
+                                            .italics()
+                                            .size(11.0),
+                                    );
+                                    ui.hyperlink_to(
+                                        egui::RichText::new("Brenton Bostick").italics().size(11.0),
+                                        "https://github.com/bostick/tabit-file-format",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("'s research.")
+                                            .weak()
+                                            .italics()
+                                            .size(11.0),
+                                    );
+                                });
+                            });
+                            let measured_footer_h = footer_resp.response.rect.height();
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(footer_h_id, measured_footer_h));
                         }).response;
 
                         let main_div_x = (left_resp.rect.right() + right_resp.rect.left()) * 0.5;
@@ -2750,6 +2944,28 @@ pub fn render_active_dialog(
                         .id_salt("help_shortcuts_scroll")
                         .max_height(430.0)
                         .show(ui, |ui| {
+                            let m = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                            let s_all_del = format!("{m}+Shift+Del / {m}+Shift+Ins");
+                            let s_bar = format!("{m}+Left / {m}+Right");
+                            let s_sb = format!("{m}+Alt+Left / {m}+Alt+Right");
+                            let s_home = format!("{m}+Home / {m}+End");
+                            let s_copy = format!("{m}+C / {m}+X / {m}+V");
+                            let s_up = format!("{m}+Up / {m}+Down");
+                            let s_track = format!("{m}+A / {m}+G / {m}+L / {m}+M");
+                            let s_undo = if cfg!(target_os = "macos") {
+                                "Cmd+Z / Cmd+Y (Cmd+Shift+Z)"
+                            } else {
+                                "Ctrl+Z / Ctrl+Y"
+                            };
+                            let s_clr_fx = format!("{m}+Backspace");
+                            let s_spec_fx = format!("{m}+T / {m}+I / {m}+H / {m}+Q");
+                            let s_stroke = format!("{m}+D / {m}+U");
+                            let s_bars = format!("| (Pipe) / {m}+K");
+                            let s_rep = format!("[ / {m}+E  and  ] / {m}+R");
+                            let s_atr = format!("{m}+W / {m}+#");
+                            let s_zoom = format!("{m}++ / {m}+- / {m}+0");
+                            let s_file = format!("{m}+N / {m}+O / {m}+S / {m}+,");
+
                             shortcut_section(
                                 ui,
                                 "help_nav_edit",
@@ -2759,8 +2975,11 @@ pub fn render_active_dialog(
                                     ("x / *", "Enter Muted String ('x') or Stop Ring ('*')"),
                                     ("Spacebar", "Clear fret, text, effects, or cleanly aligned ATR slice"),
                                     ("Backspace", "Clear fret or string effect at cursor"),
-                                    ("Arrows / PgUp / PgDn", "Navigate strings, spaces, bars, and tracks"),
-                                    ("Home / End", "Jump to beginning or end of active track"),
+                                    ("Arrows", "Move cursor by space or across strings & text rows"),
+                                    (s_bar.as_str(), "Move cursor one bar left / right (hold Shift to select)"),
+                                    (s_sb.as_str(), "Jump to previous / next Staff Break (hold Shift to select)"),
+                                    ("PgUp / PgDn", "Switch to previous / next track (hold Shift to expand selection)"),
+                                    (s_home.as_str(), "Jump to first space / last note on active track"),
                                 ],
                             );
                             ui.add_space(10.0);
@@ -2770,14 +2989,14 @@ pub fn render_active_dialog(
                                 "help_selection",
                                 "Selection & Structural Edits",
                                 &[
-                                    ("Drag / Shift+Arrows", "Select space range (Shift+PgDn expands selection to all tracks)"),
-                                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste selected spaces and track effects"),
-                                    ("Ins / Del", "Shift notes right / left on active track (Ctrl adds All Tracks)"),
+                                    ("Drag / Shift+Move", "Create or extend selection range (Shift+PgUp/PgDn selects all tracks)"),
+                                    (s_copy.as_str(), "Copy / Cut / Paste selected spaces and track effects"),
+                                    ("Ins / Del", "Shift notes right / left on active track (+Ctrl for All Tracks)"),
                                     ("Shift+Ins / Shift+Del", "Shift bar lines right / left across the song"),
-                                    ("Ctrl+Up / Ctrl+Down", "Move note vertically to adjacent string (pitch-preserving)"),
-                                    ("Ctrl+D / Ctrl+Shift+D", "Duplicate current bar / Copy bar into next bar"),
-                                    ("Ctrl+A / Ctrl+G", "Track Properties / Go to Bar"),
-                                    ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+                                    (s_all_del.as_str(), "Shift notes AND bar lines right / left on All Tracks"),
+                                    (s_up.as_str(), "Move note vertically to adjacent string (pitch-preserving)"),
+                                    (s_track.as_str(), "Track Properties / Go to Bar / Title & Info / Song Tempo"),
+                                    (s_undo, "Undo / Redo"),
                                 ],
                             );
                             ui.add_space(10.0);
@@ -2793,8 +3012,10 @@ pub fn render_active_dialog(
                                     ("/ / \\", "Slide Up / Slide Down"),
                                     ("~ / < / {", "Vibrato / Harmonic / Tremolo"),
                                     ("s / t / w", "Slap / Tap / Whammy Bar Bend"),
-                                    ("F / Shift+F", "Open Track Effects at cursor (Shift+F pre-selects last used effect)"),
-                                    ("Ctrl+Backspace", "Clear Track Effects at cursor or across selection"),
+                                    ("F / Shift+F", "Open Track Effects (press P/B/R/M/C/V/T/I to jump to field)"),
+                                    (s_spec_fx.as_str(), "Open Tempo / Instrument / Volume / Controller Change"),
+                                    (s_stroke.as_str(), "Toggle Stroke Down / Stroke Up at cursor"),
+                                    (s_clr_fx.as_str(), "Clear Track Effects at cursor or across selection"),
                                     ("Right-Click Selection", "Open Fade/Slide Effect... automation or selective Clear... submenu"),
                                 ],
                             );
@@ -2803,13 +3024,16 @@ pub fn render_active_dialog(
                             shortcut_section(
                                 ui,
                                 "help_play",
-                                "Bars, Repeats & Playback",
+                                "Bars, Playback & Files",
                                 &[
-                                    ("| (Pipe) / Ctrl+B", "Toggle Bar Line / Toggle Double Bar (Staff Break)"),
-                                    ("[ / ]", "Toggle Open Repeat / Set Close Repeat count"),
-                                    ("Ctrl+#", "Time at Cursor & Song Duration"),
+                                    (s_bars.as_str(), "Toggle Bar Line / Toggle Staff Break (Double Bar)"),
+                                    (s_rep.as_str(), "Toggle Open Repeat / Set Close Repeat count (1-99)"),
+                                    (s_atr.as_str(), "Create Alternate-Time Region / Time at Cursor"),
                                     ("F5 / F6 / F8", "Play Current Track / Play All Tracks / Stop Playback"),
-                                    ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom In / Zoom Out / Reset Zoom to 100% (or Ctrl+MouseWheel)"),
+                                    ("F9 / F11", "Toggle Rewind After Stop / Toggle Metronome"),
+                                    ("Shift+Wheel", "Scroll tracks vertically when horizontal wheel mode is active"),
+                                    (s_zoom.as_str(), "Zoom In / Zoom Out / Reset Zoom to 100% (or +Wheel)"),
+                                    (s_file.as_str(), "New / Open / Save / Options"),
                                 ],
                             );
                         });
@@ -4283,7 +4507,7 @@ fn render_track_properties_tabs(
                             .radio_value(
                                 mode,
                                 TuningNoteUpdateMode::ShiftFrets,
-                                "Change notes to match new tune",
+                                "Transpose notes to new tuning",
                             )
                             .changed();
                         changed |= ui

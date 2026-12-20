@@ -32,12 +32,17 @@ pub enum HeaderBtnContext {
 pub struct CanvasScrollState {
     pub scroll_to_cursor: bool,
     pub pending_scroll_x: Option<f32>,
+    pub pending_scroll_y: Option<f32>,
     pub last_scroll_x: f32,
+    pub last_scroll_y: f32,
     pub last_view_grid_w: f32,
+    pub last_viewport_w: f32,
+    pub last_viewport_h: f32,
     pub last_followed_playhead: Option<usize>,
     pub context_track_idx: Option<usize>,
     pub context_header_btn: Option<HeaderBtnContext>,
     pub wheel_accum_y: f32,
+    pub suppress_wheel_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +221,7 @@ pub fn render_tab_canvas(
     let eff_color = ThemeColors::c(colors.effects);
     let fx_color = ThemeColors::c(colors.track_effects);
     let draw_fx_box = options.active_draw_track_effect_box();
+    let show_subdivisions = options.active_show_subdivision_lines();
     let (fx_box_fill, fx_box_letter, fx_box_border) =
         ThemeColors::track_effect_box_colors(colors.track_effects, colors.background);
     let playhead_color = ThemeColors::c(colors.playback_line);
@@ -326,35 +332,142 @@ pub fn render_tab_canvas(
         scroll.scroll_to_cursor = false;
     }
 
-    // Handle mouse-wheel scrolling when mouse_wheel_vertical is false and playback is stopped:
-    // - While playback is active, scroll wheel always scrolls vertically (or does nothing if everything fits).
-    // - If scroll_bar_at_a_time is enabled, step horizontally one bar at a time.
-    // - Otherwise convert vertical wheel into smooth horizontal scrolling.
-    // (Skip whenever any modal dialog is open so modal scroll areas keep vertical mouse-wheel scrolling!)
+    // Mouse-wheel axis lock (never scroll diagonally; skip when a modal dialog is open):
+    // 1. If playback is active -> ALWAYS vertical (playback controls horizontal scroll).
+    // 2. Else if mouse_wheel_vertical is ON -> ALWAYS vertical.
+    // 3. Else (mouse_wheel_vertical is OFF, playback inactive):
+    //    - Shift held -> vertical.
+    //    - No Shift -> horizontal (bar-at-a-time or smooth).
     let canvas_avail = ui.available_rect_before_wrap();
     let pointer_in_canvas = ui
         .ctx()
         .pointer_hover_pos()
         .is_some_and(|p| canvas_avail.contains(p));
-    if !playback.is_playing && !dialog_open && !options.mouse_wheel_vertical && pointer_in_canvas {
-        if options.scroll_bar_at_a_time {
-            let mut bar_steps = 0_i32;
-            let mut had_non_mod_wheel = false;
+    if !dialog_open && pointer_in_canvas {
+        let (ctrl_or_cmd, shift_held, has_fresh_wheel) = ui.ctx().input(|i| {
+            let has_ev = i
+                .events
+                .iter()
+                .any(|ev| matches!(ev, egui::Event::MouseWheel { .. }));
+            (
+                i.modifiers.ctrl || i.modifiers.command,
+                i.modifiers.shift,
+                has_ev || i.raw_scroll_delta.length_sq() > 0.0001,
+            )
+        });
+
+        if ctrl_or_cmd {
+            // Ctrl/Cmd + Wheel is reserved for zooming in mod.rs; never scroll the canvas.
             ui.ctx().input_mut(|i| {
-                let no_mods = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift;
-                if no_mods {
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.raw_scroll_delta = Vec2::ZERO;
+            });
+            scroll.wheel_accum_y = 0.0;
+        } else {
+            if has_fresh_wheel && !shift_held {
+                scroll.suppress_wheel_tail = false;
+            }
+            let want_vertical =
+                playback.is_playing || options.mouse_wheel_vertical || shift_held;
+
+            let pick_dominant = |d: Vec2| -> f32 {
+                if d.y.abs() >= d.x.abs() {
+                    d.y
+                } else {
+                    d.x
+                }
+            };
+
+            if want_vertical {
+                scroll.wheel_accum_y = 0.0;
+                if shift_held {
+                    // egui::ScrollArea swaps vertical wheel deltas into horizontal whenever
+                    // modifiers.shift is true. Apply vertical delta directly via pending_scroll_y
+                    // and zero ScrollArea's wheel deltas so Shift+Wheel scrolls strictly vertically
+                    // without breaking Shift+Click selection inside the canvas.
+                    let mut vy = 0.0_f32;
+                    ui.ctx().input_mut(|i| {
+                        vy = pick_dominant(i.raw_scroll_delta);
+                        if vy.abs() < 0.01 {
+                            for ev in &i.events {
+                                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                    let d = pick_dominant(*delta);
+                                    vy += match unit {
+                                        egui::MouseWheelUnit::Line => d * 40.0,
+                                        egui::MouseWheelUnit::Page => d * 240.0,
+                                        egui::MouseWheelUnit::Point => d,
+                                    };
+                                }
+                            }
+                        }
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                        i.raw_scroll_delta = Vec2::ZERO;
+                        for ev in &mut i.events {
+                            if let egui::Event::MouseWheel { delta, .. } = ev {
+                                *delta = Vec2::ZERO;
+                            }
+                        }
+                    });
+                    if vy.abs() > 0.01 {
+                        scroll.suppress_wheel_tail = true;
+                        let view_h = scroll.last_viewport_h.max(canvas_avail.height());
+                        let max_scroll_y = (total_h - view_h).max(0.0);
+                        let cur_y = scroll
+                            .pending_scroll_y
+                            .unwrap_or(scroll.last_scroll_y)
+                            .clamp(0.0, max_scroll_y);
+                        scroll.pending_scroll_y = Some((cur_y - vy).clamp(0.0, max_scroll_y));
+                    }
+                } else if scroll.suppress_wheel_tail {
+                    ui.ctx().input_mut(|i| {
+                        if i.smooth_scroll_delta.length_sq() < 0.01 {
+                            scroll.suppress_wheel_tail = false;
+                        }
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                        i.raw_scroll_delta = Vec2::ZERO;
+                    });
+                } else {
+                    // Strictly vertical: keep dominant axis in Y and force X = 0.
+                    ui.ctx().input_mut(|i| {
+                        for ev in &mut i.events {
+                            if let egui::Event::MouseWheel { delta, .. } = ev {
+                                *delta = Vec2::new(0.0, pick_dominant(*delta));
+                            }
+                        }
+                        i.smooth_scroll_delta =
+                            Vec2::new(0.0, pick_dominant(i.smooth_scroll_delta));
+                        i.raw_scroll_delta = Vec2::new(0.0, pick_dominant(i.raw_scroll_delta));
+                    });
+                }
+            } else if scroll.suppress_wheel_tail {
+                scroll.wheel_accum_y = 0.0;
+                ui.ctx().input_mut(|i| {
+                    if i.smooth_scroll_delta.length_sq() < 0.01 {
+                        scroll.suppress_wheel_tail = false;
+                    }
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                    i.raw_scroll_delta = Vec2::ZERO;
+                });
+            } else if options.scroll_bar_at_a_time {
+                // Horizontal bar-at-a-time: always zero ScrollArea wheel deltas so leftover
+                // vertical/horizontal smooth momentum cannot trigger diagonal scrolling.
+                let mut bar_steps = 0_i32;
+                let mut had_wheel_ev = false;
+                ui.ctx().input_mut(|i| {
                     for ev in &mut i.events {
-                        if let egui::Event::MouseWheel { unit, delta, modifiers } = ev {
+                        if let egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } = ev
+                        {
                             if !modifiers.ctrl && !modifiers.command && !modifiers.shift {
-                                let primary_delta = if delta.y.abs() >= delta.x.abs() {
-                                    delta.y
-                                } else {
-                                    delta.x
-                                };
+                                let primary_delta = pick_dominant(*delta);
                                 if primary_delta.abs() > 0.0 {
-                                    had_non_mod_wheel = true;
+                                    had_wheel_ev = true;
                                     match unit {
-                                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                        egui::MouseWheelUnit::Line
+                                        | egui::MouseWheelUnit::Page => {
                                             bar_steps += if primary_delta < 0.0 { 1 } else { -1 };
                                         }
                                         egui::MouseWheelUnit::Point => {
@@ -374,90 +487,77 @@ pub fn render_tab_canvas(
                             }
                         }
                     }
-                    if !had_non_mod_wheel {
-                        let fallback_delta = if i.raw_scroll_delta.y.abs() >= i.raw_scroll_delta.x.abs() {
-                            i.raw_scroll_delta.y
-                        } else {
-                            i.raw_scroll_delta.x
-                        };
+                    if !had_wheel_ev {
+                        let fallback_delta = pick_dominant(i.raw_scroll_delta);
                         if fallback_delta.abs() > 0.01 {
                             bar_steps += if fallback_delta < 0.0 { 1 } else { -1 };
                         }
                     }
-                    // Always clear multi-frame smooth-scroll momentum when handling
-                    // horizontal bar-by-bar wheel scrolling so leftover vertical
-                    // delta from subsequent frames cannot cause diagonal scrolling.
                     i.smooth_scroll_delta = Vec2::ZERO;
                     i.raw_scroll_delta = Vec2::ZERO;
-                }
-            });
+                });
 
-            if bar_steps != 0 {
-                let bars = editor.song.sorted_bar_starts();
-                if !bars.is_empty() {
-                    let max_scroll_x = (total_w - ui.available_width()).max(0.0);
-                    let snap_for_bar = |b_plain: usize| -> f32 {
-                        if b_plain == 0 {
-                            0.0
-                        } else {
-                            (time_grid.plain_col_x(b_plain) - 12.0 * zoom).clamp(0.0, max_scroll_x)
-                        }
-                    };
-                    let mut cur_x = scroll
-                        .pending_scroll_x
-                        .unwrap_or(scroll.last_scroll_x)
-                        .clamp(0.0, max_scroll_x);
-                    if bar_steps > 0 {
-                        for _ in 0..bar_steps {
-                            if let Some(&next_b) = bars.iter().find(|&&b| snap_for_bar(b) > cur_x + 2.0) {
-                                cur_x = snap_for_bar(next_b);
-                            }
-                        }
-                    } else {
-                        for _ in 0..(-bar_steps) {
-                            if let Some(&prev_b) = bars.iter().rfind(|&&b| snap_for_bar(b) < cur_x - 2.0) {
-                                cur_x = snap_for_bar(prev_b);
+                if bar_steps != 0 {
+                    let bars = editor.song.sorted_bar_starts();
+                    if !bars.is_empty() {
+                        let view_w = scroll.last_viewport_w.max(ui.available_width());
+                        let max_scroll_x = (total_w - view_w).max(0.0);
+                        let snap_for_bar = |b_plain: usize| -> f32 {
+                            if b_plain == 0 {
+                                0.0
                             } else {
-                                cur_x = 0.0;
+                                (time_grid.plain_col_x(b_plain) - 12.0 * zoom)
+                                    .clamp(0.0, max_scroll_x)
+                            }
+                        };
+                        let mut cur_x = scroll
+                            .pending_scroll_x
+                            .unwrap_or(scroll.last_scroll_x)
+                            .clamp(0.0, max_scroll_x);
+                        if bar_steps > 0 {
+                            for _ in 0..bar_steps {
+                                if let Some(&next_b) =
+                                    bars.iter().find(|&&b| snap_for_bar(b) > cur_x + 2.0)
+                                {
+                                    cur_x = snap_for_bar(next_b);
+                                }
+                            }
+                        } else {
+                            for _ in 0..(-bar_steps) {
+                                if let Some(&prev_b) =
+                                    bars.iter().rfind(|&&b| snap_for_bar(b) < cur_x - 2.0)
+                                {
+                                    cur_x = snap_for_bar(prev_b);
+                                } else {
+                                    cur_x = 0.0;
+                                }
                             }
                         }
+                        scroll.pending_scroll_x = Some(cur_x);
                     }
-                    scroll.pending_scroll_x = Some(cur_x);
                 }
-            }
-        } else {
-            ui.ctx().input_mut(|i| {
-                if !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift {
+            } else {
+                // Smooth horizontal scrolling: keep dominant axis in X and force Y = 0.
+                scroll.wheel_accum_y = 0.0;
+                ui.ctx().input_mut(|i| {
                     for ev in &mut i.events {
-                        if let egui::Event::MouseWheel {
-                            delta, modifiers, ..
-                        } = ev
-                        {
-                            if !modifiers.ctrl
-                                && !modifiers.command
-                                && !modifiers.shift
-                                && delta.y.abs() > 0.0
-                            {
-                                delta.x += delta.y;
-                                delta.y = 0.0;
-                            }
+                        if let egui::Event::MouseWheel { delta, .. } = ev {
+                            *delta = Vec2::new(pick_dominant(*delta), 0.0);
                         }
                     }
-                    if i.smooth_scroll_delta.y.abs() > 0.0 {
-                        i.smooth_scroll_delta.x += i.smooth_scroll_delta.y;
-                        i.smooth_scroll_delta.y = 0.0;
-                    }
-                    if i.raw_scroll_delta.y.abs() > 0.0 {
-                        i.raw_scroll_delta.x += i.raw_scroll_delta.y;
-                        i.raw_scroll_delta.y = 0.0;
-                    }
-                }
-            });
+                    i.smooth_scroll_delta =
+                        Vec2::new(pick_dominant(i.smooth_scroll_delta), 0.0);
+                    i.raw_scroll_delta = Vec2::new(pick_dominant(i.raw_scroll_delta), 0.0);
+                });
+            }
         }
     }
 
     if let Some(target_x) = scroll.pending_scroll_x.take() {
         scroll_area = scroll_area.horizontal_scroll_offset(target_x.max(0.0));
+    }
+    if let Some(target_y) = scroll.pending_scroll_y.take() {
+        scroll_area = scroll_area.vertical_scroll_offset(target_y.max(0.0));
     }
 
     let mut hovered_note_tip: Option<(Rect, String)> = None;
@@ -567,21 +667,23 @@ pub fn render_tab_canvas(
                     );
                 }
 
-                // Subtle beat subdivision lines aligned to note centers
-                for plain_sp in vis_start_col..=vis_end_col {
-                    let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
-                    let bar_start = bars.iter().copied().rfind(|&b| b <= plain_sp).unwrap_or(0);
-                    let pos_in_bar = plain_sp.saturating_sub(bar_start);
-                    if !is_bar && pos_in_bar % 4 == 0 {
-                        let x = grid_origin_x
-                            + time_grid.plain_col_x(plain_sp)
-                            + time_grid.plain_col_w(plain_sp) * 0.5;
-                        let top_y = origin.y + tl.string_ys.first().copied().unwrap_or(tl.y_top);
-                        let bot_y = origin.y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom);
-                        body_painter.line_segment(
-                            [Pos2::new(x, top_y), Pos2::new(x, bot_y)],
-                            Stroke::new(1.0_f32, ThemeColors::ca(colors.lines, 90)),
-                        );
+                // Subtle beat subdivision lines aligned to note centers (per-theme toggle)
+                if show_subdivisions {
+                    for plain_sp in vis_start_col..=vis_end_col {
+                        let is_bar = editor.song.bar_lines.contains_key(&plain_sp);
+                        let bar_start = bars.iter().copied().rfind(|&b| b <= plain_sp).unwrap_or(0);
+                        let pos_in_bar = plain_sp.saturating_sub(bar_start);
+                        if !is_bar && pos_in_bar % 4 == 0 {
+                            let x = grid_origin_x
+                                + time_grid.plain_col_x(plain_sp)
+                                + time_grid.plain_col_w(plain_sp) * 0.5;
+                            let top_y = origin.y + tl.string_ys.first().copied().unwrap_or(tl.y_top);
+                            let bot_y = origin.y + tl.string_ys.last().copied().unwrap_or(tl.y_bottom);
+                            body_painter.line_segment(
+                                [Pos2::new(x, top_y), Pos2::new(x, bot_y)],
+                                Stroke::new(1.0_f32, ThemeColors::ca(colors.lines, 90)),
+                            );
+                        }
                     }
                 }
 
@@ -2052,7 +2154,10 @@ pub fn render_tab_canvas(
     let cur_scroll_x = scroll_out.state.offset.x;
     let view_grid_w = (scroll_out.inner_rect.width() - gutter_w).max(120.0);
     scroll.last_scroll_x = cur_scroll_x;
+    scroll.last_scroll_y = scroll_out.state.offset.y;
     scroll.last_view_grid_w = view_grid_w;
+    scroll.last_viewport_w = scroll_out.inner_rect.width().max(120.0);
+    scroll.last_viewport_h = scroll_out.inner_rect.height().max(80.0);
 
     if playback.is_playing {
         if scroll.last_followed_playhead != Some(playback.current_plain_space) {
