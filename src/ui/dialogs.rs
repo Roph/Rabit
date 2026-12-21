@@ -24,9 +24,10 @@ use crate::theme::{
 use crate::ui::canvas::CanvasScrollState;
 use crate::ui::widgets::{
     form_label, modern_body, modern_checkbox, modern_combo, modern_footer, modern_number_box,
-    modern_primary_button, modern_secondary_button, modern_section_header, modern_slider_f32,
+    modern_primary_button, modern_searchable_combo, modern_searchable_combo_resp,
+    modern_secondary_button, modern_section_header, modern_slider_f32, modern_slider_f64,
     modern_slider_i16, modern_slider_u8, modern_tabs, modern_text_input, modern_window,
-    ThemePalette,
+    modern_window_resizable, ThemePalette,
 };
 use egui::Context;
 use egui_phosphor::regular as icon;
@@ -357,6 +358,7 @@ pub fn render_active_dialog(
     midi: &mut MidiEngine,
     scroll: &mut CanvasScrollState,
     logo_tex: Option<&egui::TextureHandle>,
+    logo_anim: &mut crate::ui::LogoAnim,
 ) -> DialogAction {
     let mut close = false;
     let mut open_help_shortcuts = false;
@@ -1229,38 +1231,42 @@ pub fn render_active_dialog(
                                 };
                                 let combo_resp = ui
                                     .add_enabled_ui(*en_instr, |ui| {
-                                        modern_combo(
+                                        let items: Vec<(u8, String)> = if is_ch10 {
+                                            GM_DRUM_KITS
+                                                .iter()
+                                                .map(|&(i, n)| {
+                                                    (i, format!("{} {i}: {n}", gm_drum_kit_emoji(i)))
+                                                })
+                                                .collect()
+                                        } else {
+                                            GM_INSTRUMENTS
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, n)| {
+                                                    (
+                                                        i as u8,
+                                                        format!(
+                                                            "{} {i}: {n}",
+                                                            gm_instrument_emoji(i as u8)
+                                                        ),
+                                                    )
+                                                })
+                                                .collect()
+                                        };
+                                        let (_changed, btn_resp) = modern_searchable_combo_resp(
                                             ui,
                                             &palette,
                                             "fx_prog_combo",
                                             210.0,
                                             format!("{cur_em} {}: {cur_n}", *prog_val),
-                                            |ui| {
-                                                if is_ch10 {
-                                                    for &(i, n) in GM_DRUM_KITS {
-                                                        let em = gm_drum_kit_emoji(i);
-                                                        ui.selectable_value(
-                                                            prog_val,
-                                                            i,
-                                                            format!("{em} {i}: {n}"),
-                                                        );
-                                                    }
-                                                } else {
-                                                    for (i, n) in GM_INSTRUMENTS.iter().enumerate() {
-                                                        let em = gm_instrument_emoji(i as u8);
-                                                        ui.selectable_value(
-                                                            prog_val,
-                                                            i as u8,
-                                                            format!("{em} {i}: {n}"),
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                        )
-                                        .response
+                                            prog_val,
+                                            &items,
+                                        );
+                                        btn_resp
                                     })
                                     .inner;
-                                if focus_req == TrackEffectFocus::Instrument {
+                                if focus_req == TrackEffectFocus::Instrument && combo_resp.enabled()
+                                {
                                     combo_resp.request_focus();
                                 }
                             });
@@ -2782,21 +2788,64 @@ pub fn render_active_dialog(
                                                                 },
                                                                 |&(k, n)| format!("{k} - {n}"),
                                                             );
-                                                        modern_combo(
+                                                        let drum_items: Vec<(u8, String)> =
+                                                            GM_DRUM_KEYS
+                                                                .iter()
+                                                                .map(|&(k, name)| {
+                                                                    (k, format!("{k} - {name}"))
+                                                                })
+                                                                .collect();
+                                                        modern_searchable_combo(
                                                             ui,
                                                             &palette,
                                                             "opt_metro_drum",
                                                             234.0,
                                                             drum_lbl,
-                                                            |ui| {
-                                                                for &(k, name) in GM_DRUM_KEYS {
-                                                                    ui.selectable_value(
-                                                                        &mut draft.metronome_drum,
-                                                                        k,
-                                                                        format!("{k} - {name}"),
-                                                                    );
-                                                                }
-                                                            },
+                                                            &mut draft.metronome_drum,
+                                                            &drum_items,
+                                                        );
+                                                        ui.end_row();
+
+                                                        form_label(
+                                                            ui,
+                                                            &palette,
+                                                            "Preview Note Duration:",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            let mut dur_f =
+                                                                draft.preview_note_duration_ms as f64;
+                                                            if modern_slider_f64(
+                                                                ui,
+                                                                &palette,
+                                                                &mut dur_f,
+                                                                100.0,
+                                                                5000.0,
+                                                                140.0,
+                                                            )
+                                                            .changed()
+                                                            {
+                                                                let snapped =
+                                                                    ((dur_f / 10.0).round() * 10.0)
+                                                                        .clamp(100.0, 5000.0);
+                                                                draft.preview_note_duration_ms =
+                                                                    snapped as u16;
+                                                            }
+                                                            modern_number_box(
+                                                                ui,
+                                                                &palette,
+                                                                &mut draft.preview_note_duration_ms,
+                                                                100..=5000,
+                                                                62.0,
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new("ms")
+                                                                    .size(11.5)
+                                                                    .color(palette.text_muted),
+                                                            );
+                                                        })
+                                                        .response
+                                                        .on_hover_text(
+                                                            "How long preview notes ring while editing. Raise this for slow-attack instruments like strings or pads.",
                                                         );
                                                         ui.end_row();
                                                     });
@@ -3264,6 +3313,7 @@ pub fn render_active_dialog(
                                             let pane_top = ui.cursor().top();
                                             ui.vertical_centered(|ui| {
                                                 if let Some(tex) = logo_tex {
+                                                    logo_anim.ensure_loaded(ctx);
                                                     let logo_w = 160.0_f32;
                                                     let aspect = tex.aspect_ratio().max(0.25);
                                                     let logo_size =
@@ -3272,8 +3322,11 @@ pub fn render_active_dialog(
                                                         logo_size,
                                                         egui::Sense::click(),
                                                     );
+                                                    let active_tex = logo_anim
+                                                        .update_and_texture(ctx, img_resp.hovered())
+                                                        .unwrap_or(tex);
                                                     ui.painter().image(
-                                                        tex.id(),
+                                                        active_tex.id(),
                                                         img_r,
                                                         egui::Rect::from_min_max(
                                                             egui::Pos2::ZERO,
@@ -3701,6 +3754,9 @@ pub fn render_active_dialog(
             }
         }
         ActiveDialog::RepeatClose { count } => {
+            let is_existing = editor
+                .cursor_close_repeat_bar()
+                .is_some_and(|(_, active, _)| active);
             let mut set_clicked = false;
             let mut remove_clicked = false;
             let mut cancel_clicked = false;
@@ -3727,7 +3783,9 @@ pub fn render_active_dialog(
                         if modern_primary_button(ui, &palette, "Set Close Repeat").clicked() {
                             set_clicked = true;
                         }
-                        if modern_secondary_button(ui, &palette, "Remove").clicked() {
+                        if is_existing
+                            && modern_secondary_button(ui, &palette, "Remove").clicked()
+                        {
                             remove_clicked = true;
                         }
                         if modern_secondary_button(ui, &palette, "Cancel").clicked() {
@@ -3922,17 +3980,19 @@ pub fn render_active_dialog(
                                         let lbl = CHORD_TEMPLATES
                                             .get(*chord_idx)
                                             .map_or("Major", |c| c.name);
-                                        modern_combo(
+                                        let chord_items: Vec<(usize, String)> = CHORD_TEMPLATES
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, c)| (i, c.name.to_string()))
+                                            .collect();
+                                        modern_searchable_combo(
                                             ui,
                                             &palette,
                                             "helper_chord_combo",
                                             170.0,
                                             lbl,
-                                            |ui| {
-                                                for (i, c) in CHORD_TEMPLATES.iter().enumerate() {
-                                                    ui.selectable_value(chord_idx, i, c.name);
-                                                }
-                                            },
+                                            chord_idx,
+                                            &chord_items,
                                         );
                                         ui.end_row();
                                     }
@@ -3944,17 +4004,19 @@ pub fn render_active_dialog(
                                         let lbl = SCALE_TEMPLATES
                                             .get(*scale_idx)
                                             .map_or("Major", |s| s.name);
-                                        modern_combo(
+                                        let scale_items: Vec<(usize, String)> = SCALE_TEMPLATES
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, s)| (i, s.name.to_string()))
+                                            .collect();
+                                        modern_searchable_combo(
                                             ui,
                                             &palette,
                                             "helper_scale_combo",
                                             170.0,
                                             lbl,
-                                            |ui| {
-                                                for (i, s) in SCALE_TEMPLATES.iter().enumerate() {
-                                                    ui.selectable_value(scale_idx, i, s.name);
-                                                }
-                                            },
+                                            scale_idx,
+                                            &scale_items,
                                         );
                                         ui.end_row();
                                     }
@@ -4080,58 +4142,106 @@ pub fn render_active_dialog(
             let mut copy_clicked = false;
             let mut save_clicked = false;
             let mut close_clicked = false;
-            let win_closed = modern_window(
+            let win_closed = modern_window_resizable(
                 ctx,
                 &palette,
                 egui::Id::new("rabit_export_text_win"),
                 "Export ASCII Tablature (.txt)",
-                600.0,
-                |ui, win_w| {
-                    modern_body(ui, 14, 10, |ui| {
-                        let inner_w = win_w - 28.0;
-                        ui.set_width(inner_w);
-                        let mut regen = false;
-                        ui.horizontal(|ui| {
-                            regen |= ui.radio_value(all_tracks, true, "All Tracks").changed();
-                            regen |= ui.radio_value(all_tracks, false, "Current Track").changed();
-                            regen |= modern_checkbox(
-                                ui,
-                                &palette,
-                                break_at_bar,
-                                "Break at Bar Lines",
-                            )
-                            .changed();
-                            form_label(ui, &palette, "Width:");
-                            regen |= modern_number_box(ui, &palette, line_width, 40..=140, 62.0)
-                                .changed();
-                        });
-                        if regen {
-                            let indices: Vec<usize> = if *all_tracks {
-                                (0..editor.song.tracks.len()).collect()
-                            } else {
-                                vec![editor.cursor.track_idx]
-                            };
-                            *preview =
-                                export_ascii_text(&editor.song, *line_width, *break_at_bar, &indices);
-                        }
-                        egui::Frame::new()
-                            .fill(palette.input_bg)
-                            .stroke(egui::Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::same(6))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .max_height(260.0)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(preview)
-                                                .frame(false)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(f32::INFINITY),
-                                        );
+                egui::Vec2::new(660.0, 440.0),
+                egui::Vec2::new(420.0, 260.0),
+                |ui, win_w, body_h| {
+                    let footer_h = 42.0_f32;
+                    let content_h = (body_h - footer_h).max(60.0);
+                    let inner_w = (win_w - 28.0).max(160.0);
+
+                    ui.allocate_ui_with_layout(
+                        egui::Vec2::new(win_w, content_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 6.0);
+                                    let mut regen = false;
+                                    ui.horizontal_wrapped(|ui| {
+                                        regen |= ui
+                                            .radio_value(all_tracks, true, "All Tracks")
+                                            .changed();
+                                        regen |= ui
+                                            .radio_value(all_tracks, false, "Current Track")
+                                            .changed();
+                                        regen |= modern_checkbox(
+                                            ui,
+                                            &palette,
+                                            break_at_bar,
+                                            "Break at Bar Lines",
+                                        )
+                                        .changed();
+                                        form_label(ui, &palette, "Width:");
+                                        regen |= modern_number_box(
+                                            ui,
+                                            &palette,
+                                            line_width,
+                                            40..=140,
+                                            62.0,
+                                        )
+                                        .changed();
                                     });
-                            });
-                    });
+                                    if regen {
+                                        let indices: Vec<usize> = if *all_tracks {
+                                            (0..editor.song.tracks.len()).collect()
+                                        } else {
+                                            vec![editor.cursor.track_idx]
+                                        };
+                                        *preview = export_ascii_text(
+                                            &editor.song,
+                                            *line_width,
+                                            *break_at_bar,
+                                            &indices,
+                                        );
+                                    }
+
+                                    let box_h = (ui.available_height() - 2.0).max(80.0);
+                                    let text_col = palette.text;
+                                    let mut no_wrap_layouter =
+                                        |ui: &egui::Ui, s: &str, _wrap_width: f32| {
+                                            let job = egui::text::LayoutJob::simple(
+                                                s.to_owned(),
+                                                egui::FontId::monospace(12.0),
+                                                text_col,
+                                                f32::INFINITY,
+                                            );
+                                            ui.fonts(|f| f.layout_job(job))
+                                        };
+
+                                    egui::Frame::new()
+                                        .fill(palette.input_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            let inner_h = (box_h - 12.0).max(60.0);
+                                            ui.set_min_size(egui::Vec2::new(
+                                                (inner_w - 14.0).max(80.0),
+                                                inner_h,
+                                            ));
+                                            egui::ScrollArea::both()
+                                                .id_salt("export_ascii_scroll")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::multiline(preview)
+                                                            .frame(false)
+                                                            .desired_rows(1)
+                                                            .desired_width(f32::INFINITY)
+                                                            .layouter(&mut no_wrap_layouter),
+                                                    );
+                                                });
+                                        });
+                                });
+                        },
+                    );
                     modern_footer(ui, &palette, win_w, |ui| {
                         if modern_primary_button(ui, &palette, "Save .txt...").clicked() {
                             save_clicked = true;
@@ -6089,44 +6199,36 @@ fn render_track_properties_tabs(
                             .copied()
                             .unwrap_or("Program")
                     };
-                    modern_combo(
+                    let prog_items: Vec<(u8, String)> = if is_ch10 {
+                        GM_DRUM_KITS
+                            .iter()
+                            .map(|&(idx, name)| {
+                                (idx, format!("{} {idx}: {name}", gm_drum_kit_emoji(idx)))
+                            })
+                            .collect()
+                    } else {
+                        GM_INSTRUMENTS
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, name)| {
+                                (
+                                    idx as u8,
+                                    format!("{} {idx}: {name}", gm_instrument_emoji(idx as u8)),
+                                )
+                            })
+                            .collect()
+                    };
+                    if modern_searchable_combo(
                         ui,
                         palette,
                         (id_prefix, "clean_prog"),
                         ctrl_col_w,
                         format!("{clean_emoji} {}: {clean_name}", draft.clean_program),
-                        |ui| {
-                            if is_ch10 {
-                                for &(idx, name) in GM_DRUM_KITS {
-                                    let em = gm_drum_kit_emoji(idx);
-                                    if ui
-                                        .selectable_value(
-                                            &mut draft.clean_program,
-                                            idx,
-                                            format!("{em} {idx}: {name}"),
-                                        )
-                                        .changed()
-                                    {
-                                        draft.muted_program = draft.clean_program;
-                                    }
-                                }
-                            } else {
-                                for (idx, name) in GM_INSTRUMENTS.iter().enumerate() {
-                                    let em = gm_instrument_emoji(idx as u8);
-                                    if ui
-                                        .selectable_value(
-                                            &mut draft.clean_program,
-                                            idx as u8,
-                                            format!("{em} {idx}: {name}"),
-                                        )
-                                        .changed()
-                                    {
-                                        draft.muted_program = draft.clean_program;
-                                    }
-                                }
-                            }
-                        },
-                    );
+                        &mut draft.clean_program,
+                        &prog_items,
+                    ) {
+                        draft.muted_program = draft.clean_program;
+                    }
                     ui.end_row();
 
                     form_label(ui, palette, "Bank");
@@ -6383,6 +6485,7 @@ fn commit_options_draft(
     draft.fonts.normal_size = draft.active_normal_font();
     draft.fonts.small_size = draft.active_small_font();
     draft.midi_import_stop_gap_spaces = draft.midi_import_stop_gap_spaces.clamp(1, 3);
+    draft.preview_note_duration_ms = draft.preview_note_duration_ms.clamp(100, 5000);
     draft.midi_import_try_user_tunings =
         draft.midi_import_user_tuning_mode != MidiImportUserTuningMode::Off;
 

@@ -117,6 +117,126 @@ impl ThemePalette {
     }
 }
 
+/// Shared custom title bar for modern borderless dialog windows.
+/// Returns `(drag_response, close_pressed, close_clicked)`.
+fn render_modern_title_bar(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    id: Id,
+    title: &str,
+    width: f32,
+    hdr_h: f32,
+) -> (Response, bool, bool) {
+    let mut closed = false;
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(width, hdr_h), Sense::drag());
+    let top_round = CornerRadius {
+        nw: 5,
+        ne: 5,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter()
+        .rect_filled(hdr_rect, top_round, palette.header_bg);
+    ui.painter().line_segment(
+        [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+        Stroke::new(1.0_f32, palette.border_subtle),
+    );
+
+    let close_pressed;
+    if cfg!(target_os = "macos") {
+        let dot_center = Pos2::new(hdr_rect.left() + 18.0, hdr_rect.center().y);
+        let dot_rect = Rect::from_center_size(dot_center, Vec2::splat(16.0));
+        let close_resp = ui
+            .interact(dot_rect, id.with("win_close"), Sense::click())
+            .on_hover_text("Close");
+        close_pressed = close_resp.is_pointer_button_down_on();
+        let dot_color = if close_resp.hovered() {
+            Color32::from_rgb(255, 95, 87)
+        } else {
+            Color32::from_rgb(235, 85, 77)
+        };
+        ui.painter().circle_filled(dot_center, 6.0, dot_color);
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let x_col = Color32::from_rgb(70, 14, 12);
+            let r = 2.4_f32;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(dot_center.x - r, dot_center.y - r),
+                    Pos2::new(dot_center.x + r, dot_center.y + r),
+                ],
+                Stroke::new(1.3_f32, x_col),
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(dot_center.x + r, dot_center.y - r),
+                    Pos2::new(dot_center.x - r, dot_center.y + r),
+                ],
+                Stroke::new(1.3_f32, x_col),
+            );
+        }
+        if close_resp.clicked() {
+            closed = true;
+        }
+        ui.painter().text(
+            Pos2::new(hdr_rect.left() + 36.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.0),
+            palette.text,
+        );
+    } else {
+        ui.painter().text(
+            Pos2::new(hdr_rect.left() + 12.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.0),
+            palette.text,
+        );
+        let close_size = Vec2::splat(22.0);
+        let close_rect = Rect::from_center_size(
+            Pos2::new(hdr_rect.right() - 18.0, hdr_rect.center().y),
+            close_size,
+        );
+        let close_resp = ui
+            .interact(close_rect, id.with("win_close"), Sense::click())
+            .on_hover_text("Close");
+        close_pressed = close_resp.is_pointer_button_down_on();
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                close_rect,
+                CornerRadius::same(4),
+                if palette.is_light {
+                    Color32::from_black_alpha(18)
+                } else {
+                    Color32::from_white_alpha(20)
+                },
+            );
+        }
+        let x_col = if close_resp.hovered() {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        let c = close_rect.center();
+        let r = 4.2_f32;
+        ui.painter().line_segment(
+            [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+            Stroke::new(1.4_f32, x_col),
+        );
+        ui.painter().line_segment(
+            [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+            Stroke::new(1.4_f32, x_col),
+        );
+        if close_resp.clicked() {
+            closed = true;
+        }
+    }
+
+    (hdr_resp, close_pressed, closed)
+}
+
 /// Renders a modern borderless draggable dialog window with a custom title bar
 /// and platform-appropriate close button (left traffic-light dot on macOS,
 /// right-aligned X on Windows/Linux).
@@ -174,113 +294,11 @@ pub fn modern_window(
             ui.set_width(default_width);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // Custom title bar (edge-to-edge rounded top strip)
             let hdr_h = 32.0_f32;
-            let (hdr_rect, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(default_width, hdr_h), Sense::drag());
-            let top_round = CornerRadius {
-                nw: 5,
-                ne: 5,
-                sw: 0,
-                se: 0,
-            };
-            ui.painter()
-                .rect_filled(hdr_rect, top_round, palette.header_bg);
-            ui.painter().line_segment(
-                [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-                Stroke::new(1.0_f32, palette.border_subtle),
-            );
-
-            let mut close_pressed = false;
-            if cfg!(target_os = "macos") {
-                let dot_center = Pos2::new(hdr_rect.left() + 18.0, hdr_rect.center().y);
-                let dot_rect = Rect::from_center_size(dot_center, Vec2::splat(16.0));
-                let close_resp = ui
-                    .interact(dot_rect, id.with("win_close"), Sense::click())
-                    .on_hover_text("Close");
-                close_pressed = close_resp.is_pointer_button_down_on();
-                let dot_color = if close_resp.hovered() {
-                    Color32::from_rgb(255, 95, 87)
-                } else {
-                    Color32::from_rgb(235, 85, 77)
-                };
-                ui.painter().circle_filled(dot_center, 6.0, dot_color);
-                if close_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    let x_col = Color32::from_rgb(70, 14, 12);
-                    let r = 2.4_f32;
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(dot_center.x - r, dot_center.y - r),
-                            Pos2::new(dot_center.x + r, dot_center.y + r),
-                        ],
-                        Stroke::new(1.3_f32, x_col),
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(dot_center.x + r, dot_center.y - r),
-                            Pos2::new(dot_center.x - r, dot_center.y + r),
-                        ],
-                        Stroke::new(1.3_f32, x_col),
-                    );
-                }
-                if close_resp.clicked() {
-                    closed = true;
-                }
-                ui.painter().text(
-                    Pos2::new(hdr_rect.left() + 36.0, hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    title,
-                    FontId::proportional(13.0),
-                    palette.text,
-                );
-            } else {
-                ui.painter().text(
-                    Pos2::new(hdr_rect.left() + 12.0, hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    title,
-                    FontId::proportional(13.0),
-                    palette.text,
-                );
-                let close_size = Vec2::splat(22.0);
-                let close_rect = Rect::from_center_size(
-                    Pos2::new(hdr_rect.right() - 18.0, hdr_rect.center().y),
-                    close_size,
-                );
-                let close_resp = ui
-                    .interact(close_rect, id.with("win_close"), Sense::click())
-                    .on_hover_text("Close");
-                close_pressed = close_resp.is_pointer_button_down_on();
-                if close_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        close_rect,
-                        CornerRadius::same(4),
-                        if palette.is_light {
-                            Color32::from_black_alpha(18)
-                        } else {
-                            Color32::from_white_alpha(20)
-                        },
-                    );
-                }
-                let x_col = if close_resp.hovered() {
-                    palette.text
-                } else {
-                    palette.text_muted
-                };
-                let c = close_rect.center();
-                let r = 4.2_f32;
-                ui.painter().line_segment(
-                    [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
-                    Stroke::new(1.4_f32, x_col),
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
-                    Stroke::new(1.4_f32, x_col),
-                );
-                if close_resp.clicked() {
-                    closed = true;
-                }
+            let (hdr_resp, close_pressed, close_clicked) =
+                render_modern_title_bar(ui, palette, id, title, default_width, hdr_h);
+            if close_clicked {
+                closed = true;
             }
 
             if hdr_resp.dragged() && !close_pressed {
@@ -313,6 +331,106 @@ pub fn modern_window(
         ctx.data_mut(|d| {
             d.insert_temp(pos_id, pos);
             d.insert_temp(size_id, win_size);
+        });
+    }
+
+    closed
+}
+
+/// Resizable variant of `modern_window` used for views like Export ASCII Tablature.
+/// Passes `(ui, win_w, body_h)` so contents can size precisely to the resized window.
+pub fn modern_window_resizable(
+    ctx: &Context,
+    palette: &ThemePalette,
+    id: Id,
+    title: &str,
+    default_size: Vec2,
+    min_size: Vec2,
+    add_contents: impl FnOnce(&mut Ui, f32, f32),
+) -> bool {
+    let mut closed = false;
+    let pos_id = id.with("win_pos");
+    let screen = ctx.screen_rect();
+
+    let default_pos = Pos2::new(
+        (screen.center().x - default_size.x * 0.5).max(screen.left() + 8.0),
+        (screen.center().y - default_size.y * 0.5).max(screen.top() + 8.0),
+    );
+    let mut pos = ctx
+        .data(|d| d.get_temp::<Pos2>(pos_id))
+        .unwrap_or(default_pos);
+    pos.x = pos
+        .x
+        .clamp(screen.left() + 4.0, (screen.right() - 120.0).max(screen.left() + 4.0));
+    pos.y = pos
+        .y
+        .clamp(screen.top() + 4.0, (screen.bottom() - 48.0).max(screen.top() + 4.0));
+
+    let win_rounding = CornerRadius::same(5);
+    let frame = Frame::new()
+        .fill(palette.bg)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(win_rounding)
+        .inner_margin(Margin::ZERO)
+        .shadow(palette.window_shadow());
+
+    let max_size = Vec2::new(
+        (screen.width() - 16.0).max(min_size.x),
+        (screen.height() - 16.0).max(min_size.y),
+    );
+    let clamped_default = Vec2::new(
+        default_size.x.clamp(min_size.x, max_size.x),
+        default_size.y.clamp(min_size.y, max_size.y),
+    );
+
+    let area_resp = egui::Window::new(title)
+        .id(id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .movable(false)
+        .default_size(clamped_default)
+        .min_size(min_size)
+        .max_size(max_size)
+        .current_pos(pos)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let win_w = ui.available_width().max(min_size.x);
+            let win_h = ui.available_height().max(min_size.y);
+            let hdr_h = 32.0_f32;
+            let (hdr_resp, close_pressed, close_clicked) =
+                render_modern_title_bar(ui, palette, id, title, win_w, hdr_h);
+            if close_clicked {
+                closed = true;
+            }
+            if hdr_resp.dragged() && !close_pressed {
+                let next_pos = pos + hdr_resp.drag_delta();
+                pos = Pos2::new(
+                    next_pos
+                        .x
+                        .clamp(screen.left() + 4.0, (screen.right() - 120.0).max(screen.left() + 4.0)),
+                    next_pos
+                        .y
+                        .clamp(screen.top() + 4.0, (screen.bottom() - 48.0).max(screen.top() + 4.0)),
+                );
+            }
+
+            let body_h = (win_h - hdr_h).max(80.0);
+            add_contents(ui, win_w, body_h);
+
+            let full = ui.max_rect();
+            ui.painter().rect_stroke(
+                full,
+                win_rounding,
+                Stroke::new(1.0_f32, palette.border),
+                StrokeKind::Inside,
+            );
+        });
+
+    if area_resp.is_some() {
+        ctx.data_mut(|d| {
+            d.insert_temp(pos_id, pos);
         });
     }
 
@@ -964,6 +1082,221 @@ pub fn modern_combo<R>(
             .show_ui(ui, add_contents)
     })
     .inner
+}
+
+/// Styled dropdown with an auto-focused find-as-you-type filter box for large lists
+/// (GM instruments, drum kits, metronome drum keys, chord/scale templates, etc.).
+/// Returns `true` if the user selected a different value.
+pub fn modern_searchable_combo<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    selected_text: impl Into<WidgetText>,
+    current: &mut T,
+    items: &[(T, String)],
+) -> bool {
+    modern_searchable_combo_resp(ui, palette, id_salt, width, selected_text, current, items).0
+}
+
+/// Same as `modern_searchable_combo`, but also returns the underlying `ComboBox`
+/// button `Response` so callers can safely request keyboard focus on the real
+/// widget (never on a non-focusable `Ui::scope` container).
+pub fn modern_searchable_combo_resp<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    selected_text: impl Into<WidgetText>,
+    current: &mut T,
+    items: &[(T, String)],
+) -> (bool, Response) {
+    let base_id = ui.make_persistent_id(&id_salt);
+    let query_id = base_id.with("search_query");
+    let focus_id = base_id.with("search_autofocus");
+    let input_id = base_id.with("search_input");
+    let mut changed = false;
+
+    let resp = ui
+        .scope(|ui| {
+            let v = ui.visuals_mut();
+            v.widgets.inactive.bg_fill = palette.input_bg;
+            v.widgets.inactive.weak_bg_fill = palette.input_bg;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
+            v.widgets.inactive.corner_radius = CornerRadius::same(4);
+            v.widgets.hovered.bg_fill = palette.surface;
+            v.widgets.hovered.weak_bg_fill = palette.surface;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.border_hover);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
+            v.widgets.hovered.corner_radius = CornerRadius::same(4);
+            v.widgets.hovered.expansion = 0.0;
+            v.widgets.active.bg_fill = palette.surface;
+            v.widgets.active.weak_bg_fill = palette.surface;
+            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
+            v.widgets.active.corner_radius = CornerRadius::same(4);
+            v.widgets.active.expansion = 0.0;
+            v.widgets.open.bg_fill = palette.surface;
+            v.widgets.open.weak_bg_fill = palette.surface;
+            v.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+            v.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
+            v.widgets.open.corner_radius = CornerRadius::same(4);
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+            ui.spacing_mut().interact_size.y = 22.0;
+
+            egui::ComboBox::from_id_salt(base_id)
+                .width(width)
+                .height(270.0)
+                .selected_text(selected_text)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    let mut query = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<String>(query_id))
+                        .unwrap_or_default();
+                    let mut needs_focus = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(focus_id))
+                        .unwrap_or(true);
+
+                    let search_w = (width - 14.0).max(110.0);
+                    let search_frame = Frame::new()
+                        .fill(palette.input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 3));
+                    let mut enter_pressed = false;
+                    search_frame.show(ui, |ui| {
+                        ui.set_min_width(search_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            );
+                            let txt_w = (search_w - 42.0).max(60.0);
+                            let te_resp = ui.add(
+                                egui::TextEdit::singleline(&mut query)
+                                    .id(input_id)
+                                    .hint_text("Type to filter...")
+                                    .frame(false)
+                                    .desired_width(txt_w),
+                            );
+                            if needs_focus {
+                                te_resp.request_focus();
+                                needs_focus = false;
+                            }
+                            if (te_resp.has_focus() || te_resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_pressed = true;
+                            }
+                            if !query.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(egui_phosphor::regular::X)
+                                                .size(11.0)
+                                                .color(palette.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Clear filter")
+                                    .clicked()
+                            {
+                                query.clear();
+                                needs_focus = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(3.0);
+                    let (div_r, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [div_r.left_center(), div_r.right_center()],
+                        Stroke::new(1.0_f32, palette.border_subtle),
+                    );
+                    ui.add_space(2.0);
+
+                    let q_low = query.trim().to_lowercase();
+                    let mut match_count = 0usize;
+                    let mut first_match: Option<T> = None;
+                    let mut picked = false;
+                    for (val, label) in items {
+                        if !q_low.is_empty() && !label.to_lowercase().contains(&q_low) {
+                            continue;
+                        }
+                        if first_match.is_none() {
+                            first_match = Some(val.clone());
+                        }
+                        match_count += 1;
+                        let is_sel = *current == *val;
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            if !is_sel {
+                                *current = val.clone();
+                                changed = true;
+                            }
+                            picked = true;
+                        }
+                    }
+
+                    if enter_pressed && !picked {
+                        if let Some(m) = first_match {
+                            if *current != m {
+                                *current = m;
+                                changed = true;
+                            }
+                            picked = true;
+                        }
+                    }
+
+                    if match_count == 0 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("No matches")
+                                .size(11.5)
+                                .italics()
+                                .color(palette.text_muted),
+                        );
+                    }
+
+                    if picked {
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<String>(query_id);
+                            d.insert_temp(focus_id, true);
+                        });
+                        ui.memory_mut(|mem| {
+                            mem.surrender_focus(input_id);
+                            mem.close_popup();
+                        });
+                    } else {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(query_id, query);
+                            d.insert_temp(focus_id, needs_focus);
+                        });
+                    }
+                })
+        })
+        .inner;
+
+    // Reset filter & re-arm autofocus once the dropdown popup closes.
+    if resp.inner.is_none() {
+        let needs_reset = ui.ctx().data(|d| {
+            d.get_temp::<String>(query_id).is_some()
+                || d.get_temp::<bool>(focus_id) == Some(false)
+        });
+        if needs_reset {
+            ui.ctx().data_mut(|d| {
+                d.remove::<String>(query_id);
+                d.insert_temp(focus_id, true);
+            });
+        }
+    }
+
+    (changed, resp.response)
 }
 
 /// Renders a subtle muted form label aligned cleanly inside a two-column form grid.

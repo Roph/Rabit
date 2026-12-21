@@ -444,7 +444,7 @@ impl Track {
         if self.display_midi_notes {
             pitch.to_string()
         } else {
-            midi_note_name(pitch, false).0.to_string()
+            midi_note_name(pitch, true).0.to_string()
         }
     }
 
@@ -456,7 +456,7 @@ impl Track {
         if self.display_midi_notes {
             (pitch.to_string(), 0)
         } else {
-            let name = midi_note_name(pitch, false).0.to_string();
+            let name = midi_note_name(pitch, true).0.to_string();
             let oct_offset = ((i32::from(pitch) / 12) - 3) as i8;
             (name, oct_offset)
         }
@@ -716,6 +716,19 @@ impl Song {
             .copied()
             .filter(|&k| k < self.plain_space_count)
             .collect()
+    }
+
+    /// Finds the bar line at or immediately preceding `plain` (used by Repeat Open).
+    pub fn preceding_bar_line_pos(&self, plain: usize) -> Option<usize> {
+        self.bar_lines.range(..=plain).next_back().map(|(&pos, _)| pos)
+    }
+
+    /// Finds the next bar line strictly after `plain` (used by Repeat Close).
+    pub fn next_bar_line_pos(&self, plain: usize) -> Option<usize> {
+        self.bar_lines
+            .range(plain.saturating_add(1)..)
+            .next()
+            .map(|(&pos, _)| pos)
     }
 
     pub fn is_effectively_blank(&self) -> bool {

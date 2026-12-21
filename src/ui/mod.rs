@@ -95,6 +95,7 @@ pub struct RabitApp {
     pub midi: MidiEngine,
     pub dialog: ActiveDialog,
     pub logo_tex: Option<egui::TextureHandle>,
+    pub logo_anim: LogoAnim,
     last_theme_name: String,
     last_window_title: String,
     status_time_cache: Option<((u64, u64, u64, bool, u16), (u64, u64, u16))>,
@@ -162,6 +163,7 @@ impl RabitApp {
             midi,
             dialog: ActiveDialog::None,
             logo_tex,
+            logo_anim: LogoAnim::default(),
             _ipc_handle: ipc_handle,
             ipc_rx,
         };
@@ -832,6 +834,22 @@ impl RabitApp {
         };
     }
 
+    fn handle_repeat_close_action(&mut self) {
+        let state = self.current_editor().cursor_close_repeat_bar();
+        match state {
+            None => {
+                self.current_editor_mut().status_notice =
+                    Some("No bar line after cursor. Add a bar line first.".to_string());
+            }
+            Some((_pos, true, _cnt)) => {
+                self.current_editor_mut().set_close_repeat(None);
+            }
+            Some((_pos, false, _cnt)) => {
+                self.dialog = ActiveDialog::RepeatClose { count: 1 };
+            }
+        }
+    }
+
     fn open_track_effects(&mut self, quick_last: bool) {
         self.open_track_effects_with_focus(quick_last, TrackEffectFocus::None);
     }
@@ -1439,18 +1457,7 @@ impl RabitApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::R)) {
-                let init_cnt = {
-                    let ed = self.current_editor();
-                    let plain = ed
-                        .current_track()
-                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
-                    ed.song
-                        .bar_lines
-                        .get(&plain)
-                        .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
-                        .map_or(1, |b| b.repeat_count)
-                };
-                self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
+                self.handle_repeat_close_action();
                 return;
             }
             if ctx.input(|i| i.key_pressed(Key::L)) {
@@ -1703,18 +1710,7 @@ impl RabitApp {
                     } else if ch == '[' {
                         self.current_editor_mut().toggle_open_repeat();
                     } else if ch == ']' {
-                        let init_cnt = {
-                            let ed = self.current_editor();
-                            let plain = ed
-                                .current_track()
-                                .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
-                            ed.song
-                                .bar_lines
-                                .get(&plain)
-                                .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
-                                .map_or(1, |b| b.repeat_count)
-                        };
-                        self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
+                        self.handle_repeat_close_action();
                     } else if let Some(eff_code) = string_effect_from_char(ch) {
                         self.current_editor_mut().toggle_string_effect(eff_code);
                     }
@@ -2054,23 +2050,28 @@ impl RabitApp {
                 self.current_editor_mut().toggle_staff_break();
                 ui.close_menu();
             }
-            if ui.button(format!("Repeat Open ({mod_key}+E)")).clicked() {
+            let open_rep_state = self.current_editor().cursor_open_repeat_bar();
+            let mut open_rep_checked = open_rep_state.is_some_and(|(_, active)| active);
+            let open_rep_resp = ui
+                .add_enabled(
+                    open_rep_state.is_some(),
+                    egui::Checkbox::new(&mut open_rep_checked, format!("Repeat Open ({mod_key}+E)")),
+                );
+            if open_rep_resp.clicked() {
                 self.current_editor_mut().toggle_open_repeat();
                 ui.close_menu();
             }
-            if ui.button(format!("Repeat Close... ({mod_key}+R)")).clicked() {
-                let init_cnt = {
-                    let ed = self.current_editor();
-                    let plain = ed
-                        .current_track()
-                        .map_or(0, |t| t.track_space_to_plain(ed.cursor.space_idx));
-                    ed.song
-                        .bar_lines
-                        .get(&plain)
-                        .filter(|b| b.is_close_repeat && b.repeat_count >= 1)
-                        .map_or(1, |b| b.repeat_count)
-                };
-                self.dialog = ActiveDialog::RepeatClose { count: init_cnt };
+            let close_rep_state = self.current_editor().cursor_close_repeat_bar();
+            let mut close_rep_checked = close_rep_state.is_some_and(|(_, active, _)| active);
+            let close_rep_resp = ui.add_enabled(
+                close_rep_state.is_some(),
+                egui::Checkbox::new(
+                    &mut close_rep_checked,
+                    format!("Repeat Close... ({mod_key}+R)"),
+                ),
+            );
+            if close_rep_resp.clicked() {
+                self.handle_repeat_close_action();
                 ui.close_menu();
             }
             ui.separator();
@@ -3842,6 +3843,7 @@ impl eframe::App for RabitApp {
             &mut self.midi,
             &mut doc.scroll,
             self.logo_tex.as_ref(),
+            &mut self.logo_anim,
         );
         match dialog_action {
             DialogAction::None => {}
@@ -5092,6 +5094,161 @@ fn load_logo_texture(ctx: &Context) -> Option<egui::TextureHandle> {
         }
     }
     None
+}
+
+/// Lazily decoded APNG animation for the About logo (`assets/logo_anim.png`).
+/// Plays once when hovered and re-arms only after the pointer leaves the logo.
+pub struct LogoAnim {
+    frames: Vec<(egui::TextureHandle, Duration)>,
+    total_duration: Duration,
+    load_attempted: bool,
+    playing: bool,
+    started_at: Option<Instant>,
+    armed: bool,
+}
+
+impl Default for LogoAnim {
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            total_duration: Duration::ZERO,
+            load_attempted: false,
+            playing: false,
+            started_at: None,
+            armed: true,
+        }
+    }
+}
+
+impl LogoAnim {
+    pub fn ensure_loaded(&mut self, ctx: &Context) {
+        if self.load_attempted {
+            return;
+        }
+        self.load_attempted = true;
+
+        #[cfg(has_embedded_logo_anim)]
+        {
+            let embedded = include_bytes!("../../assets/logo_anim.png");
+            if self.decode_apng_bytes(ctx, embedded) {
+                return;
+            }
+        }
+
+        let mut candidates = vec![PathBuf::from("assets/logo_anim.png")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("assets").join("logo_anim.png"));
+                if let Some(p2) = dir.parent().and_then(|d| d.parent()) {
+                    candidates.push(p2.join("assets").join("logo_anim.png"));
+                }
+            }
+        }
+        for p in candidates {
+            if p.exists() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if self.decode_apng_bytes(ctx, &bytes) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn decode_apng_bytes(&mut self, ctx: &Context, bytes: &[u8]) -> bool {
+        use image::codecs::png::PngDecoder;
+        use image::AnimationDecoder;
+
+        let Ok(decoder) = PngDecoder::new(std::io::Cursor::new(bytes)) else {
+            return false;
+        };
+        if !decoder.is_apng().unwrap_or(false) {
+            return false;
+        }
+        let Ok(apng) = decoder.apng() else {
+            return false;
+        };
+
+        let mut decoded = Vec::new();
+        let mut total = Duration::ZERO;
+        for (idx, frame_res) in apng.into_frames().enumerate() {
+            let Ok(frame) = frame_res else {
+                break;
+            };
+            let (num, den) = frame.delay().numer_denom_ms();
+            let ms = if den == 0 || num == 0 {
+                33.0
+            } else {
+                (num as f64 / den as f64).max(10.0)
+            };
+            let dur = Duration::from_secs_f64(ms / 1000.0);
+            let buf = frame.into_buffer();
+            let size = [buf.width() as usize, buf.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, buf.as_raw());
+            let tex = ctx.load_texture(
+                format!("rabit_logo_anim_{idx}"),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            total += dur;
+            decoded.push((tex, dur));
+        }
+
+        if decoded.len() >= 2 && total > Duration::ZERO {
+            self.frames = decoded;
+            self.total_duration = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates hover playback state and returns the current frame texture while
+    /// animating, or `None` when idle (caller should render the static `logo_tex`).
+    pub fn update_and_texture(
+        &mut self,
+        ctx: &Context,
+        hovered: bool,
+    ) -> Option<&egui::TextureHandle> {
+        if self.frames.is_empty() {
+            return None;
+        }
+
+        if !hovered {
+            self.armed = true;
+        } else if self.armed && !self.playing {
+            self.playing = true;
+            self.armed = false;
+            self.started_at = Some(Instant::now());
+        }
+
+        if !self.playing {
+            return None;
+        }
+
+        let elapsed = self
+            .started_at
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        if elapsed >= self.total_duration {
+            self.playing = false;
+            self.started_at = None;
+            return None;
+        }
+
+        let mut acc = Duration::ZERO;
+        for (tex, dur) in &self.frames {
+            acc += *dur;
+            if elapsed < acc {
+                let remaining = acc.saturating_sub(elapsed);
+                ctx.request_repaint_after(remaining);
+                return Some(tex);
+            }
+        }
+
+        self.playing = false;
+        self.started_at = None;
+        None
+    }
 }
 
 fn default_midi_export_name(doc: &TabDocument) -> String {

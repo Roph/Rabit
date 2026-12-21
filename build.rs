@@ -28,12 +28,17 @@ fn collect_tbts(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_logo)");
+    println!("cargo:rustc-check-cfg=cfg(has_embedded_logo_anim)");
     println!("cargo:rerun-if-changed=assets/logo.ico");
     println!("cargo:rerun-if-changed=assets/logo.png");
+    println!("cargo:rerun-if-changed=assets/logo_anim.png");
     println!("cargo:rerun-if-changed=assets/tbt");
 
     if Path::new("assets/logo.png").exists() {
         println!("cargo:rustc-cfg=has_embedded_logo");
+    }
+    if Path::new("assets/logo_anim.png").exists() {
+        println!("cargo:rustc-cfg=has_embedded_logo_anim");
     }
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());

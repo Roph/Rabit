@@ -1585,28 +1585,53 @@ impl EditorState {
         entry.is_double_bar = !entry.is_double_bar;
     }
 
+    pub fn cursor_open_repeat_bar(&self) -> Option<(usize, bool)> {
+        let tr = self.current_track()?;
+        let plain = tr.track_space_to_plain(self.cursor.space_idx);
+        let pos = self.song.preceding_bar_line_pos(plain)?;
+        let active = self.song.bar_lines.get(&pos)?.is_open_repeat;
+        Some((pos, active))
+    }
+
+    pub fn cursor_close_repeat_bar(&self) -> Option<(usize, bool, u8)> {
+        let tr = self.current_track()?;
+        let plain = tr.track_space_to_plain(self.cursor.space_idx);
+        let pos = self.song.next_bar_line_pos(plain)?;
+        let bl = self.song.bar_lines.get(&pos)?;
+        Some((pos, bl.is_close_repeat, bl.repeat_count.max(1)))
+    }
+
     pub fn toggle_open_repeat(&mut self) {
         let Some(tr) = self.current_track() else { return };
         let plain = tr.track_space_to_plain(self.cursor.space_idx);
+        let Some(pos) = self.song.preceding_bar_line_pos(plain) else {
+            self.status_notice =
+                Some("No bar line before cursor. Add a bar line first.".to_string());
+            return;
+        };
         self.push_undo();
-        let entry = self.song.bar_lines.entry(plain).or_default();
-        entry.is_open_repeat = !entry.is_open_repeat;
+        if let Some(entry) = self.song.bar_lines.get_mut(&pos) {
+            entry.is_open_repeat = !entry.is_open_repeat;
+        }
     }
 
     pub fn set_close_repeat(&mut self, repeat_count: Option<u8>) {
         let Some(tr) = self.current_track() else { return };
         let plain = tr.track_space_to_plain(self.cursor.space_idx);
-        if plain == 0 {
+        let Some(pos) = self.song.next_bar_line_pos(plain) else {
+            self.status_notice =
+                Some("No bar line after cursor. Add a bar line first.".to_string());
             return;
-        }
+        };
         self.push_undo();
-        let entry = self.song.bar_lines.entry(plain).or_default();
-        if let Some(count) = repeat_count {
-            entry.is_close_repeat = true;
-            entry.repeat_count = count.clamp(1, 99);
-        } else {
-            entry.is_close_repeat = false;
-            entry.repeat_count = 1;
+        if let Some(entry) = self.song.bar_lines.get_mut(&pos) {
+            if let Some(count) = repeat_count {
+                entry.is_close_repeat = true;
+                entry.repeat_count = count.clamp(1, 99);
+            } else {
+                entry.is_close_repeat = false;
+                entry.repeat_count = 1;
+            }
         }
     }
 

@@ -264,6 +264,8 @@ pub struct AppOptions {
     pub accent_first_beat: bool,
     #[serde(default = "default_metro_drum")]
     pub metronome_drum: u8,
+    #[serde(default = "default_preview_duration_ms")]
+    pub preview_note_duration_ms: u16,
     #[serde(default = "default_zoom")]
     pub zoom: f32,
     #[serde(default = "default_theme_name", alias = "active_scheme_name")]
@@ -351,6 +353,9 @@ fn default_metro_vol() -> u8 {
 }
 fn default_metro_drum() -> u8 {
     37
+}
+fn default_preview_duration_ms() -> u16 {
+    320
 }
 fn default_zoom() -> f32 {
     1.0
@@ -485,6 +490,7 @@ impl Default for AppOptions {
             metronome_volume: 96,
             accent_first_beat: true,
             metronome_drum: 37,
+            preview_note_duration_ms: 320,
             zoom: 1.0,
             active_theme_name: "rSynth Dark".to_string(),
             fonts: FontSettings::default(),
