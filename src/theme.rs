@@ -221,6 +221,19 @@ impl Default for MidiImportTuningMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiImportUserTuningMode {
+    Off,
+    PreferZeroDrop,
+    RequireBestFit,
+}
+
+impl Default for MidiImportUserTuningMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppOptions {
     #[serde(default = "default_true")]
@@ -265,22 +278,57 @@ pub struct AppOptions {
     pub display_toolbar_labels: bool,
     #[serde(default = "default_true")]
     pub modern_toolbar: bool,
+
+    // MIDI Import — General & Timing
     #[serde(default = "default_true")]
     pub midi_import_detect_atrs: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_smart_rhythm_dp: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_cluster_strums: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_sustain_pedal: bool,
     #[serde(default)]
     pub midi_import_tuning_mode: MidiImportTuningMode,
     #[serde(default)]
+    pub midi_import_user_tuning_mode: MidiImportUserTuningMode,
+    #[serde(default)]
     pub midi_import_try_user_tunings: bool,
     #[serde(default = "default_true")]
-    pub midi_import_detect_non_ringing: bool,
-    #[serde(default)]
-    pub midi_import_detect_muted_strings: bool,
+    pub midi_import_freeform_8strings: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_octave_shift: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_collision_fallback: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_split_and_consolidate: bool,
     #[serde(default = "default_true")]
     pub midi_import_place_stops: bool,
     #[serde(default)]
     pub midi_import_skip_close_stops: bool,
     #[serde(default = "default_stop_gap")]
     pub midi_import_stop_gap_spaces: u8,
+    #[serde(default = "default_true")]
+    pub midi_import_soft_velocity: bool,
+
+    // MIDI Import — Guitar & Fingering (automatically bypassed on non-guitar / raw Free-Form tracks)
+    #[serde(default = "default_true")]
+    pub midi_import_sustain_aware_strings: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_time_weighted_shifts: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_ergonomic_stretch: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_minimize_string_skips: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_detect_non_ringing: bool,
+    #[serde(default)]
+    pub midi_import_detect_muted_strings: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_infer_strums: bool,
+    #[serde(default = "default_true")]
+    pub midi_import_infer_guitar_articulations: bool,
+
     #[serde(default)]
     pub seen_extended_format_notice: bool,
 
@@ -445,13 +493,28 @@ impl Default for AppOptions {
             display_toolbar_labels: false,
             modern_toolbar: true,
             midi_import_detect_atrs: true,
+            midi_import_smart_rhythm_dp: true,
+            midi_import_cluster_strums: true,
+            midi_import_sustain_pedal: true,
             midi_import_tuning_mode: MidiImportTuningMode::Smart,
+            midi_import_user_tuning_mode: MidiImportUserTuningMode::Off,
             midi_import_try_user_tunings: false,
-            midi_import_detect_non_ringing: true,
-            midi_import_detect_muted_strings: false,
+            midi_import_freeform_8strings: true,
+            midi_import_octave_shift: true,
+            midi_import_collision_fallback: true,
+            midi_import_split_and_consolidate: true,
             midi_import_place_stops: true,
             midi_import_skip_close_stops: false,
             midi_import_stop_gap_spaces: 1,
+            midi_import_soft_velocity: true,
+            midi_import_sustain_aware_strings: true,
+            midi_import_time_weighted_shifts: true,
+            midi_import_ergonomic_stretch: true,
+            midi_import_minimize_string_skips: true,
+            midi_import_detect_non_ringing: true,
+            midi_import_detect_muted_strings: false,
+            midi_import_infer_strums: true,
+            midi_import_infer_guitar_articulations: true,
             seen_extended_format_notice: false,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
@@ -600,6 +663,13 @@ impl AppOptions {
 
         opts.zoom = Self::quantize_zoom(opts.zoom);
         opts.midi_import_stop_gap_spaces = opts.midi_import_stop_gap_spaces.clamp(1, 3);
+        if opts.midi_import_try_user_tunings
+            && opts.midi_import_user_tuning_mode == MidiImportUserTuningMode::Off
+        {
+            opts.midi_import_user_tuning_mode = MidiImportUserTuningMode::PreferZeroDrop;
+        }
+        opts.midi_import_try_user_tunings =
+            opts.midi_import_user_tuning_mode != MidiImportUserTuningMode::Off;
         opts.themes = Self::load_themes_from_disk();
         opts.user_tunings = Self::load_user_tunings_from_disk();
 

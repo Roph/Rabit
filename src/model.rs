@@ -16,6 +16,7 @@ pub enum InstrumentKind {
     Guitar6,
     Drums6,
     Guitar7,
+    Guitar8,
 }
 
 impl InstrumentKind {
@@ -27,6 +28,7 @@ impl InstrumentKind {
             Self::Guitar6 => "6 - Guitar",
             Self::Drums6 => "6 - Drums",
             Self::Guitar7 => "7 - Guitar",
+            Self::Guitar8 => "8 - Guitar",
         }
     }
 
@@ -36,6 +38,7 @@ impl InstrumentKind {
             Self::Bass5 | Self::Banjo5 => 5,
             Self::Guitar6 | Self::Drums6 => 6,
             Self::Guitar7 => 7,
+            Self::Guitar8 => 8,
         }
     }
 
@@ -48,7 +51,7 @@ impl InstrumentKind {
             Self::Bass4 | Self::Bass5 => 34,
             Self::Banjo5 => 105,
             Self::Drums6 => 0,
-            Self::Guitar6 | Self::Guitar7 => 27,
+            Self::Guitar6 | Self::Guitar7 | Self::Guitar8 => 27,
         }
     }
 
@@ -976,6 +979,11 @@ pub fn tuning_presets_for(kind: InstrumentKind) -> &'static [TuningPreset] {
         InstrumentKind::Guitar7 => &[
             TuningPreset { name: "(Standard)", offsets: [-5, -5, -5, -5, -4, -5, 64, 0] },
             TuningPreset { name: "Dropped A", offsets: [-7, -5, -5, -5, -4, -5, 64, 0] },
+        ],
+        InstrumentKind::Guitar8 => &[
+            TuningPreset { name: "(Standard F#1)", offsets: [-10, -10, -10, -10, -9, -9, 59, 64] },
+            TuningPreset { name: "Dropped E (E1)", offsets: [-12, -10, -10, -10, -9, -9, 59, 64] },
+            TuningPreset { name: "Half-Step Down (F1)", offsets: [-11, -11, -11, -11, -10, -10, 58, 63] },
         ],
         InstrumentKind::Bass4 => &[
             TuningPreset { name: "(Standard)", offsets: [-12, -12, -12, -12, 0, 0, 0, 0] },

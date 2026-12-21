@@ -18,7 +18,8 @@ use crate::rbt_ext::{
 };
 use crate::tbt::{export_ascii_text, export_midi_bytes};
 use crate::theme::{
-    builtin_themes, AppOptions, MidiImportTuningMode, Theme, ThemeColors, UserTuningPreset,
+    builtin_themes, AppOptions, MidiImportTuningMode, MidiImportUserTuningMode, Theme, ThemeColors,
+    UserTuningPreset,
 };
 use crate::ui::canvas::CanvasScrollState;
 use crate::ui::widgets::{
@@ -77,6 +78,12 @@ pub enum OptionsTab {
     Play,
     MidiImport,
     Songs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiImportSubTab {
+    GeneralTiming,
+    GuitarFingering,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2798,162 +2805,370 @@ pub fn render_active_dialog(
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(
-                                                            "Please keep in mind that importing MIDI is not an exact science: MIDI only defines notes, without the concept of strings and frets. Please experiment - these options may help you achieve better imports.",
+                                                            "MIDI stores only note pitches and timing—these options control tuning selection, quantization, note preservation, and optional guitar fingering.",
                                                         )
-                                                        .size(11.5)
+                                                        .size(11.0)
                                                         .color(palette.text_muted),
                                                     )
                                                     .wrap_mode(egui::TextWrapMode::Wrap),
                                                 );
+                                                ui.add_space(4.0);
 
-                                                modern_section_header(
-                                                    ui,
-                                                    &palette,
-                                                    "On import to a new song or track",
-                                                    None,
-                                                    true,
-                                                );
-                                                form_label(
-                                                    ui,
-                                                    &palette,
-                                                    "Strings & Tuning for imported tracks:",
-                                                );
-                                                ui.indent("midi_import_tuning_modes", |ui| {
-                                                    ui.radio_value(
-                                                        &mut draft.midi_import_tuning_mode,
-                                                        MidiImportTuningMode::Standard,
-                                                        "Standard Guitar/Bass",
-                                                    );
-                                                    ui.radio_value(
-                                                        &mut draft.midi_import_tuning_mode,
-                                                        MidiImportTuningMode::Smart,
-                                                        "Smart (Guitar for fretted, Free-Form for wide-range/keys)",
-                                                    );
-                                                    ui.radio_value(
-                                                        &mut draft.midi_import_tuning_mode,
-                                                        MidiImportTuningMode::AlwaysFreeForm,
-                                                        "Always Free-Form (7-string range fit)",
-                                                    );
-                                                    ui.add_space(2.0);
-                                                    modern_checkbox(
-                                                        ui,
-                                                        &palette,
-                                                        &mut draft.midi_import_try_user_tunings,
-                                                        "Try to use my tunings before Free-Form",
-                                                    )
-                                                    .on_hover_text(
-                                                        "Test saved custom tunings first and use the best zero-drop match if one fits",
-                                                    );
-                                                });
-                                                modern_checkbox(
-                                                    ui,
-                                                    &palette,
-                                                    &mut draft.midi_import_detect_non_ringing,
-                                                    "Attempt to detect a non-ringing track",
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(22.0);
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "e.g. for bass tracks — any new note stops all previous ones",
-                                                        )
-                                                        .size(10.5)
-                                                        .color(palette.text_muted),
-                                                    );
-                                                });
+                                                let subtab_id = egui::Id::new("rabit_midi_import_subtab");
+                                                let mut subtab = ui
+                                                    .ctx()
+                                                    .data(|d| d.get_temp::<MidiImportSubTab>(subtab_id))
+                                                    .unwrap_or(MidiImportSubTab::GeneralTiming);
 
-                                                modern_section_header(
+                                                modern_tabs(
                                                     ui,
                                                     &palette,
-                                                    "On all imports",
-                                                    None,
-                                                    true,
+                                                    "rabit_midi_import_subtab_bar",
+                                                    inner_w,
+                                                    &[
+                                                        (
+                                                            MidiImportSubTab::GeneralTiming,
+                                                            "General & Timing",
+                                                        ),
+                                                        (
+                                                            MidiImportSubTab::GuitarFingering,
+                                                            "Guitar & Fingering",
+                                                        ),
+                                                    ],
+                                                    &mut subtab,
                                                 );
-                                                modern_checkbox(
-                                                    ui,
-                                                    &palette,
-                                                    &mut draft.midi_import_detect_muted_strings,
-                                                    "Attempt to detect muted (x) strings",
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(22.0);
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "May interfere with genuine staccato notes",
-                                                        )
-                                                        .size(10.5)
-                                                        .color(palette.text_muted),
-                                                    );
-                                                });
-                                                modern_checkbox(
-                                                    ui,
-                                                    &palette,
-                                                    &mut draft.midi_import_detect_atrs,
-                                                    "Attempt to detect alternate time regions (triplets, 32nds)",
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(22.0);
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "Creates timing regions where notes do not align to plain 16ths",
-                                                        )
-                                                        .size(10.5)
-                                                        .color(palette.text_muted),
-                                                    );
-                                                });
-                                                modern_checkbox(
-                                                    ui,
-                                                    &palette,
-                                                    &mut draft.midi_import_place_stops,
-                                                    "Attempt to match MIDI note duration with stops (*)",
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(22.0);
-                                                    ui.add_enabled_ui(
-                                                        draft.midi_import_place_stops,
-                                                        |ui| {
-                                                            modern_checkbox(
+                                                ui.ctx().data_mut(|d| d.insert_temp(subtab_id, subtab));
+                                                ui.add_space(6.0);
+
+                                                match subtab {
+                                                    MidiImportSubTab::GeneralTiming => {
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            "Strings & Tuning (New Song / New Track)",
+                                                            None,
+                                                            false,
+                                                        );
+                                                        ui.indent("midi_import_tuning_modes", |ui| {
+                                                            ui.radio_value(
+                                                                &mut draft.midi_import_tuning_mode,
+                                                                MidiImportTuningMode::Standard,
+                                                                "Standard Guitar/Bass",
+                                                            );
+                                                            ui.radio_value(
+                                                                &mut draft.midi_import_tuning_mode,
+                                                                MidiImportTuningMode::Smart,
+                                                                "Smart (Guitar for fretted, Free-Form for wide-range/keys)",
+                                                            );
+                                                            ui.radio_value(
+                                                                &mut draft.midi_import_tuning_mode,
+                                                                MidiImportTuningMode::AlwaysFreeForm,
+                                                                "Always Free-Form (range fit)",
+                                                            );
+                                                        });
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            form_label(
                                                                 ui,
                                                                 &palette,
-                                                                &mut draft
-                                                                    .midi_import_skip_close_stops,
-                                                                "Skip stops if next note is within",
+                                                                "Saved custom tunings:",
                                                             );
-                                                            let gap_enabled = draft
-                                                                .midi_import_place_stops
-                                                                && draft
-                                                                    .midi_import_skip_close_stops;
-                                                            ui.add_enabled_ui(gap_enabled, |ui| {
-                                                                modern_combo(
-                                                                    ui,
-                                                                    &palette,
-                                                                    "opt_midi_stop_gap",
-                                                                    46.0,
-                                                                    format!(
-                                                                        "{}",
-                                                                        draft
-                                                                            .midi_import_stop_gap_spaces
-                                                                    ),
-                                                                    |ui| {
-                                                                        for v in 1u8..=3u8 {
-                                                                            ui.selectable_value(
-                                                                                &mut draft
-                                                                                    .midi_import_stop_gap_spaces,
-                                                                                v,
-                                                                                format!("{v}"),
-                                                                            );
-                                                                        }
-                                                                    },
-                                                                );
-                                                            });
+                                                            let cur_lbl = match draft
+                                                                .midi_import_user_tuning_mode
+                                                            {
+                                                                MidiImportUserTuningMode::Off => {
+                                                                    "Ignore (built-in / Free-Form)"
+                                                                }
+                                                                MidiImportUserTuningMode::PreferZeroDrop => {
+                                                                    "Prefer before Free-Form (zero drops)"
+                                                                }
+                                                                MidiImportUserTuningMode::RequireBestFit => {
+                                                                    "Require best fit over Free-Form"
+                                                                }
+                                                            };
+                                                            modern_combo(
+                                                                ui,
+                                                                &palette,
+                                                                "opt_midi_user_tuning_mode",
+                                                                255.0,
+                                                                cur_lbl,
+                                                                |ui| {
+                                                                    ui.selectable_value(
+                                                                        &mut draft.midi_import_user_tuning_mode,
+                                                                        MidiImportUserTuningMode::Off,
+                                                                        "Ignore (built-in / Free-Form)",
+                                                                    );
+                                                                    ui.selectable_value(
+                                                                        &mut draft.midi_import_user_tuning_mode,
+                                                                        MidiImportUserTuningMode::PreferZeroDrop,
+                                                                        "Prefer before Free-Form (zero drops)",
+                                                                    );
+                                                                    ui.selectable_value(
+                                                                        &mut draft.midi_import_user_tuning_mode,
+                                                                        MidiImportUserTuningMode::RequireBestFit,
+                                                                        "Require best fit over Free-Form",
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                        draft.midi_import_try_user_tunings = draft
+                                                            .midi_import_user_tuning_mode
+                                                            != MidiImportUserTuningMode::Off;
+
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_freeform_8strings,
+                                                            "Use 8 strings for Free-Form & drums",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Uses 8-string Guitar8 for Free-Form tracks and 8 rows for drums instead of 7.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_octave_shift,
+                                                            "Auto-shift octave (±12/±24) when fretted range fits",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Shifts out-of-range plucked tracks by whole octaves before falling back to Free-Form.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_collision_fallback,
+                                                            "Rescue colliding notes (free string or next space)",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Moves notes that land on an occupied string/space onto another open string slot or an adjacent space.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_split_and_consolidate,
+                                                            "Combine Ch 10 drums, split >7/8-voice chords & merge >16 tracks",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Combines multiple Ch 10 percussion tracks into 1 drum kit when hits fit, spills >7/8-voice chords onto an overflow track, and merges compatible voices when a MIDI exceeds 16 tracks.",
+                                                        );
+
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            "Rhythm, Timing & Dynamics (All Imports)",
+                                                            None,
+                                                            true,
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_detect_atrs,
+                                                            "Attempt to detect alternate time regions (triplets, 32nds)",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(22.0);
+                                                            ui.add_enabled_ui(
+                                                                draft.midi_import_detect_atrs,
+                                                                |ui| {
+                                                                    modern_checkbox(
+                                                                        ui,
+                                                                        &palette,
+                                                                        &mut draft.midi_import_smart_rhythm_dp,
+                                                                        "Bar-level DP quantizer (sextuplets, 6/8, phase align)",
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        "Global pickup-beat phase alignment + dynamic programming across bars for triplets, quintuplets, sextuplets, septuplets, and compound 6/8 feels.",
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_cluster_strums,
+                                                            "Cluster micro-timed notes & strum rolls into chords",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_sustain_pedal,
+                                                            "Extend held note durations with Sustain Pedal (CC 64)",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_place_stops,
+                                                            "Attempt to match MIDI note duration with stops (*)",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(22.0);
+                                                            ui.add_enabled_ui(
+                                                                draft.midi_import_place_stops,
+                                                                |ui| {
+                                                                    modern_checkbox(
+                                                                        ui,
+                                                                        &palette,
+                                                                        &mut draft
+                                                                            .midi_import_skip_close_stops,
+                                                                        "Skip stops if next note is within",
+                                                                    );
+                                                                    let gap_enabled = draft
+                                                                        .midi_import_place_stops
+                                                                        && draft
+                                                                            .midi_import_skip_close_stops;
+                                                                    ui.add_enabled_ui(gap_enabled, |ui| {
+                                                                        modern_combo(
+                                                                            ui,
+                                                                            &palette,
+                                                                            "opt_midi_stop_gap",
+                                                                            46.0,
+                                                                            format!(
+                                                                                "{}",
+                                                                                draft
+                                                                                    .midi_import_stop_gap_spaces
+                                                                            ),
+                                                                            |ui| {
+                                                                                for v in 1u8..=3u8 {
+                                                                                    ui.selectable_value(
+                                                                                        &mut draft
+                                                                                            .midi_import_stop_gap_spaces,
+                                                                                        v,
+                                                                                        format!("{v}"),
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                    ui.label(
+                                                                        egui::RichText::new("spaces")
+                                                                            .size(12.0)
+                                                                            .color(palette.text),
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_soft_velocity,
+                                                            "Mark low-velocity ghost/quiet notes with Soft '('",
+                                                        );
+                                                    }
+                                                    MidiImportSubTab::GuitarFingering => {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    "Fretboard ergonomics and guitar articulations activate automatically on plucked instruments & guitar-like tunings. Non-guitar tracks (Piano, Synth, Strings, Drums, and wide custom tunings) automatically bypass them so notes stay unclipped.",
+                                                                )
+                                                                .size(11.0)
+                                                                .color(palette.text_muted),
+                                                            )
+                                                            .wrap_mode(egui::TextWrapMode::Wrap),
+                                                        );
+
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            "Fretboard Solver",
+                                                            None,
+                                                            true,
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_sustain_aware_strings,
+                                                            "Sustain-aware string choice (avoid choking ringing notes)",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Prefers strings that are not still ringing an earlier overlapping note.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_time_weighted_shifts,
+                                                            "Time-weighted hand shifts & open-string continuity",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Penalizes wide fret jumps more heavily during fast notes and preserves virtual hand position across open strings.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_ergonomic_stretch,
+                                                            "Ergonomic stretch limits, 4-finger chords & barre checks",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Accounts for wider spacing at low frets and flags shapes requiring >4 fingers without a valid barre.",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_minimize_string_skips,
+                                                            "Minimize string skips in melodic runs",
+                                                        );
+
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            "Articulations & Track Ringing",
+                                                            None,
+                                                            true,
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_detect_non_ringing,
+                                                            "Detect non-ringing track (disable Let Notes Ring)",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(22.0);
                                                             ui.label(
-                                                                egui::RichText::new("spaces")
-                                                                    .size(12.0)
-                                                                    .color(palette.text),
+                                                                egui::RichText::new(
+                                                                    "e.g. tight bass lines where each new note stops previous ones",
+                                                                )
+                                                                .size(10.5)
+                                                                .color(palette.text_muted),
                                                             );
-                                                        },
-                                                    );
-                                                });
+                                                        });
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_detect_muted_strings,
+                                                            "Attempt to detect muted (x) strings",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(22.0);
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "May interfere with genuine staccato notes",
+                                                                )
+                                                                .size(10.5)
+                                                                .color(palette.text_muted),
+                                                            );
+                                                        });
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft.midi_import_infer_strums,
+                                                            "Infer Down (D) / Up (U) strum strokes from chord onset order",
+                                                        );
+                                                        modern_checkbox(
+                                                            ui,
+                                                            &palette,
+                                                            &mut draft
+                                                                .midi_import_infer_guitar_articulations,
+                                                            "Infer PitchBend (~ / b) & legato (h, p, /, \\)",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Converts vibrato/bends to ~ or b effects (suppressing raw PitchBend FX on those ticks) and overlapping step/slide transitions to h, p, /, or \\.",
+                                                        );
+                                                    }
+                                                }
                                             }
                                             OptionsTab::Songs => {
                                                 modern_section_header(
@@ -4652,7 +4867,13 @@ pub fn render_active_dialog(
                                                                 16,
                                                                 0,
                                                             );
-                                                            tr.string_count = 7;
+                                                            tr.string_count = if options
+                                                                .midi_import_freeform_8strings
+                                                            {
+                                                                8
+                                                            } else {
+                                                                7
+                                                            };
                                                             tr.tuning = options.default_tuning_for(
                                                                 InstrumentKind::Drums6,
                                                             );
@@ -4901,7 +5122,11 @@ pub fn render_active_dialog(
                                 };
                                 let mut tr = Track::new(kind, 16, 0);
                                 if tr.is_drum {
-                                    tr.string_count = 7;
+                                    tr.string_count = if options.midi_import_freeform_8strings {
+                                        8
+                                    } else {
+                                        7
+                                    };
                                 }
                                 tr.tuning = options.default_tuning_for(kind);
                                 tr.clean_program = row.info.program;
@@ -5379,20 +5604,21 @@ fn render_track_properties_tabs(
         TrackPropTab::Main => {
             modern_section_header(ui, palette, "Instrument", None, false);
             ui.columns(2, |cols| {
-                let pairs = [
-                    [
+                let pairs: [&[InstrumentKind]; 2] = [
+                    &[
                         InstrumentKind::Bass4,
                         InstrumentKind::Bass5,
                         InstrumentKind::Banjo5,
-                    ],
-                    [
-                        InstrumentKind::Guitar6,
                         InstrumentKind::Drums6,
+                    ],
+                    &[
+                        InstrumentKind::Guitar6,
                         InstrumentKind::Guitar7,
+                        InstrumentKind::Guitar8,
                     ],
                 ];
                 for (col_idx, group) in pairs.iter().enumerate() {
-                    for &k in group {
+                    for &k in *group {
                         let allowed = drum_filter.is_none_or(|want| k.is_drum() == want);
                         let resp = cols[col_idx]
                             .add_enabled(
@@ -6156,6 +6382,9 @@ fn commit_options_draft(
     }
     draft.fonts.normal_size = draft.active_normal_font();
     draft.fonts.small_size = draft.active_small_font();
+    draft.midi_import_stop_gap_spaces = draft.midi_import_stop_gap_spaces.clamp(1, 3);
+    draft.midi_import_try_user_tunings =
+        draft.midi_import_user_tuning_mode != MidiImportUserTuningMode::Off;
 
     let port_changed = options.preferred_midi_port != draft.preferred_midi_port;
     *options = draft.clone();
