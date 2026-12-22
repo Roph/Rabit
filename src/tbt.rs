@@ -458,16 +458,22 @@ pub fn parse_tbt_file(data: &[u8]) -> Result<Song, String> {
             let inc = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
             let c = rec[4];
             let v = rec[5];
-            bar_lines.insert(
-                sp,
-                BarLine {
-                    is_double_bar: (c & DOUBLE_BAR_MASK_GE70) != 0,
-                    is_open_repeat: (c & OPEN_REPEAT_MASK_GE70) != 0,
-                    is_close_repeat: (c & CLOSE_REPEAT_MASK_GE70) != 0,
-                    repeat_count: v.max(1),
-                },
-            );
-            sp += inc;
+            {
+                let start_entry = bar_lines.entry(sp).or_default();
+                if (c & DOUBLE_BAR_MASK_GE70) != 0 {
+                    start_entry.is_double_bar = true;
+                }
+                if (c & OPEN_REPEAT_MASK_GE70) != 0 {
+                    start_entry.is_open_repeat = true;
+                }
+            }
+            let end_sp = sp.saturating_add(inc);
+            let end_entry = bar_lines.entry(end_sp).or_default();
+            if (c & CLOSE_REPEAT_MASK_GE70) != 0 {
+                end_entry.is_close_repeat = true;
+                end_entry.repeat_count = v.max(1);
+            }
+            sp = end_sp;
         }
         plain_space_count = sp;
         if plain_space_count > 0 {
@@ -716,8 +722,7 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
     bar_positions.insert(0);
     for (&k, &bl) in &song.bar_lines {
         if k < song.plain_space_count
-            || (k == song.plain_space_count
-                && (bl.is_double_bar || bl.is_open_repeat || bl.is_close_repeat))
+            || (k == song.plain_space_count && (bl.is_double_bar || bl.is_open_repeat))
         {
             bar_positions.insert(k);
         }
@@ -805,18 +810,19 @@ pub fn write_tbt_file(song: &Song) -> Result<Vec<u8>, String> {
             .copied()
             .unwrap_or(song.plain_space_count);
         let inc = (next_pos.saturating_sub(pos)) as u32;
-        let bl = song.bar_lines.get(&pos).copied().unwrap_or_default();
+        let start_bl = song.bar_lines.get(&pos).copied().unwrap_or_default();
+        let end_bl = song.bar_lines.get(&next_pos).copied().unwrap_or_default();
         let mut c = 0u8;
         let mut v = 0u8;
-        if bl.is_double_bar {
+        if start_bl.is_double_bar {
             c |= DOUBLE_BAR_MASK_GE70;
         }
-        if bl.is_open_repeat {
+        if start_bl.is_open_repeat {
             c |= OPEN_REPEAT_MASK_GE70;
         }
-        if bl.is_close_repeat {
+        if next_pos > pos && end_bl.is_close_repeat {
             c |= CLOSE_REPEAT_MASK_GE70;
-            v = bl.repeat_count.max(1);
+            v = end_bl.repeat_count.max(1);
         }
         body.extend_from_slice(&inc.to_le_bytes());
         body.push(c);

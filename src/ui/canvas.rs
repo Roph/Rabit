@@ -696,7 +696,7 @@ pub fn render_tab_canvas(
                         continue;
                     }
                     let x = grid_origin_x + time_grid.plain_col_x(pos);
-                    if bl.is_double_bar {
+                    if bl.is_double_bar && !bl.is_open_repeat && !bl.is_close_repeat {
                         body_painter.line_segment(
                             [Pos2::new(x - 2.0, staff_top), Pos2::new(x - 2.0, staff_bot)],
                             Stroke::new(1.6_f32, bar_color),
