@@ -18,8 +18,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare Draft Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Rabit ${{ steps.meta.outputs.tag }}
+          draft: true
+          generate_release_notes: true
+
   build:
     name: Build (${{ matrix.label }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,6 +55,8 @@ jobs:
             label: macos-arm64
           - os: ubuntu-latest
             label: linux-x86_64
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,16 +70,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build release binary
         run: cargo build --release --locked
 
@@ -62,7 +78,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = "$env:RELEASE_TAG"
           Copy-Item "target/release/rabit.exe" "dist/rabit-$tag-windows-x86_64.exe"
 
       - name: Package Linux archive
@@ -70,7 +86,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p staging dist
-          tag="${{ steps.meta.outputs.tag }}"
+          tag="$RELEASE_TAG"
           cp target/release/rabit staging/rabit
           chmod +x staging/rabit
           cp USER_GUIDE.html README.md LICENSE staging/
@@ -81,7 +97,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist staging/Rabit.app/Contents/MacOS staging/Rabit.app/Contents/Resources
-          tag="${{ steps.meta.outputs.tag }}"
+          tag="$RELEASE_TAG"
           ver="${tag#v}"
           ver="${ver%%-*}"
           if [ -z "$ver" ]; then ver="1.0.0"; fi
@@ -157,37 +173,20 @@ jobs:
           cp USER_GUIDE.html README.md LICENSE staging/
           ditto -c -k staging "dist/rabit-${tag}-${{ matrix.label }}.zip"
 
+      - name: Upload asset to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release asset found in dist/."
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
           path: dist/*
-
-  release:
-    name: Create Draft Release
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download built artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Resolve release tag
-        id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload Draft Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Rabit ${{ steps.meta.outputs.tag }}
-          draft: true
-          generate_release_notes: true
-          files: release-assets/*

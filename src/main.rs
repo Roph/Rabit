@@ -6,6 +6,7 @@ mod midi;
 mod midi2tab;
 mod model;
 mod rbt_ext;
+mod skills;
 mod tbt;
 mod theme;
 mod ui;
