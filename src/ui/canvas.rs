@@ -1984,6 +1984,47 @@ pub fn render_tab_canvas(
                             });
                             ui.separator();
                         }
+                        let show_modify_notes = editor.selection.is_some()
+                            || editor.song.tracks.get(ctx_ti).is_some_and(|tr| {
+                                let vs = editor.cursor.visual_string;
+                                vs >= 0
+                                    && vs < tr.string_count as isize
+                                    && tr.spaces.get(editor.cursor.space_idx).is_some_and(|sp| {
+                                        sp.notes[crate::editor::EditorState::visual_to_logical(tr, vs)] >= 0x80
+                                    })
+                            });
+                        if show_modify_notes {
+                            let mod_lbl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                            ui.menu_button("Modify Notes...", |ui| {
+                                if ui.button(format!("Move Note Up ({mod_lbl}+Up)")).clicked() {
+                                    editor.move_note_vertical(-1);
+                                    ui.close_menu();
+                                }
+                                if ui.button(format!("Move Note Down ({mod_lbl}+Down)")).clicked() {
+                                    editor.move_note_vertical(1);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Increment Note (Alt+Up)").clicked() {
+                                    editor.adjust_notes_semitones(1);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Decrement Note (Alt+Down)").clicked() {
+                                    editor.adjust_notes_semitones(-1);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(format!("Transpose Note Up ({mod_lbl}+Alt+Up)")).clicked() {
+                                    editor.adjust_notes_semitones(12);
+                                    ui.close_menu();
+                                }
+                                if ui.button(format!("Transpose Note Down ({mod_lbl}+Alt+Down)")).clicked() {
+                                    editor.adjust_notes_semitones(-12);
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
+                        }
                         if ui.button("Track Properties...").clicked() {
                             action = CanvasAction::OpenTrackProperties(ctx_ti);
                             ui.close_menu();
@@ -2057,7 +2098,10 @@ pub fn render_tab_canvas(
         // 6. Grid Mouse Interaction (Click, Shift+Click, Drag Selection — double-click removed)
         if !clicked_header_btn {
             if response.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(pos) = response.interact_pointer_pos() {
+                let start_pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(pos) = start_pos {
                     if pos.y > ruler_rect.bottom() {
                         if let Some((ti, sp, vs)) = hit_test_grid(
                             pos,
@@ -2071,6 +2115,18 @@ pub fn render_tab_canvas(
                         ) {
                             if vs >= -1 {
                                 editor.begin_drag_selection(ti, sp, vs);
+                                if let Some(cur_pos) = response.interact_pointer_pos() {
+                                    if let Some((cur_sp, cross_track)) = hit_test_drag(
+                                        cur_pos,
+                                        ti,
+                                        &layouts,
+                                        origin,
+                                        grid_origin_x,
+                                        gutter_rect.right(),
+                                    ) {
+                                        editor.update_drag_selection(cur_sp, cross_track);
+                                    }
+                                }
                             }
                         }
                     }
