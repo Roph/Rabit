@@ -223,6 +223,7 @@ fn build_native_options(
         .with_app_id("rabit")
         .with_title("Untitled — Rabit")
         .with_decorations(false)
+        .with_drag_and_drop(true)
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([840.0, 520.0]);
 

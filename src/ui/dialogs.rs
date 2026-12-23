@@ -37,6 +37,7 @@ use egui::Context;
 use egui_phosphor::regular as icon;
 use midly::Smf;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -98,7 +99,7 @@ pub enum HelperTab {
     Scale,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogAction {
     None,
     SaveAndExit,
@@ -117,6 +118,10 @@ pub enum DialogAction {
         current_track_only: bool,
         start_plain: usize,
         preserve_start_pos: bool,
+    },
+    ImportDroppedMidi {
+        path: PathBuf,
+        as_new_song: bool,
     },
 }
 
@@ -423,6 +428,10 @@ pub enum ActiveDialog {
     Skills(SkillsDialogState),
     ConfirmRemoveUnusedBars {
         bar_count: usize,
+    },
+    ConfirmDroppedMidi {
+        path: PathBuf,
+        file_name: String,
     },
 }
 
@@ -1781,16 +1790,16 @@ pub fn render_active_dialog(
                         if let Some(tr) = editor.song.tracks.get_mut(ti) {
                             let plain = tr.track_space_to_plain(sp);
                             if *en_ext_cc7 {
-                                tr.ext_cc7.insert(plain, (*ext_cc7_val).min(127));
+                                tr.ext_cc7.insert(sp, (*ext_cc7_val).min(127));
                                 editor.last_track_fx_id = Some(track_fx::EXT_CC7);
                             } else {
-                                tr.ext_cc7.remove(&plain);
+                                tr.ext_cc7.remove(&sp);
                             }
                             if *en_ext_cc11 {
-                                tr.ext_cc11.insert(plain, (*ext_cc11_val).min(127));
+                                tr.ext_cc11.insert(sp, (*ext_cc11_val).min(127));
                                 editor.last_track_fx_id = Some(track_fx::EXT_CC11);
                             } else {
-                                tr.ext_cc11.remove(&plain);
+                                tr.ext_cc11.remove(&sp);
                             }
                             if *en_ext_title {
                                 tr.ext_titles
@@ -6994,6 +7003,73 @@ pub fn render_active_dialog(
             );
             if confirm_clicked {
                 editor.remove_unused_bars_after_cursor();
+                close = true;
+            } else if cancel_clicked || win_closed {
+                close = true;
+            }
+        }
+        ActiveDialog::ConfirmDroppedMidi { path, file_name } => {
+            let mut new_song_clicked = false;
+            let mut current_song_clicked = false;
+            let mut cancel_clicked = false;
+            let win_closed = modern_window(
+                ctx,
+                &palette,
+                egui::Id::new("rabit_confirm_dropped_midi_win"),
+                "Import MIDI File",
+                430.0,
+                |ui, win_w| {
+                    modern_body(ui, 14, 12, |ui| {
+                        ui.set_width(win_w - 28.0);
+                        ui.horizontal_top(|ui| {
+                            ui.label(
+                                egui::RichText::new(icon::MUSIC_NOTES)
+                                    .size(22.0)
+                                    .color(palette.accent),
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "How would you like to import \"{file_name}\"?"
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "New Song opens it in a new tab using your MIDI Import settings. Current Song opens the track mapper window.",
+                                    )
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                                );
+                            });
+                        });
+                    });
+                    modern_footer(ui, &palette, win_w, |ui| {
+                        if modern_primary_button(ui, &palette, "New Song").clicked() {
+                            new_song_clicked = true;
+                        }
+                        if modern_secondary_button(ui, &palette, "Current Song").clicked() {
+                            current_song_clicked = true;
+                        }
+                        if modern_secondary_button(ui, &palette, "Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                },
+            );
+            if new_song_clicked {
+                dialog_action = DialogAction::ImportDroppedMidi {
+                    path: path.clone(),
+                    as_new_song: true,
+                };
+                close = true;
+            } else if current_song_clicked {
+                dialog_action = DialogAction::ImportDroppedMidi {
+                    path: path.clone(),
+                    as_new_song: false,
+                };
                 close = true;
             } else if cancel_clicked || win_closed {
                 close = true;

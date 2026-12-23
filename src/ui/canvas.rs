@@ -910,12 +910,12 @@ pub fn render_tab_canvas(
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let plain = tr.track_space_to_plain(sp_idx);
-                    let is_ext_anchor = tr.plain_to_track_space(plain) == sp_idx;
-                    let ext_count = if is_ext_anchor {
-                        tr.ext_event_count_at(plain)
+                    let plain_anchor = if tr.plain_to_track_space(plain) == sp_idx {
+                        Some(plain)
                     } else {
-                        0
+                        None
                     };
+                    let ext_count = tr.ext_event_count_at(sp_idx, plain_anchor);
                     let total_fx_count = base_effs.len() + ext_count;
                     if total_fx_count > 0 {
                         let sym = if total_fx_count > 1 {
@@ -923,7 +923,7 @@ pub fn render_tab_canvas(
                         } else if !base_effs.is_empty() {
                             base_effs[0].letter()
                         } else {
-                            tr.ext_single_letter_at(plain).unwrap_or('+')
+                            tr.ext_single_letter_at(sp_idx, plain_anchor).unwrap_or('+')
                         };
                         let fx_center = Pos2::new(cell_x, origin.y + tl.fx_y);
                         let fx_rect = Rect::from_center_size(
@@ -935,8 +935,8 @@ pub fn render_tab_canvas(
                         );
                         let ext_accent = if ext_count > 0 {
                             Some(
-                                tr.ext_colors
-                                    .get(&plain)
+                                plain_anchor
+                                    .and_then(|p| tr.ext_colors.get(&p))
                                     .and_then(|hex| parse_hex_rgb(hex))
                                     .map(|[r, g, b]| Color32::from_rgb(r, g, b))
                                     .unwrap_or(accent_color),
@@ -1033,8 +1033,8 @@ pub fn render_tab_canvas(
                         if tl.expand_t > 0.5 {
                             let mut tip_lines: Vec<String> =
                                 base_effs.iter().map(|e| e.describe()).collect();
-                            if is_ext_anchor && ext_count > 0 {
-                                tip_lines.extend(tr.ext_event_descriptions_at(plain));
+                            if ext_count > 0 {
+                                tip_lines.extend(tr.ext_event_descriptions_at(sp_idx, plain_anchor));
                             }
                             let tip = tip_lines.join("\n");
                             ui.interact(
