@@ -4,7 +4,7 @@
 
 # Rabit v1.2.8 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
 
-**Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import with auto string/fret placement, and a tabbed UI.
+**Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import, and a tabbed UI.
 
 <p align="center"><img width="1634" height="1032" alt="image" src="https://github.com/user-attachments/assets/7c5d32fa-605a-45f0-b45b-4163a689e083" />
 </p>
@@ -16,18 +16,31 @@
 ## Main Features
 
 - **Full TabIt (`.tbt`) Compatibility** - Reads and writes `.tbt` files that remain compatible with the original TabIt.
+- **8-string tracks** - TabIt always supported these but never enabled the feature. Now you can use them!
 - **Extended Features** - Rabit supports [additional features](https://github.com/Roph/Rabit/wiki/Rabit-Extended-Data) in your songs like Track titles, sections, track color hints and even new effects like changing a track's volume over time.
 - **MIDI import** - Import regular MIDI files, either as a whole new song or pick and choose tracks from a MIDI to add to your existing Rabit song - either replacing tracks, adding as new ones, or even appending in-place.
 
-<p align="center"><img width="548" height="483" alt="image" src="https://github.com/user-attachments/assets/ad4429ef-080a-4581-b5bb-cf4fe652e1c9" /></p>
+<p align="center"><img width="1121" height="606" alt="midi import" src="https://github.com/user-attachments/assets/4d2700b0-4c9e-4893-aea0-b217425195e9" />
+</p>
 
-
-- **Scarily Smart Tab writing algorithm** - Rabit will scan your imported midi and try to write the most faithful guitarist finger and fret-accurate tab from its notes for you. If you don't care about it being playable IRL and just want the raw notes or to write MIDI songs, you can go with looser restrictions that near-guarantee successful input.
-
-  Either way, the algorithm can be customised to prefer your own custom guitar tunings, try detecting muted strings, automatically close notes to match input durations, and even detect and write Alternate Time Regions for you. If a note is ever dropped or breaks fret boundaries, you are told where and why.
+- **Scarily Smart Tab writing algorithm** - Rabit has an [incredible MIDI import algorithm](https://github.com/Roph/Rabit/wiki/Rabit's-MIDI-Importer) that can create playable notation from almost any MIDI. If you don't care about playability and just want to edit, remove the guitar restrictions and Rabit will successfully import near anything, while making it pretty.
 - **Smart Cross-Track Copy & Paste** - When pasting between tracks with different string counts or tunings, Rabit offers to run the same algorithm on your notes to preserve sounding pitches, or just replicate TabIt's raw paste behaviour.
 - **Clever Tuning** - Adjust a track's tuning without having to redo your notes. You may instantly auto-transpose (if possible), or trigger the same rewriting algorithm to preserve your work.
+
+<p align="center"><img width="495" height="385" alt="superrabit" src="https://github.com/user-attachments/assets/b4359bd5-920d-47bb-a6c0-119c57a2c0df" />
+</p>
+
 - **Fade/Slide Controller Automation** - SuperTabit, right inside Rabit! Smoothly write a range of Volume, Pan, Modulation, Reverb, Chorus, Pitch Bend markers along with Rabit's extended Track Volume and Expression effects across a selection. *But additionally*, you can increase the resolution (places an alternate time region and fills it) and choose a plain linear or a logarithmic accelerating or decelerating curve. So, so much time saved ♥
+
+<p align="center"><img width="744" height="700" alt="skills" src="https://github.com/user-attachments/assets/b1940a21-5bf5-4b18-8880-4afdb45f4a5b" />
+</p>
+
+- **We got skills** - Rabit comes with a "skill" runner that can perform unique configurable actions on your music, potentially saving you mountains of time. [It's extendable](https://github.com/Roph/Rabit/wiki/Rabit-Skills) too, the community can develop and share new skills as simple ``.json`` text files, and you can drop new skills in and use them right away.
+
+<p align="center"><img width="547" height="492" alt="merge tracks" src="https://github.com/user-attachments/assets/af86136b-750d-4fb6-aaca-0e506b005422" />
+</p>
+
+- **Track merging** - Merge multiple tracks into an existing one or a new one, running the notes through Rabit's smart songwriting algorithm. Combined with the skills, this can turn a days-long edit or refactor into something that only takes a minute or two.
 - **Tabbed UI** - Open many songs at once, inspect another tab while a different one plays, cross-song copy paste etc.
 - **Extra info, but less info, or more info?** - Tracks receive sticky headers that scroll with you; no more scrolling back to the beginning or checking properties to remember what's what. Tracks can also be individually soloed or muted. Hide the top/bottom text lines to save space, or collapse tracks entirely to fit more useful tracks on screen. With Rabit's extended features, tracks can have their own titles and colour hints, and these can even be updated mid-song. Zoom is also supported, as is customisable horizontal padding. 
 - **Direct rSynth Audio & MIDI Playback** - Standard MIDI output a la TabIt, but if you also use [my free rSynth synthesizer](https://github.com/Roph/rSynth), the two apps can connect to each other directly and negate the need for installing a virtual MIDI device when you want fancier samples.
