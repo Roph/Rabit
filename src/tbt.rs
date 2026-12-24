@@ -1485,6 +1485,7 @@ pub fn export_midi_bytes(
     include_muted_strings: bool,
     include_bank_selects: bool,
     include_repeats: bool,
+    custom_track_names: Option<&[String]>,
 ) -> Vec<u8> {
     let channel_map = song.compute_midi_channel_map();
     let seq = song.build_plain_playback_spaces(!include_repeats);
@@ -1538,11 +1539,18 @@ pub fn export_midi_bytes(
         let mut dont_let_ring = tr.dont_let_ring;
         let mut cur_vel = tr.volume.min(127);
 
-        let name = format!(
-            "{}: {}",
-            ti + 1,
-            GM_INSTRUMENTS.get(tr.clean_program as usize).copied().unwrap_or("Track")
-        );
+        let name = custom_track_names
+            .and_then(|names| names.get(ti))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}: {}",
+                    ti + 1,
+                    GM_INSTRUMENTS.get(tr.clean_program as usize).copied().unwrap_or("Track")
+                )
+            });
         push_meta_ev(&mut evs, 0, 0x03, &encode_ascii(&name));
         if include_bank_selects && tr.midi_bank != 0 {
             push_msg_ev(&mut evs, 0, &[0xB0 | ch, 0x00, tr.midi_bank & 0x7F]);

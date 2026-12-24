@@ -1116,21 +1116,80 @@ pub fn render_tab_canvas(
             );
             painter.rect_filled(hdr_bg, CornerRadius::ZERO, bg_color);
             if let Some(tr_rgb) = ext_track_rgb {
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(hdr_bg.left(), hdr_bg.top() + 1.0),
-                        Pos2::new(hdr_bg.left() + 3.0 * zoom, hdr_bg.bottom() - 1.0),
-                    ),
-                    CornerRadius::ZERO,
-                    tr_rgb,
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(text_x, hdr_bg.bottom() - 1.0),
-                        Pos2::new(hdr_bg.right() - 4.0 * zoom, hdr_bg.bottom() - 1.0),
-                    ],
-                    Stroke::new(1.5_f32, tr_rgb),
-                );
+                let x_left = hdr_bg.left();
+                let y_top = hdr_bg.top() + 1.0;
+                let y_bot = hdr_bg.bottom() - 1.0;
+                let bar_w = (2.5 * zoom).max(2.0);
+                let line_h = (1.75 * zoom).max(1.5);
+                let line_top = (y_bot - line_h).max(y_top);
+                let x_mid = text_x + hdr_galley.size().x * 0.35;
+                let x_end = text_x + hdr_galley.size().x + 4.0 * zoom;
+                let solid = Color32::from_rgba_unmultiplied(tr_rgb.r(), tr_rgb.g(), tr_rgb.b(), 245);
+                let v_top = Color32::from_rgba_unmultiplied(tr_rgb.r(), tr_rgb.g(), tr_rgb.b(), 24);
+                let h_mid = Color32::from_rgba_unmultiplied(tr_rgb.r(), tr_rgb.g(), tr_rgb.b(), 215);
+                let h_end = Color32::from_rgba_unmultiplied(tr_rgb.r(), tr_rgb.g(), tr_rgb.b(), 0);
+
+                // Vertical left bar fading gently upward from the bottom-left corner
+                let mut v_mesh = egui::Mesh::default();
+                v_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left, y_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: v_top,
+                });
+                v_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left + bar_w, y_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: v_top,
+                });
+                v_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left + bar_w, line_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: solid,
+                });
+                v_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left, line_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: solid,
+                });
+                v_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(v_mesh));
+
+                // Connected horizontal underline spanning icons + text, fading smoothly to transparent
+                let mut h_mesh = egui::Mesh::default();
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left, line_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: solid,
+                });
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_left, y_bot),
+                    uv: egui::epaint::WHITE_UV,
+                    color: solid,
+                });
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_mid, line_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: h_mid,
+                });
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_mid, y_bot),
+                    uv: egui::epaint::WHITE_UV,
+                    color: h_mid,
+                });
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_end, line_top),
+                    uv: egui::epaint::WHITE_UV,
+                    color: h_end,
+                });
+                h_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x_end, y_bot),
+                    uv: egui::epaint::WHITE_UV,
+                    color: h_end,
+                });
+                h_mesh
+                    .indices
+                    .extend_from_slice(&[0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3]);
+                painter.add(egui::Shape::mesh(h_mesh));
             }
 
             let m_bg = if tr.ui_muted {

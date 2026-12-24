@@ -735,7 +735,8 @@ impl EditorState {
         let logical = Self::visual_to_logical(tr, self.cursor.visual_string);
         self.push_undo();
         let sp = &mut self.song.tracks[self.cursor.track_idx].spaces[self.cursor.space_idx];
-        if sp.effects[logical] != 0 && sp.notes[logical] != 0 && is_backspace {
+        let is_soft = sp.effects[logical] == 0x28;
+        if sp.effects[logical] != 0 && sp.notes[logical] != 0 && (is_backspace || is_soft) {
             sp.effects[logical] = 0;
         } else {
             sp.notes[logical] = 0;

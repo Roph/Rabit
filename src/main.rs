@@ -5,6 +5,7 @@ mod ipc;
 mod midi;
 mod midi2tab;
 mod model;
+mod musicxml_export;
 mod rbt_ext;
 mod skills;
 mod tbt;

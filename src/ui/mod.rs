@@ -9,9 +9,10 @@ use crate::midi2tab::{
     convert_smf_to_song, inspect_smf_tracks, ConversionStatus, MidiImportSettings, MAX_RABIT_TRACKS,
 };
 use crate::model::{
-    string_effect_from_char, track_fx, track_instrument_emoji, InstrumentKind, Song, Track,
-    MUTED_STRING, STOPPED_STRING, STRING_EFFECTS,
+    string_effect_from_char, track_fx, track_instrument_emoji, track_instrument_name,
+    InstrumentKind, Song, Track, MUTED_STRING, STOPPED_STRING, STRING_EFFECTS,
 };
+use crate::musicxml_export::{suggest_track_mode, MusicXmlClef};
 use crate::rbt_ext::IntegrityStatus;
 use crate::tbt::{dump_tbt_debug_report, export_ascii_text, parse_tbt_file, write_tbt_file};
 use crate::theme::{AppOptions, ThemeColors};
@@ -2073,28 +2074,76 @@ impl RabitApp {
                 }
             }
             ui.separator();
-            if ui.button("Export Standard MIDI (.mid)...").clicked() {
-                let default_file_name = default_midi_export_name(self.current_doc());
-                self.dialog = ActiveDialog::ExportMidi {
-                    all_tracks: true,
-                    include_muted: true,
-                    include_bank_selects: self.options.enable_bank_selection,
-                    include_repeats: true,
-                    default_file_name,
-                };
-                ui.close_menu();
-            }
-            if ui.button("Export ASCII Text (.txt)...").clicked() {
-                let indices: Vec<usize> = (0..self.current_editor().song.tracks.len()).collect();
-                let preview = export_ascii_text(&self.current_editor().song, 80, true, &indices);
-                self.dialog = ActiveDialog::ExportText {
-                    all_tracks: true,
-                    line_width: 80,
-                    break_at_bar: true,
-                    preview,
-                };
-                ui.close_menu();
-            }
+            ui.menu_button("Export...", |ui| {
+                if ui.button("Standard MIDI (.mid)...").clicked() {
+                    let default_file_name = default_midi_export_name(self.current_doc());
+                    let song = &self.current_editor().song;
+                    let ch_map = song.compute_midi_channel_map();
+                    let track_names = song
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tr)| {
+                            if let Some(t) = tr
+                                .ext_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                t.to_string()
+                            } else {
+                                let is_ch10 = ch_map.get(i).copied() == Some(9);
+                                track_instrument_name(tr, is_ch10).to_string()
+                            }
+                        })
+                        .collect();
+                    self.dialog = ActiveDialog::ExportMidi {
+                        all_tracks: true,
+                        include_muted: true,
+                        include_bank_selects: self.options.enable_bank_selection,
+                        include_repeats: true,
+                        default_file_name,
+                        track_names,
+                    };
+                    ui.close_menu();
+                }
+                if ui.button("MusicXML (.musicxml)...").clicked() {
+                    let default_file_name = default_musicxml_export_name(self.current_doc());
+                    let song = &self.current_editor().song;
+                    let ch_map = song.compute_midi_channel_map();
+                    let track_modes = song
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tr)| {
+                            let is_ch10 = ch_map.get(i).copied() == Some(9);
+                            suggest_track_mode(tr, is_ch10)
+                        })
+                        .collect();
+                    let track_count = song.tracks.len();
+                    self.dialog = ActiveDialog::ExportMusicXml {
+                        selected_tracks: vec![true; track_count],
+                        include_muted: true,
+                        include_repeats: true,
+                        default_file_name,
+                        track_modes,
+                        track_clefs: vec![MusicXmlClef::Auto; track_count],
+                        track_octave_shifts: vec![0; track_count],
+                    };
+                    ui.close_menu();
+                }
+                if ui.button("ASCII Text (.txt)...").clicked() {
+                    let indices: Vec<usize> = (0..self.current_editor().song.tracks.len()).collect();
+                    let preview = export_ascii_text(&self.current_editor().song, 80, true, &indices);
+                    self.dialog = ActiveDialog::ExportText {
+                        all_tracks: true,
+                        line_width: 80,
+                        break_at_bar: true,
+                        preview,
+                    };
+                    ui.close_menu();
+                }
+            });
             ui.separator();
             if ui.button(format!("Options... ({mod_key}+,)")).clicked() {
                 self.dialog = ActiveDialog::Options {
@@ -5622,7 +5671,7 @@ impl LogoAnim {
     }
 }
 
-fn default_midi_export_name(doc: &TabDocument) -> String {
+fn default_export_name(doc: &TabDocument, ext: &str) -> String {
     let stem = if let Some(p) = &doc.editor.file_path {
         p.file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5650,10 +5699,18 @@ fn default_midi_export_name(doc: &TabDocument) -> String {
         .collect();
     let trimmed = sanitized.trim();
     if trimmed.is_empty() {
-        "song.mid".to_string()
+        format!("song.{ext}")
     } else {
-        format!("{trimmed}.mid")
+        format!("{trimmed}.{ext}")
     }
+}
+
+fn default_midi_export_name(doc: &TabDocument) -> String {
+    default_export_name(doc, "mid")
+}
+
+fn default_musicxml_export_name(doc: &TabDocument) -> String {
+    default_export_name(doc, "musicxml")
 }
 
 fn fmt_mmss(ms: u64) -> String {
