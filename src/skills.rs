@@ -13,6 +13,7 @@ use crate::model::{
 use crate::theme::AppOptions;
 
 pub const SKILL_SCHEMA_VERSION: u32 = 1;
+pub const SKILL_DOCS_URL: &str = "https://github.com/Roph/Rabit/wiki/Rabit-Skills";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,14 +75,14 @@ pub enum ParamVal {
 }
 
 impl ParamVal {
-    fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             ParamVal::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_i32(&self) -> Option<i32> {
+    pub fn as_i32(&self) -> Option<i32> {
         match self {
             ParamVal::Int(v) => Some(*v),
             ParamVal::Str(s) => s.trim().parse::<i32>().ok(),
@@ -89,7 +90,7 @@ impl ParamVal {
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub fn as_bool(&self) -> Option<bool> {
         match self {
             ParamVal::Bool(b) => Some(*b),
             ParamVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -1630,22 +1631,48 @@ pub fn load_all_skills() -> (Vec<LoadedSkill>, Vec<String>) {
     (out, warnings)
 }
 
+pub fn save_skill_to_path(spec: &SkillSpec, path: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create skills folder: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(spec)
+        .map_err(|e| format!("Failed to serialize skill JSON: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
 pub fn save_skill_json(spec: &SkillSpec, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create skills folder: {e}"))?;
     let safe_id: String = spec
         .id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let base = if safe_id.is_empty() { "custom_skill" } else { &safe_id };
+    let base = if safe_id.is_empty() {
+        "custom_skill"
+    } else {
+        &safe_id
+    };
     let mut path = dir.join(format!("{base}.json"));
     if path.exists() {
-        path = dir.join(format!("{base}_custom.json"));
+        let mut n = 2usize;
+        loop {
+            let cand = dir.join(format!("{base}_{n}.json"));
+            if !cand.exists() {
+                path = cand;
+                break;
+            }
+            n += 1;
+        }
     }
-    let json = serde_json::to_string_pretty(spec)
-        .map_err(|e| format!("Failed to serialize skill JSON: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(path)
+    save_skill_to_path(spec, &path)
 }
 
 pub fn open_folder_in_os(dir: &Path) -> Result<(), String> {

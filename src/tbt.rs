@@ -259,7 +259,11 @@ fn infer_instrument_kind(
     tuning: &[i8; 8],
 ) -> InstrumentKind {
     if is_drum {
-        return InstrumentKind::Drums6;
+        return if string_count >= 8 {
+            InstrumentKind::Drums8
+        } else {
+            InstrumentKind::Drums6
+        };
     }
     match string_count {
         4 => InstrumentKind::Bass4,

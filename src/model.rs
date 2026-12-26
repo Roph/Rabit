@@ -15,6 +15,7 @@ pub enum InstrumentKind {
     Banjo5,
     Guitar6,
     Drums6,
+    Drums8,
     Guitar7,
     Guitar8,
 }
@@ -27,6 +28,7 @@ impl InstrumentKind {
             Self::Banjo5 => "5 - Banjo",
             Self::Guitar6 => "6 - Guitar",
             Self::Drums6 => "6 - Drums",
+            Self::Drums8 => "8 - Drums",
             Self::Guitar7 => "7 - Guitar",
             Self::Guitar8 => "8 - Guitar",
         }
@@ -38,19 +40,19 @@ impl InstrumentKind {
             Self::Bass5 | Self::Banjo5 => 5,
             Self::Guitar6 | Self::Drums6 => 6,
             Self::Guitar7 => 7,
-            Self::Guitar8 => 8,
+            Self::Guitar8 | Self::Drums8 => 8,
         }
     }
 
     pub fn is_drum(self) -> bool {
-        matches!(self, Self::Drums6)
+        matches!(self, Self::Drums6 | Self::Drums8)
     }
 
     pub fn default_program(self) -> u8 {
         match self {
             Self::Bass4 | Self::Bass5 => 34,
             Self::Banjo5 => 105,
-            Self::Drums6 => 0,
+            Self::Drums6 | Self::Drums8 => 0,
             Self::Guitar6 | Self::Guitar7 | Self::Guitar8 => 27,
         }
     }
@@ -1020,6 +1022,10 @@ pub fn tuning_presets_for(kind: InstrumentKind) -> &'static [TuningPreset] {
             TuningPreset { name: "(All Zero / GM Keys)", offsets: [-40, -45, -50, -55, -59, -64, 0, 0] },
             TuningPreset { name: "Standard Kit (36/38/42/46/49/51)", offsets: [-4, -7, -8, -9, -10, -13, 0, 0] },
         ],
+        InstrumentKind::Drums8 => &[
+            TuningPreset { name: "(All Zero / GM Keys)", offsets: [-40, -45, -50, -55, -59, -64, 0, 0] },
+            TuningPreset { name: "Standard Kit (36/38/42/46/49/51/45/41)", offsets: [-4, -7, -8, -9, -10, -13, 45, 41] },
+        ],
     }
 }
 
@@ -1133,7 +1139,7 @@ pub fn gm_drum_kit_name(program: u8) -> Option<&'static str> {
 
 pub fn gm_drum_kit_emoji(program: u8) -> &'static str {
     match program {
-        24 | 25 => "🎛️",
+        24 | 25 => "⚡",
         56 => "💥",
         _ => "🥁",
     }
@@ -1164,7 +1170,7 @@ pub fn gm_instrument_emoji(program: u8) -> &'static str {
         // 32..=39 Bass
         32 => "🎻",
         33..=37 => "🎸",
-        38 | 39 => "🎛️",
+        38 | 39 => "⚡",
         // 40..=47 Strings
         40..=45 => "🎻",
         46 => "🎶",
@@ -1181,14 +1187,14 @@ pub fn gm_instrument_emoji(program: u8) -> &'static str {
         // 72..=79 Pipe
         72..=79 => "🎶",
         // 80..=87 Synth Lead
-        80..=87 => "🎛️",
+        80..=87 => "⚡",
         // 88..=95 Synth Pad
         88..=95 => "🌌",
         // 96..=103 Synth Effects
-        96 => "🌧️",
+        96 => "💧",
         97 => "🎬",
         98 => "💎",
-        99 => "☁️",
+        99 => "🌙",
         100 => "✨",
         101 => "👺",
         102 => "🔊",
@@ -1206,7 +1212,7 @@ pub fn gm_instrument_emoji(program: u8) -> &'static str {
         121 => "💨",
         122 => "🌊",
         123 => "🐦",
-        124 => "☎️",
+        124 => "📞",
         125 => "🚁",
         126 => "👏",
         127 => "🔫",

@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod dialogs;
+pub mod skill_builder;
 pub mod widgets;
 
 use crate::editor::{EditorState, FadeShape, MidiExistingPlacement, PastePrep, PlayWhileEditingMode};

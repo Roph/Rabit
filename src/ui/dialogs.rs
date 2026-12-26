@@ -18,8 +18,9 @@ use crate::rbt_ext::{
 };
 use crate::skills::{
     default_param_values, load_all_skills, open_folder_in_os, parse_note_name, run_skill_on_song,
-    save_skill_json, LoadedSkill, SkillOutputMode, SkillParamKind, SkillScope,
+    save_skill_json, save_skill_to_path, LoadedSkill, SkillOutputMode, SkillParamKind, SkillScope,
 };
+use crate::ui::skill_builder::{render_skill_builder, SkillBuilderState};
 use crate::musicxml_export::{
     export_musicxml_string, suggest_standard_clef, suggest_track_mode, MusicXmlClef,
     MusicXmlExportOptions, MusicXmlTrackMode,
@@ -184,17 +185,25 @@ pub struct MergeTracksState {
     pub editing_custom: Option<NewTrackEditorState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillsTab {
+    BuiltIn,
+    Custom,
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillsDialogState {
     pub skills: Vec<LoadedSkill>,
     pub warnings: Vec<String>,
     pub selected_idx: usize,
+    pub active_tab: SkillsTab,
     pub search: String,
     pub scope: SkillScope,
     pub param_values: BTreeMap<String, String>,
     pub preview_lines: Vec<String>,
     pub status_error: Option<String>,
     pub status_info: Option<String>,
+    pub builder: Option<SkillBuilderState>,
 }
 
 impl SkillsDialogState {
@@ -220,12 +229,14 @@ impl SkillsDialogState {
             skills,
             warnings,
             selected_idx: 0,
+            active_tab: SkillsTab::BuiltIn,
             search: String::new(),
             scope,
             param_values,
             preview_lines: Vec::new(),
             status_error: None,
             status_info: None,
+            builder: None,
         }
     }
 
@@ -2036,6 +2047,64 @@ pub fn render_active_dialog(
                                         "Changes quickly at first and eases smoothly into the end",
                                     );
                                 });
+
+                                ui.add_space(6.0);
+                                let plot_w = 216.0_f32;
+                                let plot_h = 68.0_f32;
+                                let (plot_rect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::new(plot_w, plot_h),
+                                    egui::Sense::hover(),
+                                );
+                                let painter = ui.painter();
+                                let axis_stroke =
+                                    egui::Stroke::new(1.25_f32, palette.text_muted);
+                                let curve_stroke = egui::Stroke::new(2.0_f32, palette.accent);
+
+                                let pad = 4.0_f32;
+                                let origin = egui::Pos2::new(
+                                    plot_rect.left() + pad,
+                                    plot_rect.bottom() - pad,
+                                );
+                                let y_top = egui::Pos2::new(origin.x, plot_rect.top() + pad);
+                                let x_right =
+                                    egui::Pos2::new(plot_rect.right() - pad, origin.y);
+                                painter.line_segment([y_top, origin], axis_stroke);
+                                painter.line_segment([origin, x_right], axis_stroke);
+
+                                let inner_left = origin.x + 3.0;
+                                let inner_right = x_right.x - 3.0;
+                                let inner_bottom = origin.y - 3.0;
+                                let inner_top = y_top.y + 3.0;
+                                let span_x = (inner_right - inner_left).max(1.0);
+                                let span_y = (inner_bottom - inner_top).max(1.0);
+                                let ln16 = 16.0_f64.ln();
+                                let steps = 48usize;
+                                let mut prev_pt: Option<egui::Pos2> = None;
+                                for i in 0..=steps {
+                                    let t = i as f64 / steps as f64;
+                                    let eased = match *shape {
+                                        FadeShape::Linear => t,
+                                        FadeShape::Decel => (1.0 + 15.0 * t).ln() / ln16,
+                                        FadeShape::Accel => {
+                                            1.0 - (1.0 + 15.0 * (1.0 - t)).ln() / ln16
+                                        }
+                                    };
+                                    let y_norm = if *to_val > *from_val {
+                                        eased
+                                    } else if *to_val < *from_val {
+                                        1.0 - eased
+                                    } else {
+                                        0.5
+                                    };
+                                    let pt = egui::Pos2::new(
+                                        inner_left + (t as f32) * span_x,
+                                        inner_bottom - (y_norm as f32) * span_y,
+                                    );
+                                    if let Some(p0) = prev_pt {
+                                        painter.line_segment([p0, pt], curve_stroke);
+                                    }
+                                    prev_pt = Some(pt);
+                                }
                             });
                         });
                     });
@@ -2382,7 +2451,7 @@ pub fn render_active_dialog(
                                                         ui,
                                                         &palette,
                                                         "opt_theme_sel",
-                                                        190.0,
+                                                        172.0,
                                                         draft.active_theme_name.clone(),
                                                         |ui| {
                                                             for t in &draft.themes {
@@ -2394,6 +2463,19 @@ pub fn render_active_dialog(
                                                             }
                                                         },
                                                     );
+                                                    if modern_secondary_button(
+                                                        ui,
+                                                        &palette,
+                                                        icon::FOLDER_OPEN,
+                                                    )
+                                                    .on_hover_text("Open themes folder")
+                                                    .clicked()
+                                                    {
+                                                        if let Some(dir) = AppOptions::themes_dir()
+                                                        {
+                                                            let _ = open_folder_in_os(&dir);
+                                                        }
+                                                    }
                                                     let is_builtin = draft
                                                         .themes
                                                         .iter()
@@ -5968,11 +6050,15 @@ pub fn render_active_dialog(
                                                         && can_add_new
                                                     {
                                                         if state.rows[row_idx].new_track.is_none() {
-                                                            let mut tr = Track::new(
-                                                                InstrumentKind::Drums6,
-                                                                16,
-                                                                0,
-                                                            );
+                                                            let drum_kind = if options
+                                                                .midi_import_freeform_8strings
+                                                            {
+                                                                InstrumentKind::Drums8
+                                                            } else {
+                                                                InstrumentKind::Drums6
+                                                            };
+                                                            let mut tr =
+                                                                Track::new(drum_kind, 16, 0);
                                                             tr.string_count = if options
                                                                 .midi_import_freeform_8strings
                                                             {
@@ -5980,9 +6066,8 @@ pub fn render_active_dialog(
                                                             } else {
                                                                 7
                                                             };
-                                                            tr.tuning = options.default_tuning_for(
-                                                                InstrumentKind::Drums6,
-                                                            );
+                                                            tr.tuning =
+                                                                options.default_tuning_for(drum_kind);
                                                             tr.clean_program = info.program;
                                                             tr.muted_program = info.program;
                                                             tr.midi_channel_cfg = 9;
@@ -6222,7 +6307,11 @@ pub fn render_active_dialog(
                                 )
                             } else {
                                 let kind = if row.info.is_drum {
-                                    InstrumentKind::Drums6
+                                    if options.midi_import_freeform_8strings {
+                                        InstrumentKind::Drums8
+                                    } else {
+                                        InstrumentKind::Drums6
+                                    }
                                 } else {
                                     row.info.suggested_kind
                                 };
@@ -6647,7 +6736,11 @@ pub fn render_active_dialog(
             let mut preview_clicked = false;
             let mut refresh_clicked = false;
             let mut open_folder_clicked = false;
-            let mut export_clicked = false;
+            let mut new_skill_clicked = false;
+            let mut edit_clicked = false;
+            let mut builder_save_clicked = false;
+            let mut builder_save_copy_clicked = false;
+            let mut builder_cancel_clicked = false;
             let mut close_clicked = false;
             let mut pending_select: Option<usize> = None;
 
@@ -6656,12 +6749,12 @@ pub fn render_active_dialog(
                 &palette,
                 egui::Id::new("rabit_skills_win"),
                 "Skills",
-                egui::Vec2::new(720.0, 520.0),
-                egui::Vec2::new(580.0, 400.0),
+                egui::Vec2::new(820.0, 580.0),
+                egui::Vec2::new(620.0, 440.0),
                 |ui, win_w, body_h| {
                     let footer_h = 42.0_f32;
-                    let content_h = (body_h - footer_h).max(160.0);
-                    let inner_w = (win_w - 24.0).max(400.0);
+                    let content_h = (body_h - footer_h).max(180.0);
+                    let inner_w = (win_w - 24.0).max(420.0);
 
                     ui.allocate_ui_with_layout(
                         egui::Vec2::new(win_w, content_h),
@@ -6699,21 +6792,66 @@ pub fn render_active_dialog(
                                         });
                                 }
 
-                                let list_w = 228.0_f32;
+                                let list_w = 240.0_f32;
                                 let gap = 12.0_f32;
-                                let detail_w = (inner_w - list_w - gap - 2.0).max(240.0);
+                                let detail_w = (inner_w - list_w - gap - 2.0).max(260.0);
                                 let pane_h = (ui.available_height() - 2.0).max(100.0);
 
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
 
-                                    // Left pane: search + skill list
+                                    // Left pane: toolbar + search + Built-in/Custom tabs + list
                                     ui.allocate_ui_with_layout(
                                         egui::Vec2::new(list_w, pane_h),
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
                                             ui.set_width(list_w);
-                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            ui.spacing_mut().item_spacing.y = 5.0;
+
+                                            // Top action row: Refresh, Open Folder, New Skill
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if modern_secondary_button(
+                                                    ui,
+                                                    &palette,
+                                                    icon::ARROWS_COUNTER_CLOCKWISE,
+                                                )
+                                                .on_hover_text("Reload skills from disk")
+                                                .clicked()
+                                                {
+                                                    refresh_clicked = true;
+                                                }
+                                                if modern_secondary_button(
+                                                    ui,
+                                                    &palette,
+                                                    icon::FOLDER_OPEN,
+                                                )
+                                                .on_hover_text("Open skills folder")
+                                                .clicked()
+                                                {
+                                                    open_folder_clicked = true;
+                                                }
+                                                let rem_w = ui.available_width().max(80.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::Vec2::new(rem_w, 26.0),
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if modern_secondary_button(
+                                                            ui,
+                                                            &palette,
+                                                            "New Skill",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Open the Skill Builder to create a new custom skill",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            new_skill_clicked = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+
                                             modern_text_input(
                                                 ui,
                                                 &palette,
@@ -6722,12 +6860,46 @@ pub fn render_active_dialog(
                                                 "Filter skills...",
                                             );
 
+                                            let tab_items = [
+                                                (SkillsTab::BuiltIn, "Built-in"),
+                                                (SkillsTab::Custom, "Custom"),
+                                            ];
+                                            let tab_changed = modern_tabs(
+                                                ui,
+                                                &palette,
+                                                "skills_source_tabs",
+                                                list_w,
+                                                &tab_items,
+                                                &mut state.active_tab,
+                                            );
+                                            if tab_changed {
+                                                let want_builtin =
+                                                    state.active_tab == SkillsTab::BuiltIn;
+                                                if let Some(first_idx) = state
+                                                    .skills
+                                                    .iter()
+                                                    .position(|s| s.built_in == want_builtin)
+                                                {
+                                                    pending_select = Some(first_idx);
+                                                }
+                                            }
+
+                                            let want_builtin =
+                                                state.active_tab == SkillsTab::BuiltIn;
+                                            let tab_total = state
+                                                .skills
+                                                .iter()
+                                                .filter(|s| s.built_in == want_builtin)
+                                                .count();
                                             let query = state.search.trim().to_ascii_lowercase();
                                             let filtered: Vec<usize> = state
                                                 .skills
                                                 .iter()
                                                 .enumerate()
                                                 .filter(|(_, s)| {
+                                                    if s.built_in != want_builtin {
+                                                        return false;
+                                                    }
                                                     if query.is_empty() {
                                                         return true;
                                                     }
@@ -6754,7 +6926,7 @@ pub fn render_active_dialog(
                                                     if loaded.built_in {
                                                         "General"
                                                     } else {
-                                                        "User"
+                                                        "Custom"
                                                     }
                                                 } else {
                                                     loaded.spec.category.as_str()
@@ -6792,7 +6964,31 @@ pub fn render_active_dialog(
                                                         .max_height(list_scroll_h)
                                                         .auto_shrink([false, false])
                                                         .show(ui, |ui| {
-                                                            if groups.is_empty() {
+                                                            if !want_builtin && tab_total == 0 {
+                                                                ui.add_space(16.0);
+                                                                ui.vertical_centered(|ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                "No custom skills yet.\nBuild your own transformation pipeline right inside Rabit!",
+                                                                            )
+                                                                            .size(11.5)
+                                                                            .color(palette.text_muted),
+                                                                        )
+                                                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                                                    );
+                                                                    ui.add_space(10.0);
+                                                                    if modern_secondary_button(
+                                                                        ui,
+                                                                        &palette,
+                                                                        "Create a Skill",
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        new_skill_clicked = true;
+                                                                    }
+                                                                });
+                                                            } else if groups.is_empty() {
                                                                 ui.add_space(12.0);
                                                                 ui.label(
                                                                     egui::RichText::new(
@@ -6818,20 +7014,12 @@ pub fn render_active_dialog(
                                                                 );
                                                                 for &idx in indices {
                                                                     let loaded = &state.skills[idx];
-                                                                    let is_sel =
-                                                                        idx == state.selected_idx;
+                                                                    let is_sel = state.builder.is_none()
+                                                                        && idx == state.selected_idx;
                                                                     let item_w = (list_w - 20.0)
                                                                         .max(120.0);
-                                                                    let label_txt = if loaded
-                                                                        .built_in
-                                                                    {
-                                                                        loaded.spec.name.clone()
-                                                                    } else {
-                                                                        format!(
-                                                                            "{}  [User]",
-                                                                            loaded.spec.name
-                                                                        )
-                                                                    };
+                                                                    let label_txt =
+                                                                        loaded.spec.name.clone();
                                                                     let (rect, resp) = ui
                                                                         .allocate_exact_size(
                                                                             egui::Vec2::new(
@@ -6878,7 +7066,7 @@ pub fn render_active_dialog(
                                                                         ),
                                                                         fg,
                                                                     );
-                                                                    if resp.clicked() && !is_sel {
+                                                                    if resp.clicked() {
                                                                         pending_select = Some(idx);
                                                                     }
                                                                 }
@@ -6888,7 +7076,7 @@ pub fn render_active_dialog(
                                         },
                                     );
 
-                                    // Right pane: details, scope, params, preview
+                                    // Right pane: Skill Builder OR Details / Runner
                                     ui.allocate_ui_with_layout(
                                         egui::Vec2::new(detail_w, pane_h),
                                         egui::Layout::top_down(egui::Align::LEFT),
@@ -6907,329 +7095,366 @@ pub fn render_active_dialog(
                                                 .max_height(detail_scroll_h)
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
-                                                    ui.set_width((detail_w - 14.0).max(180.0));
-                                                    if let Some(loaded) =
+                                                    ui.set_width((detail_w - 14.0).max(200.0));
+                                                    if let Some(builder) = state.builder.as_mut() {
+                                                        render_skill_builder(
+                                                            ui, &palette, builder, detail_w,
+                                                        );
+                                                    } else if let Some(loaded) =
                                                         state.skills.get(state.selected_idx)
                                                     {
-                                            let spec = &loaded.spec;
-                                            let mode_label = match spec.output_mode {
-                                                SkillOutputMode::InPlace => "In Place",
-                                                SkillOutputMode::NewTrack => "New Track",
-                                            };
-                                            let origin_label = if loaded.built_in {
-                                                "Built-in"
-                                            } else {
-                                                "User JSON"
-                                            };
-                                            let sub = format!(
-                                                "{} · {} · {} · {} step(s)",
-                                                if spec.category.is_empty() {
-                                                    "General"
-                                                } else {
-                                                    spec.category.as_str()
-                                                },
-                                                mode_label,
-                                                origin_label,
-                                                spec.steps.len(),
-                                            );
-                                            modern_section_header(
-                                                ui,
-                                                &palette,
-                                                &spec.name,
-                                                Some(&sub),
-                                                false,
-                                            );
-                                            if !spec.description.is_empty() {
-                                                ui.add_space(4.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&spec.description)
-                                                            .size(11.5)
-                                                            .color(palette.text),
-                                                    )
-                                                    .wrap_mode(egui::TextWrapMode::Wrap),
-                                                );
-                                            }
-
-                                            ui.add_space(8.0);
-                                            modern_section_header(
-                                                ui,
-                                                &palette,
-                                                "Scope",
-                                                None,
-                                                true,
-                                            );
-                                            ui.add_space(2.0);
-                                            ui.horizontal(|ui| {
-                                                ui.add_enabled_ui(has_selection, |ui| {
-                                                    ui.radio_value(
-                                                        &mut state.scope,
-                                                        SkillScope::Selection,
-                                                        "Selection",
-                                                    );
-                                                });
-                                                ui.radio_value(
-                                                    &mut state.scope,
-                                                    SkillScope::Track,
-                                                    "Active Track",
-                                                );
-                                                ui.radio_value(
-                                                    &mut state.scope,
-                                                    SkillScope::Song,
-                                                    "All Tracks",
-                                                );
-                                            });
-                                            if !has_selection {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "Select notes on the canvas to enable Selection scope.",
-                                                    )
-                                                    .size(10.5)
-                                                    .color(palette.text_muted),
-                                                );
-                                            }
-
-                                            if !spec.params.is_empty() {
-                                                ui.add_space(8.0);
-                                                modern_section_header(
-                                                    ui,
-                                                    &palette,
-                                                    "Parameters",
-                                                    None,
-                                                    true,
-                                                );
-                                                ui.add_space(4.0);
-                                                egui::Grid::new("skills_params_grid")
-                                                    .num_columns(2)
-                                                    .spacing([12.0, 6.0])
-                                                    .show(ui, |ui| {
-                                                        for p in &spec.params {
-                                                            form_label(ui, &palette, &p.label);
-                                                            match &p.kind {
-                                                                SkillParamKind::Note { default } => {
-                                                                    let val = state
-                                                                        .param_values
-                                                                        .entry(p.key.clone())
-                                                                        .or_insert_with(|| {
-                                                                            default.clone()
-                                                                        });
-                                                                    ui.horizontal(|ui| {
-                                                                        if modern_text_input(
-                                                                            ui,
-                                                                            &palette,
-                                                                            val,
-                                                                            96.0,
-                                                                            default,
-                                                                        )
-                                                                        .changed()
-                                                                        {
-                                                                            state.preview_lines.clear();
-                                                                            state.status_error = None;
-                                                                        }
-                                                                        match parse_note_name(val) {
-                                                                            Ok(midi_n) => {
-                                                                                ui.label(
-                                                                                    egui::RichText::new(
-                                                                                        format!("MIDI {midi_n}"),
-                                                                                    )
-                                                                                    .size(10.5)
-                                                                                    .color(palette.text_muted),
-                                                                                );
-                                                                            }
-                                                                            Err(_) => {
-                                                                                ui.label(
-                                                                                    egui::RichText::new(
-                                                                                        "Invalid note",
-                                                                                    )
-                                                                                    .size(10.5)
-                                                                                    .color(egui::Color32::from_rgb(220, 60, 60)),
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    });
-                                                                }
-                                                                SkillParamKind::Int {
-                                                                    default,
-                                                                    min,
-                                                                    max,
-                                                                } => {
-                                                                    let entry = state
-                                                                        .param_values
-                                                                        .entry(p.key.clone())
-                                                                        .or_insert_with(|| {
-                                                                            default.to_string()
-                                                                        });
-                                                                    let mut num = entry
-                                                                        .trim()
-                                                                        .parse::<i32>()
-                                                                        .unwrap_or(*default)
-                                                                        .clamp(*min, *max);
-                                                                    if modern_number_box(
-                                                                        ui,
-                                                                        &palette,
-                                                                        &mut num,
-                                                                        *min..=*max,
-                                                                        96.0,
+                                                        let spec = &loaded.spec;
+                                                        let mode_label = match spec.output_mode {
+                                                            SkillOutputMode::InPlace => "In Place",
+                                                            SkillOutputMode::NewTrack => "New Track",
+                                                        };
+                                                        let origin_label = if loaded.built_in {
+                                                            "Built-in"
+                                                        } else {
+                                                            "Custom"
+                                                        };
+                                                        let sub = format!(
+                                                            "{} · {} · {} · {} step(s)",
+                                                            if spec.category.is_empty() {
+                                                                "General"
+                                                            } else {
+                                                                spec.category.as_str()
+                                                            },
+                                                            mode_label,
+                                                            origin_label,
+                                                            spec.steps.len(),
+                                                        );
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            &spec.name,
+                                                            Some(&sub),
+                                                            false,
+                                                        );
+                                                        if !spec.description.is_empty() {
+                                                            ui.add_space(4.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        &spec.description,
                                                                     )
-                                                                    .changed()
-                                                                    {
-                                                                        *entry = num.to_string();
-                                                                        state.preview_lines.clear();
-                                                                        state.status_error = None;
-                                                                    }
-                                                                }
-                                                                SkillParamKind::Bool { default } => {
-                                                                    let entry = state
-                                                                        .param_values
-                                                                        .entry(p.key.clone())
-                                                                        .or_insert_with(|| {
-                                                                            default.to_string()
-                                                                        });
-                                                                    let mut b = matches!(
-                                                                        entry
-                                                                            .trim()
-                                                                            .to_ascii_lowercase()
-                                                                            .as_str(),
-                                                                        "true" | "1" | "yes"
-                                                                    );
-                                                                    if modern_checkbox(
-                                                                        ui, &palette, &mut b, "",
-                                                                    )
-                                                                    .changed()
-                                                                    {
-                                                                        *entry = b.to_string();
-                                                                        state.preview_lines.clear();
-                                                                        state.status_error = None;
-                                                                    }
-                                                                }
-                                                                SkillParamKind::Choice {
-                                                                    options: opts,
-                                                                    default,
-                                                                } => {
-                                                                    let entry = state
-                                                                        .param_values
-                                                                        .entry(p.key.clone())
-                                                                        .or_insert_with(|| {
-                                                                            default.clone()
-                                                                        });
-                                                                    let combo_w = 190.0_f32;
-                                                                    let selected_disp = entry
-                                                                        .replace('_', " ");
-                                                                    modern_combo(
-                                                                        ui,
-                                                                        &palette,
-                                                                        format!(
-                                                                            "skill_param_{}_{}",
-                                                                            spec.id, p.key
-                                                                        ),
-                                                                        combo_w,
-                                                                        selected_disp,
-                                                                        |ui| {
-                                                                            for opt in opts {
-                                                                                let disp = opt
-                                                                                    .replace('_', " ");
-                                                                                if ui
-                                                                                    .selectable_label(
-                                                                                        entry == opt,
-                                                                                        disp,
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
-                                                                                    *entry = opt
-                                                                                        .clone();
-                                                                                    state
-                                                                                        .preview_lines
-                                                                                        .clear();
-                                                                                    state
-                                                                                        .status_error =
-                                                                                        None;
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                    );
-                                                                }
-                                                            }
-                                                            ui.end_row();
-                                                        }
-                                                    });
-                                            }
-
-                                            if let Some(err) = &state.status_error {
-                                                ui.add_space(8.0);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} {err}",
-                                                        icon::WARNING
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(egui::Color32::from_rgb(220, 60, 60)),
-                                                );
-                                            }
-                                            if let Some(info) = &state.status_info {
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    egui::RichText::new(info)
-                                                        .size(11.0)
-                                                        .color(palette.text_muted),
-                                                );
-                                            }
-                                            if !state.preview_lines.is_empty() {
-                                                ui.add_space(8.0);
-                                                egui::Frame::new()
-                                                    .fill(palette.surface)
-                                                    .stroke(egui::Stroke::new(
-                                                        1.0_f32,
-                                                        palette.border_subtle,
-                                                    ))
-                                                    .corner_radius(egui::CornerRadius::same(4))
-                                                    .inner_margin(egui::Margin::symmetric(10, 7))
-                                                    .show(ui, |ui| {
-                                                        ui.set_width((detail_w - 36.0).max(160.0));
-                                                        for line in &state.preview_lines {
-                                                            ui.label(
-                                                                egui::RichText::new(line)
-                                                                    .size(11.0)
+                                                                    .size(11.5)
                                                                     .color(palette.text),
+                                                                )
+                                                                .wrap_mode(egui::TextWrapMode::Wrap),
                                                             );
                                                         }
-                                                    });
-                                            }
 
-                                            ui.add_space(10.0);
-                                            ui.horizontal(|ui| {
-                                                if modern_secondary_button(
-                                                    ui,
-                                                    &palette,
-                                                    "Export JSON",
-                                                )
-                                                .on_hover_text(
-                                                    "Save a copy of this skill to your user skills folder to customize it.",
-                                                )
-                                                .clicked()
-                                                {
-                                                    export_clicked = true;
-                                                }
-                                                if modern_secondary_button(
-                                                    ui,
-                                                    &palette,
-                                                    "Open Skills Folder",
-                                                )
-                                                .clicked()
-                                                {
-                                                    open_folder_clicked = true;
-                                                }
-                                                if modern_secondary_button(ui, &palette, "Refresh")
-                                                    .clicked()
-                                                {
-                                                    refresh_clicked = true;
-                                                }
-                                            });
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new("No skills available.")
-                                                    .color(palette.text_muted),
-                                            );
-                                        }
+                                                        ui.add_space(8.0);
+                                                        modern_section_header(
+                                                            ui,
+                                                            &palette,
+                                                            "Scope",
+                                                            None,
+                                                            true,
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_enabled_ui(has_selection, |ui| {
+                                                                ui.radio_value(
+                                                                    &mut state.scope,
+                                                                    SkillScope::Selection,
+                                                                    "Selection",
+                                                                );
+                                                            });
+                                                            ui.radio_value(
+                                                                &mut state.scope,
+                                                                SkillScope::Track,
+                                                                "Active Track",
+                                                            );
+                                                            ui.radio_value(
+                                                                &mut state.scope,
+                                                                SkillScope::Song,
+                                                                "All Tracks",
+                                                            );
+                                                        });
+                                                        if !has_selection {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "Select notes on the canvas to enable Selection scope.",
+                                                                )
+                                                                .size(10.5)
+                                                                .color(palette.text_muted),
+                                                            );
+                                                        }
+
+                                                        if !spec.params.is_empty() {
+                                                            ui.add_space(8.0);
+                                                            modern_section_header(
+                                                                ui,
+                                                                &palette,
+                                                                "Parameters",
+                                                                None,
+                                                                true,
+                                                            );
+                                                            ui.add_space(4.0);
+                                                            egui::Grid::new("skills_params_grid")
+                                                                .num_columns(2)
+                                                                .spacing([12.0, 6.0])
+                                                                .show(ui, |ui| {
+                                                                    for p in &spec.params {
+                                                                        form_label(
+                                                                            ui, &palette, &p.label,
+                                                                        );
+                                                                        match &p.kind {
+                                                                            SkillParamKind::Note {
+                                                                                default,
+                                                                            } => {
+                                                                                let val = state
+                                                                                    .param_values
+                                                                                    .entry(
+                                                                                        p.key
+                                                                                            .clone(),
+                                                                                    )
+                                                                                    .or_insert_with(
+                                                                                        || {
+                                                                                            default
+                                                                                                .clone()
+                                                                                        },
+                                                                                    );
+                                                                                ui.horizontal(|ui| {
+                                                                                    if modern_text_input(
+                                                                                        ui,
+                                                                                        &palette,
+                                                                                        val,
+                                                                                        96.0,
+                                                                                        default,
+                                                                                    )
+                                                                                    .changed()
+                                                                                    {
+                                                                                        state.preview_lines.clear();
+                                                                                        state.status_error = None;
+                                                                                    }
+                                                                                    match parse_note_name(val) {
+                                                                                        Ok(midi_n) => {
+                                                                                            ui.label(
+                                                                                                egui::RichText::new(
+                                                                                                    format!("MIDI {midi_n}"),
+                                                                                                )
+                                                                                                .size(10.5)
+                                                                                                .color(palette.text_muted),
+                                                                                            );
+                                                                                        }
+                                                                                        Err(_) => {
+                                                                                            ui.label(
+                                                                                                egui::RichText::new(
+                                                                                                    "Invalid note",
+                                                                                                )
+                                                                                                .size(10.5)
+                                                                                                .color(egui::Color32::from_rgb(220, 60, 60)),
+                                                                                            );
+                                                                                        }
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                            SkillParamKind::Int {
+                                                                                default,
+                                                                                min,
+                                                                                max,
+                                                                            } => {
+                                                                                let entry = state
+                                                                                    .param_values
+                                                                                    .entry(
+                                                                                        p.key
+                                                                                            .clone(),
+                                                                                    )
+                                                                                    .or_insert_with(
+                                                                                        || {
+                                                                                            default.to_string()
+                                                                                        },
+                                                                                    );
+                                                                                let mut num = entry
+                                                                                    .trim()
+                                                                                    .parse::<i32>()
+                                                                                    .unwrap_or(
+                                                                                        *default,
+                                                                                    )
+                                                                                    .clamp(
+                                                                                        *min, *max,
+                                                                                    );
+                                                                                if modern_number_box(
+                                                                                    ui,
+                                                                                    &palette,
+                                                                                    &mut num,
+                                                                                    *min..=*max,
+                                                                                    96.0,
+                                                                                )
+                                                                                .changed()
+                                                                                {
+                                                                                    *entry = num
+                                                                                        .to_string();
+                                                                                    state.preview_lines.clear();
+                                                                                    state.status_error = None;
+                                                                                }
+                                                                            }
+                                                                            SkillParamKind::Bool {
+                                                                                default,
+                                                                            } => {
+                                                                                let entry = state
+                                                                                    .param_values
+                                                                                    .entry(
+                                                                                        p.key
+                                                                                            .clone(),
+                                                                                    )
+                                                                                    .or_insert_with(
+                                                                                        || {
+                                                                                            default.to_string()
+                                                                                        },
+                                                                                    );
+                                                                                let mut b = matches!(
+                                                                                    entry
+                                                                                        .trim()
+                                                                                        .to_ascii_lowercase()
+                                                                                        .as_str(),
+                                                                                    "true" | "1" | "yes"
+                                                                                );
+                                                                                if modern_checkbox(
+                                                                                    ui,
+                                                                                    &palette,
+                                                                                    &mut b,
+                                                                                    "",
+                                                                                )
+                                                                                .changed()
+                                                                                {
+                                                                                    *entry = b
+                                                                                        .to_string();
+                                                                                    state.preview_lines.clear();
+                                                                                    state.status_error = None;
+                                                                                }
+                                                                            }
+                                                                            SkillParamKind::Choice {
+                                                                                options: opts,
+                                                                                default,
+                                                                            } => {
+                                                                                let entry = state
+                                                                                    .param_values
+                                                                                    .entry(
+                                                                                        p.key
+                                                                                            .clone(),
+                                                                                    )
+                                                                                    .or_insert_with(
+                                                                                        || {
+                                                                                            default
+                                                                                                .clone()
+                                                                                        },
+                                                                                    );
+                                                                                let combo_w = 190.0_f32;
+                                                                                let selected_disp =
+                                                                                    entry.replace(
+                                                                                        '_', " ",
+                                                                                    );
+                                                                                modern_combo(
+                                                                                    ui,
+                                                                                    &palette,
+                                                                                    format!(
+                                                                                        "skill_param_{}_{}",
+                                                                                        spec.id,
+                                                                                        p.key
+                                                                                    ),
+                                                                                    combo_w,
+                                                                                    selected_disp,
+                                                                                    |ui| {
+                                                                                        for opt in opts {
+                                                                                            let disp = opt.replace('_', " ");
+                                                                                            if ui
+                                                                                                .selectable_label(
+                                                                                                    entry == opt,
+                                                                                                    disp,
+                                                                                                )
+                                                                                                .clicked()
+                                                                                            {
+                                                                                                *entry = opt.clone();
+                                                                                                state.preview_lines.clear();
+                                                                                                state.status_error = None;
+                                                                                            }
+                                                                                        }
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        ui.end_row();
+                                                                    }
+                                                                });
+                                                        }
+
+                                                        if let Some(err) = &state.status_error {
+                                                            ui.add_space(8.0);
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{} {err}",
+                                                                    icon::WARNING
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(egui::Color32::from_rgb(
+                                                                    220, 60, 60,
+                                                                )),
+                                                            );
+                                                        }
+                                                        if let Some(info) = &state.status_info {
+                                                            ui.add_space(6.0);
+                                                            ui.label(
+                                                                egui::RichText::new(info)
+                                                                    .size(11.0)
+                                                                    .color(palette.text_muted),
+                                                            );
+                                                        }
+                                                        if !state.preview_lines.is_empty() {
+                                                            ui.add_space(8.0);
+                                                            egui::Frame::new()
+                                                                .fill(palette.surface)
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0_f32,
+                                                                    palette.border_subtle,
+                                                                ))
+                                                                .corner_radius(
+                                                                    egui::CornerRadius::same(4),
+                                                                )
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(10, 7),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(
+                                                                        (detail_w - 36.0).max(160.0),
+                                                                    );
+                                                                    for line in &state.preview_lines
+                                                                    {
+                                                                        ui.label(
+                                                                            egui::RichText::new(
+                                                                                line,
+                                                                            )
+                                                                            .size(11.0)
+                                                                            .color(palette.text),
+                                                                        );
+                                                                    }
+                                                                });
+                                                        }
+
+                                                        ui.add_space(10.0);
+                                                        ui.horizontal(|ui| {
+                                                            if modern_secondary_button(
+                                                                ui, &palette, "Edit",
+                                                            )
+                                                            .on_hover_text(
+                                                                "Open this skill in the Skill Builder (built-in skills save as a custom copy).",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                edit_clicked = true;
+                                                            }
+                                                        });
+                                                    } else {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                "No skill selected.",
+                                                            )
+                                                            .color(palette.text_muted),
+                                                        );
+                                                    }
                                                 });
                                         },
                                     );
@@ -7239,21 +7464,103 @@ pub fn render_active_dialog(
                     );
 
                     modern_footer(ui, &palette, win_w, |ui| {
-                        if modern_primary_button(ui, &palette, "Run Skill").clicked() {
-                            run_clicked = true;
-                        }
-                        if modern_secondary_button(ui, &palette, "Preview").clicked() {
-                            preview_clicked = true;
-                        }
-                        if modern_secondary_button(ui, &palette, "Close").clicked() {
-                            close_clicked = true;
+                        if let Some(builder) = &state.builder {
+                            if modern_primary_button(ui, &palette, "Save Skill").clicked() {
+                                builder_save_clicked = true;
+                            }
+                            if builder.source_path.is_some()
+                                && modern_secondary_button(ui, &palette, "Save Copy").clicked()
+                            {
+                                builder_save_copy_clicked = true;
+                            }
+                            if modern_secondary_button(ui, &palette, "Cancel").clicked() {
+                                builder_cancel_clicked = true;
+                            }
+                        } else {
+                            if modern_primary_button(ui, &palette, "Run Skill").clicked() {
+                                run_clicked = true;
+                            }
+                            if modern_secondary_button(ui, &palette, "Preview").clicked() {
+                                preview_clicked = true;
+                            }
+                            if modern_secondary_button(ui, &palette, "Close").clicked() {
+                                close_clicked = true;
+                            }
                         }
                     });
                 },
             );
 
             if let Some(idx) = pending_select {
+                state.builder = None;
                 state.select_skill(idx, has_selection);
+            }
+            if new_skill_clicked {
+                state.builder = Some(SkillBuilderState::new_blank());
+            }
+            if edit_clicked {
+                if let Some(loaded) = state.skills.get(state.selected_idx) {
+                    state.builder = Some(SkillBuilderState::from_loaded(loaded));
+                }
+            }
+            if builder_cancel_clicked {
+                state.builder = None;
+            }
+            if builder_save_clicked || builder_save_copy_clicked {
+                let mut saved_ok: Option<(crate::skills::SkillSpec, std::path::PathBuf)> = None;
+                if let Some(builder) = state.builder.as_mut() {
+                    match builder.validate() {
+                        Ok(spec) => {
+                            if let Some(dir) = AppOptions::skills_dir() {
+                                let save_res = if !builder_save_copy_clicked {
+                                    if let Some(path) = builder.source_path.as_deref() {
+                                        save_skill_to_path(&spec, path)
+                                    } else {
+                                        save_skill_json(&spec, &dir)
+                                    }
+                                } else {
+                                    save_skill_json(&spec, &dir)
+                                };
+                                match save_res {
+                                    Ok(saved_path) => {
+                                        saved_ok = Some((spec, saved_path));
+                                    }
+                                    Err(e) => {
+                                        builder.error = Some(e);
+                                    }
+                                }
+                            } else {
+                                builder.error = Some(
+                                    "Could not determine the Rabit skills folder on this system."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            builder.error = Some(e);
+                        }
+                    }
+                }
+                if let Some((spec, saved_path)) = saved_ok {
+                    let (skills, warnings) = load_all_skills();
+                    state.skills = skills;
+                    state.warnings = warnings;
+                    state.active_tab = SkillsTab::Custom;
+                    let new_idx = state
+                        .skills
+                        .iter()
+                        .position(|s| s.file_path.as_deref() == Some(saved_path.as_path()))
+                        .or_else(|| {
+                            state
+                                .skills
+                                .iter()
+                                .position(|s| !s.built_in && s.spec.id == spec.id)
+                        })
+                        .unwrap_or(0);
+                    state.select_skill(new_idx, has_selection);
+                    state.builder = None;
+                    state.status_info = Some(format!("Saved skill to {}", saved_path.display()));
+                }
             }
             if refresh_clicked {
                 let prev_id = state
@@ -7263,14 +7570,18 @@ pub fn render_active_dialog(
                 let (skills, warnings) = load_all_skills();
                 state.skills = skills;
                 state.warnings = warnings;
+                let want_builtin = state.active_tab == SkillsTab::BuiltIn;
                 let new_idx = prev_id
-                    .and_then(|id| state.skills.iter().position(|s| s.spec.id == id))
+                    .and_then(|id| {
+                        state
+                            .skills
+                            .iter()
+                            .position(|s| s.built_in == want_builtin && s.spec.id == id)
+                    })
+                    .or_else(|| state.skills.iter().position(|s| s.built_in == want_builtin))
                     .unwrap_or(0);
                 state.select_skill(new_idx, has_selection);
-                state.status_info = Some(format!(
-                    "Reloaded {} skill(s).",
-                    state.skills.len()
-                ));
+                state.status_info = Some(format!("Reloaded {} skill(s).", state.skills.len()));
             }
             if open_folder_clicked {
                 if let Some(dir) = AppOptions::skills_dir() {
@@ -7284,32 +7595,12 @@ pub fn render_active_dialog(
                         }
                     }
                 } else {
-                    state.status_error =
-                        Some("Could not determine the Rabit skills folder on this system.".to_string());
+                    state.status_error = Some(
+                        "Could not determine the Rabit skills folder on this system.".to_string(),
+                    );
                 }
             }
-            if export_clicked {
-                if let Some(loaded) = state.skills.get(state.selected_idx).cloned() {
-                    if let Some(dir) = AppOptions::skills_dir() {
-                        match save_skill_json(&loaded.spec, &dir) {
-                            Ok(path) => {
-                                state.status_error = None;
-                                state.status_info = Some(format!(
-                                    "Saved JSON to {}",
-                                    path.display()
-                                ));
-                            }
-                            Err(e) => {
-                                state.status_error = Some(e);
-                            }
-                        }
-                    } else {
-                        state.status_error =
-                            Some("Could not determine the Rabit skills folder on this system.".to_string());
-                    }
-                }
-            }
-            if preview_clicked {
+            if preview_clicked && state.builder.is_none() {
                 if let Some(loaded) = state.skills.get(state.selected_idx).cloned() {
                     let sel = editor.selection.map(|s| {
                         (
@@ -7340,7 +7631,7 @@ pub fn render_active_dialog(
                     }
                 }
             }
-            if run_clicked {
+            if run_clicked && state.builder.is_none() {
                 if let Some(loaded) = state.skills.get(state.selected_idx).cloned() {
                     let sel = editor.selection.map(|s| {
                         (
@@ -7587,6 +7878,7 @@ fn render_track_properties_tabs(
                         InstrumentKind::Guitar6,
                         InstrumentKind::Guitar7,
                         InstrumentKind::Guitar8,
+                        InstrumentKind::Drums8,
                     ],
                 ];
                 for (col_idx, group) in pairs.iter().enumerate() {

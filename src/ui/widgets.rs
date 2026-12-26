@@ -1300,10 +1300,10 @@ pub fn modern_searchable_combo_resp<T: Clone + PartialEq>(
 }
 
 /// Renders a subtle muted form label aligned cleanly inside a two-column form grid.
-pub fn form_label(ui: &mut Ui, palette: &ThemePalette, text: &str) {
+pub fn form_label(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
     ui.label(
         egui::RichText::new(text)
             .size(12.0)
             .color(palette.text_muted),
-    );
+    )
 }
