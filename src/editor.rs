@@ -1699,6 +1699,55 @@ impl EditorState {
         placed > 0
     }
 
+    /// Inserts an explicit chord voicing (indexed by logical string: 0 = lowest string).
+    /// `insert_mode`: `0` = simultaneous chord, `1` = arpeggio low-to-high, `2` = arpeggio high-to-low.
+    pub fn insert_chord_voicing(
+        &mut self,
+        chord_name: &str,
+        frets: &[Option<u8>],
+        insert_mode: u8,
+        arp_spacing: usize,
+    ) -> bool {
+        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else {
+            return false;
+        };
+        if tr.is_drum {
+            self.status_notice = Some("Chord helper is not applicable to drum tracks.".to_string());
+            return false;
+        }
+        let max_fret = tr.highest_note;
+        let str_limit = (tr.string_count as usize).min(frets.len()).min(8);
+        let mut entries: Vec<(usize, u8)> = (0..str_limit)
+            .filter_map(|ls| frets[ls].filter(|&f| f <= max_fret).map(|f| (ls, f)))
+            .collect();
+        if entries.is_empty() {
+            return false;
+        }
+        if insert_mode == 2 {
+            entries.reverse();
+        }
+
+        self.push_undo();
+        let start_sp = self.cursor.space_idx;
+        let step = if insert_mode == 0 {
+            0
+        } else {
+            arp_spacing.clamp(1, 8)
+        };
+        let tr_mut = &mut self.song.tracks[self.cursor.track_idx];
+        let mut placed = 0usize;
+        for (i, (ls, fret)) in entries.into_iter().enumerate() {
+            let sp = start_sp + i * step;
+            if sp >= tr_mut.spaces.len() {
+                break;
+            }
+            tr_mut.spaces[sp].notes[ls] = 0x80 + fret;
+            placed += 1;
+        }
+        self.status_notice = Some(format!("Inserted {chord_name} ({placed} notes)."));
+        placed > 0
+    }
+
     pub fn insert_scale(&mut self, root_fret: u8, template_idx: usize, step_spaces: usize) -> bool {
         let Some(tpl) = SCALE_TEMPLATES.get(template_idx) else { return false };
         let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return false };

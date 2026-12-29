@@ -1029,6 +1029,10 @@ pub fn tuning_presets_for(kind: InstrumentKind) -> &'static [TuningPreset] {
     }
 }
 
+pub const CHORD_ROOT_NAMES: &[&str] = &[
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+];
+
 pub struct ChordTemplate {
     pub name: &'static str,
     /// Intervals in semitones from root (0, 4, 7, etc.)
@@ -1038,14 +1042,406 @@ pub struct ChordTemplate {
 pub const CHORD_TEMPLATES: &[ChordTemplate] = &[
     ChordTemplate { name: "Major", intervals: &[0, 4, 7] },
     ChordTemplate { name: "Minor", intervals: &[0, 3, 7] },
-    ChordTemplate { name: "Power (5)", intervals: &[0, 7, 12] },
-    ChordTemplate { name: "Major 7", intervals: &[0, 4, 7, 11] },
-    ChordTemplate { name: "Minor 7", intervals: &[0, 3, 7, 10] },
-    ChordTemplate { name: "Dominant 7", intervals: &[0, 4, 7, 10] },
-    ChordTemplate { name: "Sus2", intervals: &[0, 2, 7] },
-    ChordTemplate { name: "Sus4", intervals: &[0, 5, 7] },
-    ChordTemplate { name: "Add9", intervals: &[0, 4, 7, 14] },
+    ChordTemplate { name: "7", intervals: &[0, 4, 7, 10] },
+    ChordTemplate { name: "m7", intervals: &[0, 3, 7, 10] },
+    ChordTemplate { name: "maj7", intervals: &[0, 4, 7, 11] },
+    ChordTemplate { name: "Power", intervals: &[0, 7] },
+    ChordTemplate { name: "sus2", intervals: &[0, 2, 7] },
+    ChordTemplate { name: "sus4", intervals: &[0, 5, 7] },
+    ChordTemplate { name: "dim", intervals: &[0, 3, 6] },
+    ChordTemplate { name: "aug", intervals: &[0, 4, 8] },
+    ChordTemplate { name: "add9", intervals: &[0, 4, 7, 14] },
+    ChordTemplate { name: "6", intervals: &[0, 4, 7, 9] },
+    ChordTemplate { name: "m6", intervals: &[0, 3, 7, 9] },
+    ChordTemplate { name: "m7b5", intervals: &[0, 3, 6, 10] },
+    ChordTemplate { name: "dim7", intervals: &[0, 3, 6, 9] },
+    ChordTemplate { name: "9", intervals: &[0, 4, 7, 10, 14] },
+    ChordTemplate { name: "m9", intervals: &[0, 3, 7, 10, 14] },
+    ChordTemplate { name: "maj9", intervals: &[0, 4, 7, 11, 14] },
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChordVoicing {
+    /// Indexed by logical string (0 = lowest pitched string). `None` = muted (`x`).
+    pub frets: Vec<Option<u8>>,
+    /// Suggested finger numbers (1..=4) aligned with `frets`.
+    pub fingers: Vec<Option<u8>>,
+    pub label: String,
+    pub min_fretted: u8,
+    pub max_fretted: u8,
+    pub has_open: bool,
+}
+
+impl ChordVoicing {
+    /// Starting fret displayed at the top of a chord diagram (0 = nut/open position).
+    pub fn diagram_base_fret(&self) -> u8 {
+        if self.max_fretted <= 4 {
+            0
+        } else {
+            self.min_fretted.max(1)
+        }
+    }
+}
+
+pub fn suggest_chord_fingers(frets: &[Option<u8>]) -> Vec<Option<u8>> {
+    let mut out = vec![None; frets.len()];
+    let mut fretted: Vec<(u8, usize)> = frets
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &f)| match f {
+            Some(fr) if fr > 0 => Some((fr, s)),
+            _ => None,
+        })
+        .collect();
+    if fretted.is_empty() {
+        return out;
+    }
+    fretted.sort();
+    let min_f = fretted[0].0;
+    let at_min = fretted.iter().filter(|&&(f, _)| f == min_f).count();
+    let mut above_distinct: Vec<u8> = fretted
+        .iter()
+        .filter(|&&(f, _)| f > min_f)
+        .map(|&(f, _)| f)
+        .collect();
+    above_distinct.dedup();
+    let use_barre = at_min >= 2 && (fretted.len() >= 5 || above_distinct.len() >= 3);
+
+    if use_barre {
+        let mut next_finger = 2u8;
+        for &(f, s) in &fretted {
+            if f == min_f {
+                out[s] = Some(1);
+            } else {
+                out[s] = Some(next_finger.min(4));
+                next_finger = next_finger.saturating_add(1);
+            }
+        }
+    } else {
+        for (i, &(_f, s)) in fretted.iter().enumerate() {
+            out[s] = Some(((i + 1) as u8).min(4));
+        }
+    }
+    out
+}
+
+pub fn chord_display_name(root_pc: u8, template_idx: usize, inversion: usize) -> String {
+    let root = CHORD_ROOT_NAMES[(root_pc as usize) % 12];
+    let tpl = CHORD_TEMPLATES
+        .get(template_idx)
+        .unwrap_or(&CHORD_TEMPLATES[0]);
+    let base = format!("{root} {}", tpl.name);
+    if inversion > 0 && inversion < tpl.intervals.len() {
+        let bass_pc = ((root_pc as i16 + tpl.intervals[inversion]).rem_euclid(12)) as usize;
+        format!("{base} / {}", CHORD_ROOT_NAMES[bass_pc])
+    } else {
+        base
+    }
+}
+
+pub fn compute_chord_voicings(
+    open_midis: &[i16],
+    max_fret: u8,
+    root_pc: u8,
+    intervals: &[i16],
+    inversion: usize,
+) -> Vec<ChordVoicing> {
+    let n_str = open_midis.len();
+    if n_str == 0 || intervals.is_empty() {
+        return Vec::new();
+    }
+    let root_pc = root_pc % 12;
+    let req_pcs: Vec<u8> = {
+        let mut v = Vec::new();
+        for &iv in intervals {
+            let pc = ((root_pc as i16 + iv).rem_euclid(12)) as u8;
+            if !v.contains(&pc) {
+                v.push(pc);
+            }
+        }
+        v
+    };
+    let is_power = req_pcs.len() == 2 && intervals == [0, 7];
+    let bass_iv = if inversion < intervals.len() {
+        intervals[inversion]
+    } else {
+        intervals[0]
+    };
+    let target_bass_pc = ((root_pc as i16 + bass_iv).rem_euclid(12)) as u8;
+    let fifth_pc = ((root_pc as i16 + 7).rem_euclid(12)) as u8;
+    let allow_omit_fifth = req_pcs.len() >= 5 && fifth_pc != target_bass_pc;
+
+    let max_f = max_fret.min(20);
+    let max_win_start = max_f.saturating_sub(2).min(14);
+    let min_sounded = if is_power {
+        2.min(n_str)
+    } else {
+        req_pcs.len().clamp(2, 4).min(n_str)
+    };
+    let max_sounded = if is_power {
+        3.min(n_str)
+    } else {
+        n_str
+    };
+
+    let mut seen: std::collections::HashSet<Vec<Option<u8>>> = std::collections::HashSet::new();
+    // (score, is_open_group, min_fretted, max_fretted, has_open, frets)
+    let mut cands: Vec<(i32, bool, u8, u8, bool, Vec<Option<u8>>)> = Vec::new();
+
+    for win_start in 0..=max_win_start {
+        let win_hi = if win_start == 0 {
+            4u8.min(max_f)
+        } else {
+            (win_start + 3).min(max_f)
+        };
+        let mut per_str: Vec<Vec<u8>> = Vec::with_capacity(n_str);
+        for &open in open_midis {
+            let mut opts: Vec<u8> = Vec::new();
+            for f in win_start..=win_hi {
+                let pc = ((open + f as i16).rem_euclid(12)) as u8;
+                if req_pcs.contains(&pc) {
+                    opts.push(f);
+                    if opts.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if win_start == 0 && !opts.contains(&0) {
+                let pc = open.rem_euclid(12) as u8;
+                if req_pcs.contains(&pc) {
+                    opts.insert(0, 0);
+                }
+            }
+            per_str.push(opts);
+        }
+
+        for start_s in 0..n_str {
+            let bass_opts = &per_str[start_s];
+            if bass_opts.is_empty() {
+                continue;
+            }
+            let max_end = (start_s + max_sounded - 1).min(n_str - 1);
+            let min_end = start_s + min_sounded - 1;
+            if min_end >= n_str {
+                break;
+            }
+            for end_s in min_end..=max_end {
+                let len = end_s - start_s + 1;
+                if (start_s..=end_s).any(|s| per_str[s].is_empty()) {
+                    continue;
+                }
+                let mut choice = vec![None; n_str];
+                let mut stack_idx = vec![0usize; len];
+                loop {
+                    let mut valid = true;
+                    let mut pc_mask = 0u16;
+                    let mut min_fr = u8::MAX;
+                    let mut max_fr = 0u8;
+                    let mut has_open = false;
+                    let mut fretted_count = 0usize;
+                    let mut distinct_frets: Vec<u8> = Vec::new();
+
+                    for (k, &oi) in stack_idx.iter().enumerate() {
+                        let s = start_s + k;
+                        let f = per_str[s][oi];
+                        let pc = ((open_midis[s] + f as i16).rem_euclid(12)) as u8;
+                        if k == 0 && pc != target_bass_pc {
+                            valid = false;
+                            break;
+                        }
+                        pc_mask |= 1u16 << pc;
+                        choice[s] = Some(f);
+                        if f == 0 {
+                            has_open = true;
+                        } else {
+                            fretted_count += 1;
+                            min_fr = min_fr.min(f);
+                            max_fr = max_fr.max(f);
+                            if !distinct_frets.contains(&f) {
+                                distinct_frets.push(f);
+                            }
+                        }
+                    }
+
+                    if valid {
+                        let span = if fretted_count > 0 {
+                            max_fr - min_fr
+                        } else {
+                            0
+                        };
+                        if span > 4 {
+                            valid = false;
+                        }
+                    }
+
+                    let mut has_all_pcs = true;
+                    if valid {
+                        for &pc in &req_pcs {
+                            if (pc_mask & (1u16 << pc)) == 0 {
+                                if allow_omit_fifth && pc == fifth_pc {
+                                    has_all_pcs = false;
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Check finger feasibility (allow a single barre on min_fr)
+                    if valid && fretted_count > 4 {
+                        let at_min = (start_s..=end_s)
+                            .filter(|&s| choice[s] == Some(min_fr))
+                            .count();
+                        let above_count = fretted_count - at_min;
+                        if at_min < 2 || above_count > 3 {
+                            valid = false;
+                        }
+                    }
+
+                    // Power chords: keep classic R-5 or R-5-R voicings only
+                    if valid && is_power {
+                        let mut prev_midi = -1000i16;
+                        for s in start_s..=end_s {
+                            let m = open_midis[s] + choice[s].unwrap_or(0) as i16;
+                            if m <= prev_midi {
+                                valid = false;
+                                break;
+                            }
+                            prev_midi = m;
+                        }
+                        if valid && len == 3 {
+                            let top_pc = ((open_midis[end_s] + choice[end_s].unwrap_or(0) as i16)
+                                .rem_euclid(12)) as u8;
+                            if top_pc != target_bass_pc && inversion == 0 {
+                                valid = false;
+                            }
+                        }
+                    }
+
+                    if valid && seen.insert(choice.clone()) {
+                        let actual_min = if min_fr == u8::MAX { 0 } else { min_fr };
+                        let is_open_group = has_open && max_fr <= 4;
+                        let mut score = (len as i32) * 18 - (actual_min as i32) * 3;
+                        if is_open_group {
+                            score += 55;
+                        }
+                        if has_all_pcs {
+                            score += 20;
+                        }
+                        if end_s == n_str - 1 && !is_power {
+                            score += 12;
+                        }
+                        if fretted_count > 0 {
+                            score -= ((max_fr - min_fr) as i32) * 6;
+                        }
+                        if is_power && len == 3 {
+                            score += 14;
+                        }
+                        if n_str <= 5 && start_s == 0 {
+                            score += 10;
+                        }
+                        // Mild penalty for extra duplicate high fret stretching
+                        if distinct_frets.len() > 3 && !is_open_group {
+                            score -= 8;
+                        }
+                        cands.push((score, is_open_group, actual_min, max_fr, has_open, choice.clone()));
+                    }
+
+                    // Advance odometer
+                    let mut carry = len;
+                    while carry > 0 {
+                        carry -= 1;
+                        let s = start_s + carry;
+                        stack_idx[carry] += 1;
+                        if stack_idx[carry] < per_str[s].len() {
+                            break;
+                        }
+                        stack_idx[carry] = 0;
+                        if carry == 0 {
+                            carry = usize::MAX;
+                            break;
+                        }
+                    }
+                    if carry == usize::MAX {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Group: best open shapes first, then ascending fret position with highest score per fret.
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut picked: Vec<(i32, bool, u8, u8, bool, Vec<Option<u8>>)> = Vec::new();
+    let mut open_taken = 0usize;
+    let mut per_fret: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+    for item in cands {
+        if item.1 {
+            if open_taken >= 4 {
+                continue;
+            }
+            open_taken += 1;
+            picked.push(item);
+        } else {
+            let cnt = per_fret.entry(item.2).or_insert(0);
+            if *cnt >= 2 {
+                continue;
+            }
+            *cnt += 1;
+            picked.push(item);
+        }
+        if picked.len() >= 18 {
+            break;
+        }
+    }
+
+    picked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| if a.1 { b.0.cmp(&a.0) } else { a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)) })
+    });
+
+    let open_total = picked.iter().filter(|x| x.1).count();
+    let mut fret_totals: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+    for x in &picked {
+        if !x.1 {
+            *fret_totals.entry(x.2).or_insert(0) += 1;
+        }
+    }
+    let mut open_seen = 0usize;
+    let mut fret_seen: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+
+    picked
+        .into_iter()
+        .map(|(_score, is_open_group, min_fr, max_fr, has_open, frets)| {
+            let label = if is_open_group {
+                open_seen += 1;
+                if open_total > 1 {
+                    format!("Open (voicing {open_seen})")
+                } else {
+                    "Open".to_string()
+                }
+            } else {
+                let c = fret_seen.entry(min_fr).or_insert(0);
+                *c += 1;
+                if fret_totals.get(&min_fr).copied().unwrap_or(0) > 1 {
+                    format!("Fret {min_fr} (voicing {c})")
+                } else {
+                    format!("Fret {min_fr}")
+                }
+            };
+            let fingers = suggest_chord_fingers(&frets);
+            ChordVoicing {
+                frets,
+                fingers,
+                label,
+                min_fretted: min_fr,
+                max_fretted: max_fr,
+                has_open,
+            }
+        })
+        .collect()
+}
 
 pub struct ScaleTemplate {
     pub name: &'static str,

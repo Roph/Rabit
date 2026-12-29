@@ -8,9 +8,10 @@ use crate::midi2tab::{
     MidiImportSettings, SmfTrackInfo, MAX_RABIT_TRACKS,
 };
 use crate::model::{
-    gm_drum_kit_emoji, gm_drum_kit_name, gm_instrument_emoji, track_fx, track_instrument_emoji,
-    track_instrument_name, tuning_presets_for, InstrumentKind, Metadata, SongSection, Track,
-    TrackEffectChange, CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS,
+    chord_display_name, compute_chord_voicings, gm_drum_kit_emoji, gm_drum_kit_name,
+    gm_instrument_emoji, track_fx, track_instrument_emoji, track_instrument_name,
+    tuning_presets_for, InstrumentKind, Metadata, SongSection, Track, TrackEffectChange,
+    CHORD_ROOT_NAMES, CHORD_TEMPLATES, GM_DRUM_KEYS, GM_DRUM_KITS, GM_INSTRUMENTS,
     OPEN_STRING_TO_MIDI_NOTE, SCALE_TEMPLATES,
 };
 use crate::rbt_ext::{
@@ -389,9 +390,13 @@ pub enum ActiveDialog {
     ChordScaleHelper {
         tab: HelperTab,
         root_fret: u8,
+        chord_root_pc: u8,
         chord_idx: usize,
+        chord_inversion: usize,
+        chord_voicing_idx: usize,
+        chord_insert_mode: u8,
+        chord_arp_spacing: usize,
         scale_idx: usize,
-        start_visual_str: usize,
         step_spaces: usize,
     },
     ExportMidi {
@@ -4576,22 +4581,80 @@ pub fn render_active_dialog(
         ActiveDialog::ChordScaleHelper {
             tab,
             root_fret,
+            chord_root_pc,
             chord_idx,
+            chord_inversion,
+            chord_voicing_idx,
+            chord_insert_mode,
+            chord_arp_spacing,
             scale_idx,
-            start_visual_str,
             step_spaces,
         } => {
             let max_fret = editor.current_track().map_or(24, |t| t.highest_note);
-            let str_count = editor.current_track().map_or(6, |t| t.string_count as usize);
+            let is_drum_track = editor.current_track().is_some_and(|t| t.is_drum);
+            let open_midis: Vec<i16> = editor
+                .current_track()
+                .map(|t| {
+                    (0..(t.string_count as usize))
+                        .map(|ls| t.open_string_midi(ls))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![40, 45, 50, 55, 59, 64]);
+            let str_labels: Vec<String> = editor
+                .current_track()
+                .map(|t| {
+                    (0..(t.string_count as usize))
+                        .map(|ls| t.string_label(ls))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    ["E", "A", "D", "G", "B", "E"]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                });
+            let str_count = open_midis.len().max(1);
+
+            let tpl = CHORD_TEMPLATES
+                .get(*chord_idx)
+                .unwrap_or(&CHORD_TEMPLATES[0]);
+            let max_inv = if tpl.intervals.len() >= 4 {
+                3usize
+            } else if tpl.intervals.len() >= 3 {
+                2usize
+            } else {
+                1usize
+            };
+            if *chord_inversion > max_inv {
+                *chord_inversion = 0;
+            }
+            let voicings = if is_drum_track {
+                Vec::new()
+            } else {
+                compute_chord_voicings(
+                    &open_midis,
+                    max_fret,
+                    *chord_root_pc,
+                    tpl.intervals,
+                    *chord_inversion,
+                )
+            };
+            if *chord_voicing_idx >= voicings.len() {
+                *chord_voicing_idx = 0;
+            }
+            let active_voicing = voicings.get(*chord_voicing_idx).cloned();
+            let display_name = chord_display_name(*chord_root_pc, *chord_idx, *chord_inversion);
+
             let mut insert_clicked = false;
             let mut close_clicked = false;
+            let mut play_clicked = false;
             let is_chord = *tab == HelperTab::Chord;
             let win_closed = modern_window(
                 ctx,
                 &palette,
                 egui::Id::new("rabit_chord_scale_win"),
-                "Chord & Scale Insertion Helper",
-                400.0,
+                "Chord Builder & Scale Helper",
+                430.0,
                 |ui, win_w| {
                     modern_tabs(
                         ui,
@@ -4599,56 +4662,532 @@ pub fn render_active_dialog(
                         "chord_scale_tabs",
                         win_w,
                         &[
-                            (HelperTab::Chord, "Insert Chord"),
+                            (HelperTab::Chord, "Chord Builder"),
                             (HelperTab::Scale, "Insert Scale"),
                         ],
                         tab,
                     );
                     modern_body(ui, 14, 10, |ui| {
-                        ui.set_width(win_w - 28.0);
-                        egui::Grid::new("chord_scale_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 6.0])
-                            .show(ui, |ui| {
-                                form_label(ui, &palette, "Root Fret:");
-                                modern_number_box(ui, &palette, root_fret, 0..=max_fret, 72.0);
-                                ui.end_row();
-                                match tab {
-                                    HelperTab::Chord => {
-                                        form_label(
+                        let inner_w = win_w - 28.0;
+                        ui.set_width(inner_w);
+                        match tab {
+                            HelperTab::Chord => {
+                                let prev_root = *chord_root_pc;
+                                let prev_idx = *chord_idx;
+                                let prev_inv = *chord_inversion;
+
+                                // Row 1: Root / Quality / Bass
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        form_label(ui, &palette, "Root");
+                                        let root_lbl =
+                                            CHORD_ROOT_NAMES[(*chord_root_pc as usize) % 12];
+                                        modern_combo(
                                             ui,
                                             &palette,
-                                            "Lowest Visual String (1=Top):",
+                                            "cb_root_combo",
+                                            76.0,
+                                            root_lbl,
+                                            |ui| {
+                                                for (pc, &name) in
+                                                    CHORD_ROOT_NAMES.iter().enumerate()
+                                                {
+                                                    ui.selectable_value(
+                                                        chord_root_pc,
+                                                        pc as u8,
+                                                        name,
+                                                    );
+                                                }
+                                            },
                                         );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        form_label(ui, &palette, "Quality");
+                                        let qual_lbl = CHORD_TEMPLATES
+                                            .get(*chord_idx)
+                                            .map_or("Major", |c| c.name);
+                                        modern_combo(
+                                            ui,
+                                            &palette,
+                                            "cb_quality_combo",
+                                            178.0,
+                                            qual_lbl,
+                                            |ui| {
+                                                for (i, c) in CHORD_TEMPLATES.iter().enumerate() {
+                                                    ui.selectable_value(chord_idx, i, c.name);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        form_label(ui, &palette, "Bass");
+                                        let bass_lbl = match *chord_inversion {
+                                            1 => "1st inv",
+                                            2 => "2nd inv",
+                                            3 => "3rd inv",
+                                            _ => "Root",
+                                        };
+                                        modern_combo(
+                                            ui,
+                                            &palette,
+                                            "cb_bass_combo",
+                                            114.0,
+                                            bass_lbl,
+                                            |ui| {
+                                                ui.selectable_value(chord_inversion, 0, "Root");
+                                                if max_inv >= 1 {
+                                                    ui.selectable_value(
+                                                        chord_inversion,
+                                                        1,
+                                                        "1st inv",
+                                                    );
+                                                }
+                                                if max_inv >= 2 {
+                                                    ui.selectable_value(
+                                                        chord_inversion,
+                                                        2,
+                                                        "2nd inv",
+                                                    );
+                                                }
+                                                if max_inv >= 3 {
+                                                    ui.selectable_value(
+                                                        chord_inversion,
+                                                        3,
+                                                        "3rd inv",
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                                if *chord_root_pc != prev_root
+                                    || *chord_idx != prev_idx
+                                    || *chord_inversion != prev_inv
+                                {
+                                    *chord_voicing_idx = 0;
+                                }
+
+                                // Row 2: Voicing dropdown + Play preview button
+                                ui.add_space(8.0);
+                                form_label(ui, &palette, "Voicing");
+                                ui.horizontal(|ui| {
+                                    let voicing_w = (inner_w - 44.0).max(160.0);
+                                    let v_lbl = active_voicing
+                                        .as_ref()
+                                        .map_or("No voicing available", |v| v.label.as_str());
+                                    ui.add_enabled_ui(!voicings.is_empty(), |ui| {
+                                        modern_combo(
+                                            ui,
+                                            &palette,
+                                            "cb_voicing_combo",
+                                            voicing_w,
+                                            v_lbl,
+                                            |ui| {
+                                                for (i, v) in voicings.iter().enumerate() {
+                                                    ui.selectable_value(
+                                                        chord_voicing_idx,
+                                                        i,
+                                                        &v.label,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                egui::Vec2::new(34.0, 26.0),
+                                                egui::Button::new(
+                                                    egui::RichText::new(icon::PLAY)
+                                                        .size(12.0)
+                                                        .color(palette.text),
+                                                )
+                                                .fill(palette.surface)
+                                                .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                                                .corner_radius(egui::CornerRadius::same(4)),
+                                            )
+                                            .on_hover_text("Strum chord preview")
+                                            .clicked()
+                                        {
+                                            play_clicked = true;
+                                        }
+                                    });
+                                });
+
+                                // Row 3: Visual Diagram + Monospace TAB Preview Card
+                                ui.add_space(10.0);
+                                egui::Frame::new()
+                                    .fill(palette.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(14, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width((inner_w - 28.0).max(200.0));
+                                        if is_drum_track {
+                                            ui.vertical_centered(|ui| {
+                                                ui.add_space(28.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Chord Builder is not available for drum tracks.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(palette.text_muted),
+                                                );
+                                                ui.add_space(28.0);
+                                            });
+                                        } else if let Some(v) = &active_voicing {
+                                            ui.horizontal(|ui| {
+                                                // Left: Fretboard Chord Diagram (click to strum)
+                                                let n_frets = 4usize;
+                                                let col_gap = match str_count {
+                                                    0..=6 => 22.0_f32,
+                                                    7 => 19.0_f32,
+                                                    _ => 16.5_f32,
+                                                };
+                                                let row_gap = 22.0_f32;
+                                                let grid_w =
+                                                    col_gap * (str_count.saturating_sub(1)) as f32;
+                                                let grid_h = row_gap * n_frets as f32;
+                                                let base_fret = v.diagram_base_fret();
+                                                let pad_l = 22.0_f32;
+                                                let pad_r = 14.0_f32;
+                                                let pad_t = 22.0_f32;
+                                                let pad_b = 18.0_f32;
+                                                let diag_w = grid_w + pad_l + pad_r;
+                                                let diag_h = grid_h + pad_t + pad_b;
+
+                                                let (diag_rect, diag_resp) =
+                                                    ui.allocate_exact_size(
+                                                        egui::Vec2::new(diag_w, diag_h),
+                                                        egui::Sense::click(),
+                                                    );
+                                                let diag_resp = diag_resp
+                                                    .on_hover_text("Click to strum preview");
+                                                if diag_resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if diag_resp.clicked() {
+                                                    play_clicked = true;
+                                                }
+
+                                                let p = ui.painter();
+                                                let gx0 = diag_rect.left() + pad_l;
+                                                let gy0 = diag_rect.top() + pad_t;
+                                                let line_col = palette.border_hover;
+                                                let grid_stroke =
+                                                    egui::Stroke::new(1.0_f32, line_col);
+
+                                                // Subtle fretboard background fill
+                                                p.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        egui::Pos2::new(gx0, gy0),
+                                                        egui::Vec2::new(grid_w, grid_h),
+                                                    ),
+                                                    egui::CornerRadius::ZERO,
+                                                    if palette.is_light {
+                                                        egui::Color32::from_black_alpha(6)
+                                                    } else {
+                                                        egui::Color32::from_white_alpha(8)
+                                                    },
+                                                );
+
+                                                // Horizontal fret lines (top line thickened if nut)
+                                                for fr in 0..=n_frets {
+                                                    let y = gy0 + fr as f32 * row_gap;
+                                                    if fr == 0 && base_fret == 0 {
+                                                        p.line_segment(
+                                                            [
+                                                                egui::Pos2::new(gx0 - 0.5, y),
+                                                                egui::Pos2::new(
+                                                                    gx0 + grid_w + 0.5,
+                                                                    y,
+                                                                ),
+                                                            ],
+                                                            egui::Stroke::new(
+                                                                3.5_f32,
+                                                                palette.text_muted,
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        p.line_segment(
+                                                            [
+                                                                egui::Pos2::new(gx0, y),
+                                                                egui::Pos2::new(gx0 + grid_w, y),
+                                                            ],
+                                                            grid_stroke,
+                                                        );
+                                                    }
+                                                }
+
+                                                // Starting fret number when above open position
+                                                if base_fret > 0 {
+                                                    p.text(
+                                                        egui::Pos2::new(
+                                                            gx0 - 8.0,
+                                                            gy0 + row_gap * 0.5,
+                                                        ),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        format!("{base_fret}"),
+                                                        egui::FontId::proportional(11.0),
+                                                        palette.text_muted,
+                                                    );
+                                                }
+
+                                                // Vertical string lines + bottom tuning labels
+                                                for s in 0..str_count {
+                                                    let x = gx0 + s as f32 * col_gap;
+                                                    p.line_segment(
+                                                        [
+                                                            egui::Pos2::new(x, gy0),
+                                                            egui::Pos2::new(x, gy0 + grid_h),
+                                                        ],
+                                                        grid_stroke,
+                                                    );
+                                                    if let Some(lbl) = str_labels.get(s) {
+                                                        p.text(
+                                                            egui::Pos2::new(x, gy0 + grid_h + 11.0),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            lbl,
+                                                            egui::FontId::proportional(9.5),
+                                                            palette.text_muted,
+                                                        );
+                                                    }
+                                                }
+
+                                                // Optional subtle barre bar if multiple strings share finger 1 at base/min fret
+                                                let barre_strings: Vec<usize> = (0..str_count)
+                                                    .filter(|&s| {
+                                                        v.fingers.get(s).copied().flatten()
+                                                            == Some(1)
+                                                            && v.frets.get(s).copied().flatten()
+                                                                == Some(v.min_fretted)
+                                                            && v.min_fretted > 0
+                                                    })
+                                                    .collect();
+                                                if barre_strings.len() >= 2 {
+                                                    let first_s = barre_strings[0];
+                                                    let last_s =
+                                                        barre_strings[barre_strings.len() - 1];
+                                                    let rel_fr = if base_fret == 0 {
+                                                        v.min_fretted as f32
+                                                    } else {
+                                                        (v.min_fretted - base_fret + 1) as f32
+                                                    };
+                                                    if rel_fr >= 1.0 && rel_fr <= n_frets as f32 {
+                                                        let cy = gy0 + (rel_fr - 0.5) * row_gap;
+                                                        let bx0 = gx0 + first_s as f32 * col_gap;
+                                                        let bx1 = gx0 + last_s as f32 * col_gap;
+                                                        p.rect_filled(
+                                                            egui::Rect::from_min_max(
+                                                                egui::Pos2::new(bx0, cy - 4.0),
+                                                                egui::Pos2::new(bx1, cy + 4.0),
+                                                            ),
+                                                            egui::CornerRadius::same(4),
+                                                            palette.accent.gamma_multiply(0.45),
+                                                        );
+                                                    }
+                                                }
+
+                                                // Open/muted markers + fretted finger dots
+                                                let dot_r = if str_count >= 8 { 6.8 } else { 8.0 };
+                                                for s in 0..str_count {
+                                                    let x = gx0 + s as f32 * col_gap;
+                                                    match v.frets.get(s).copied().flatten() {
+                                                        None => {
+                                                            p.text(
+                                                                egui::Pos2::new(x, gy0 - 11.0),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                "x",
+                                                                egui::FontId::proportional(11.0),
+                                                                palette.text_muted,
+                                                            );
+                                                        }
+                                                        Some(0) => {
+                                                            p.circle_stroke(
+                                                                egui::Pos2::new(x, gy0 - 11.0),
+                                                                4.2,
+                                                                egui::Stroke::new(
+                                                                    1.4_f32,
+                                                                    palette.text_muted,
+                                                                ),
+                                                            );
+                                                        }
+                                                        Some(fr) => {
+                                                            let rel = if base_fret == 0 {
+                                                                fr as i32
+                                                            } else {
+                                                                (fr as i32) - (base_fret as i32) + 1
+                                                            };
+                                                            if rel >= 1 && rel <= n_frets as i32 {
+                                                                let cy = gy0
+                                                                    + (rel as f32 - 0.5) * row_gap;
+                                                                let center =
+                                                                    egui::Pos2::new(x, cy);
+                                                                p.circle_filled(
+                                                                    center,
+                                                                    dot_r,
+                                                                    palette.accent,
+                                                                );
+                                                                if let Some(finger) = v
+                                                                    .fingers
+                                                                    .get(s)
+                                                                    .copied()
+                                                                    .flatten()
+                                                                {
+                                                                    p.text(
+                                                                        center,
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        format!("{finger}"),
+                                                                        egui::FontId::proportional(
+                                                                            10.0,
+                                                                        ),
+                                                                        palette.accent_fg,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                ui.add_space(18.0);
+
+                                                // Right: Chord title + compact TAB readout (high string top -> low string bottom)
+                                                ui.vertical(|ui| {
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        egui::RichText::new(&display_name)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(palette.text),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    let has_two_digit = v
+                                                        .frets
+                                                        .iter()
+                                                        .any(|f| matches!(f, Some(n) if *n >= 10));
+                                                    for ls in (0..str_count).rev() {
+                                                        let lbl = str_labels
+                                                            .get(ls)
+                                                            .map_or("?", |s| s.as_str());
+                                                        let fret_opt =
+                                                            v.frets.get(ls).copied().flatten();
+                                                        let (row_txt, col) = match fret_opt {
+                                                            Some(f) => {
+                                                                let body = if has_two_digit {
+                                                                    if f >= 10 {
+                                                                        format!("—{f}—")
+                                                                    } else {
+                                                                        format!("—{f}——")
+                                                                    }
+                                                                } else {
+                                                                    format!("—{f}—")
+                                                                };
+                                                                (
+                                                                    format!(
+                                                                        "{lbl:<2}|{body}|"
+                                                                    ),
+                                                                    palette.text,
+                                                                )
+                                                            }
+                                                            None => {
+                                                                let body = if has_two_digit {
+                                                                    "————"
+                                                                } else {
+                                                                    "———"
+                                                                };
+                                                                (
+                                                                    format!(
+                                                                        "{lbl:<2}|{body}|"
+                                                                    ),
+                                                                    palette
+                                                                        .text_muted
+                                                                        .gamma_multiply(0.55),
+                                                                )
+                                                            }
+                                                        };
+                                                        ui.label(
+                                                            egui::RichText::new(row_txt)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(col),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        } else {
+                                            ui.vertical_centered(|ui| {
+                                                ui.add_space(28.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "No playable voicing found for this tuning & inversion.",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(palette.text_muted),
+                                                );
+                                                ui.add_space(28.0);
+                                            });
+                                        }
+                                    });
+
+                                // Row 4: Insertion style (Simultaneous Chord / Arpeggio)
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    form_label(ui, &palette, "Insert as:");
+                                    let mode_lbl = match *chord_insert_mode {
+                                        1 => "Arpeggio ↑",
+                                        2 => "Arpeggio ↓",
+                                        _ => "Chord (strum)",
+                                    };
+                                    modern_combo(
+                                        ui,
+                                        &palette,
+                                        "cb_insert_mode",
+                                        132.0,
+                                        mode_lbl,
+                                        |ui| {
+                                            ui.selectable_value(
+                                                chord_insert_mode,
+                                                0,
+                                                "Chord (strum)",
+                                            );
+                                            ui.selectable_value(
+                                                chord_insert_mode,
+                                                1,
+                                                "Arpeggio ↑",
+                                            );
+                                            ui.selectable_value(
+                                                chord_insert_mode,
+                                                2,
+                                                "Arpeggio ↓",
+                                            );
+                                        },
+                                    );
+                                    if *chord_insert_mode != 0 {
+                                        ui.add_space(6.0);
+                                        form_label(ui, &palette, "Spacing:");
                                         modern_number_box(
                                             ui,
                                             &palette,
-                                            start_visual_str,
-                                            0..=str_count.saturating_sub(1),
-                                            72.0,
+                                            chord_arp_spacing,
+                                            1..=8,
+                                            56.0,
                                         );
-                                        ui.end_row();
-                                        form_label(ui, &palette, "Chord Voicing:");
-                                        let lbl = CHORD_TEMPLATES
-                                            .get(*chord_idx)
-                                            .map_or("Major", |c| c.name);
-                                        let chord_items: Vec<(usize, String)> = CHORD_TEMPLATES
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, c)| (i, c.name.to_string()))
-                                            .collect();
-                                        modern_searchable_combo(
-                                            ui,
-                                            &palette,
-                                            "helper_chord_combo",
-                                            170.0,
-                                            lbl,
-                                            chord_idx,
-                                            &chord_items,
-                                        );
-                                        ui.end_row();
                                     }
-                                    HelperTab::Scale => {
+                                });
+                            }
+                            HelperTab::Scale => {
+                                egui::Grid::new("chord_scale_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 6.0])
+                                    .show(ui, |ui| {
+                                        form_label(ui, &palette, "Root Fret:");
+                                        modern_number_box(
+                                            ui, &palette, root_fret, 0..=max_fret, 72.0,
+                                        );
+                                        ui.end_row();
                                         form_label(ui, &palette, "Spacing (spaces/note):");
                                         modern_number_box(ui, &palette, step_spaces, 1..=8, 72.0);
                                         ui.end_row();
@@ -4665,41 +5204,66 @@ pub fn render_active_dialog(
                                             ui,
                                             &palette,
                                             "helper_scale_combo",
-                                            170.0,
+                                            190.0,
                                             lbl,
                                             scale_idx,
                                             &scale_items,
                                         );
                                         ui.end_row();
-                                    }
-                                }
-                            });
+                                    });
+                            }
+                        }
                     });
                     let btn_lbl = if is_chord {
-                        "Insert Chord"
+                        "Insert"
                     } else {
                         "Insert Scale"
                     };
+                    let can_insert = !is_chord || (!is_drum_track && active_voicing.is_some());
                     modern_footer(ui, &palette, win_w, |ui| {
-                        if modern_primary_button(ui, &palette, btn_lbl).clicked() {
+                        if ui
+                            .add_enabled_ui(can_insert, |ui| {
+                                modern_primary_button(ui, &palette, btn_lbl)
+                            })
+                            .inner
+                            .clicked()
+                        {
                             insert_clicked = true;
                         }
-                        if modern_secondary_button(ui, &palette, "Close").clicked() {
+                        if modern_secondary_button(ui, &palette, "Cancel").clicked() {
                             close_clicked = true;
                         }
                     });
                 },
             );
+            if play_clicked {
+                if let Some(v) = &active_voicing {
+                    midi.preview_chord(
+                        &editor.song,
+                        editor.cursor.track_idx,
+                        editor.cursor.space_idx,
+                        &v.frets,
+                        options,
+                    );
+                }
+            }
             if insert_clicked {
                 if *tab == HelperTab::Chord {
-                    if editor.insert_chord(*root_fret, *chord_idx, *start_visual_str) {
-                        midi.preview_space(
-                            &editor.song,
-                            editor.cursor.track_idx,
-                            editor.cursor.space_idx,
-                            editor.play_while_editing,
-                            options,
-                        );
+                    if let Some(v) = &active_voicing {
+                        if editor.insert_chord_voicing(
+                            &display_name,
+                            &v.frets,
+                            *chord_insert_mode,
+                            *chord_arp_spacing,
+                        ) {
+                            midi.preview_chord(
+                                &editor.song,
+                                editor.cursor.track_idx,
+                                editor.cursor.space_idx,
+                                &v.frets,
+                                options,
+                            );
+                        }
                     }
                 } else {
                     editor.insert_scale(*root_fret, *scale_idx, *step_spaces);

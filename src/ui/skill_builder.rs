@@ -40,6 +40,15 @@ const TUNING_TARGETS: &[&str] = &[
     "Auto Free-Form (7 str)",
     "Auto Free-Form (8 str)",
 ];
+const TRACK_FX_IDS: &[&str] = &[
+    "reverb",
+    "chorus",
+    "modulation",
+    "pan",
+    "volume",
+    "ext_cc7",
+    "ext_cc11",
+];
 
 const OP_SPECS: &[(&str, &str, &str)] = &[
     (
@@ -112,6 +121,11 @@ const OP_SPECS: &[(&str, &str, &str)] = &[
         "Remap to Track",
         "Re-places sounding pitches onto playable strings and frets on the target track.",
     ),
+    (
+        "remap_track_fx",
+        "Remap Track Effect",
+        "Moves or copies track-level effect changes (and optionally initial track properties) from one effect to another, e.g. Reverb to Track Volume (CC7).",
+    ),
 ];
 
 fn op_id(step: &SkillStep) -> &'static str {
@@ -130,6 +144,7 @@ fn op_id(step: &SkillStep) -> &'static str {
         SkillStep::AccentPattern { .. } => "accent_pattern",
         SkillStep::SetTuning { .. } => "set_tuning",
         SkillStep::RemapToTrack { .. } => "remap_to_track",
+        SkillStep::RemapTrackFx { .. } => "remap_track_fx",
     }
 }
 
@@ -193,6 +208,13 @@ fn default_step(id: &str) -> SkillStep {
         "remap_to_track" => SkillStep::RemapToTrack {
             prefer_low_frets: ParamVal::Bool(true),
             allow_overflow: ParamVal::Bool(true),
+        },
+        "remap_track_fx" => SkillStep::RemapTrackFx {
+            from: ParamVal::Str("reverb".into()),
+            to: ParamVal::Str("ext_cc7".into()),
+            remove_source: ParamVal::Bool(true),
+            move_initial: ParamVal::Bool(false),
+            reset_source_initial: ParamVal::Bool(true),
         },
         _ => SkillStep::DedupePitches,
     }
@@ -1412,6 +1434,63 @@ pub fn render_skill_builder(
                                 "Allow fret overflow",
                                 "Allows placing notes beyond the track's highest fret limit.",
                                 allow_overflow,
+                                &param_keys,
+                            );
+                        }
+                        SkillStep::RemapTrackFx {
+                            from,
+                            to,
+                            remove_source,
+                            move_initial,
+                            reset_source_initial,
+                        } => {
+                            edit_string_field(
+                                ui,
+                                palette,
+                                ("rfx_from", si),
+                                "from",
+                                "Source track effect to read (reverb, chorus, modulation, pan, volume, ext_cc7, ext_cc11).",
+                                from,
+                                Some(TRACK_FX_IDS),
+                                &param_keys,
+                                false,
+                            );
+                            edit_string_field(
+                                ui,
+                                palette,
+                                ("rfx_to", si),
+                                "to",
+                                "Destination track effect to write with the same value.",
+                                to,
+                                Some(TRACK_FX_IDS),
+                                &param_keys,
+                                false,
+                            );
+                            edit_bool_field(
+                                ui,
+                                palette,
+                                ("rfx_rm", si),
+                                "Remove source events",
+                                "Delete matching source effect events inside the target range after copying.",
+                                remove_source,
+                                &param_keys,
+                            );
+                            edit_bool_field(
+                                ui,
+                                palette,
+                                ("rfx_init", si),
+                                "Convert initial track property",
+                                "When the track's initial source setting is non-default, copy it to the target initial setting (e.g. initial Reverb → initial CC7).",
+                                move_initial,
+                                &param_keys,
+                            );
+                            edit_bool_field(
+                                ui,
+                                palette,
+                                ("rfx_rst", si),
+                                "Reset source initial to default",
+                                "Reset the source initial property back to its default (e.g. Reverb → 0) when converting initial properties.",
+                                reset_source_initial,
                                 &param_keys,
                             );
                         }

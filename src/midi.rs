@@ -580,6 +580,147 @@ impl MidiEngine {
         }
     }
 
+    pub fn preview_chord(
+        &mut self,
+        song: &Song,
+        track_idx: usize,
+        cursor_space: usize,
+        frets: &[Option<u8>],
+        opts: &AppOptions,
+    ) {
+        if self.is_playing() {
+            return;
+        }
+        if !self.ensure_connected(&opts.preferred_midi_port) {
+            return;
+        }
+
+        if let Ok(mut prev) = self.preview_notes.lock() {
+            for (_ti, ch, note) in prev.drain(..) {
+                Self::send_raw(&self.conn, &[0x80 | ch, note, 0]);
+            }
+        }
+
+        let Some(tr) = song.tracks.get(track_idx) else {
+            return;
+        };
+        if tr.is_drum {
+            return;
+        }
+        let channel_map = song.compute_midi_channel_map();
+        let ch = channel_map[track_idx];
+
+        let mut program = tr.clean_program & 0x7F;
+        let mut bank = tr.midi_bank & 0x7F;
+        let mut vel_base = tr.volume.min(127);
+        let mut pan = tr.pan & 0x7F;
+        let mut reverb = tr.reverb & 0x7F;
+        let mut chorus = tr.chorus & 0x7F;
+        let mut modulation = tr.modulation & 0x7F;
+        let mut pitch_bend = tr.pitch_bend;
+
+        for (&eff_sp, list) in &tr.track_effects {
+            if eff_sp > cursor_space {
+                break;
+            }
+            for e in list {
+                match e.id {
+                    track_fx::VOLUME => vel_base = (e.value & 0x7F) as u8,
+                    track_fx::INSTRUMENT => {
+                        program = (e.value & 0x7F) as u8;
+                        if (e.value & 0x8000) != 0 {
+                            bank = ((e.value >> 8) & 0x7F) as u8;
+                        }
+                    }
+                    track_fx::PAN => pan = (e.value & 0x7F) as u8,
+                    track_fx::REVERB => reverb = (e.value & 0x7F) as u8,
+                    track_fx::CHORUS => chorus = (e.value & 0x7F) as u8,
+                    track_fx::MODULATION => modulation = (e.value & 0x7F) as u8,
+                    track_fx::PITCH_BEND => pitch_bend = e.value as i16,
+                    _ => {}
+                }
+            }
+        }
+
+        let cur_cc7 = tr
+            .ext_cc7
+            .range(..=cursor_space)
+            .next_back()
+            .map(|(_, &v)| v.min(127))
+            .or(tr.initial_cc7)
+            .unwrap_or(127);
+        let cur_cc11 = tr
+            .ext_cc11
+            .range(..=cursor_space)
+            .next_back()
+            .map(|(_, &v)| v.min(127))
+            .or(tr.initial_cc11)
+            .unwrap_or(127);
+
+        if opts.enable_bank_selection && bank != 0 {
+            Self::send_raw(&self.conn, &[0xB0 | ch, 0x00, bank]);
+        }
+        Self::send_raw(&self.conn, &[0xC0 | ch, program]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x07, cur_cc7]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x0B, cur_cc11]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x0A, pan]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x5B, reverb]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x5D, chorus]);
+        Self::send_raw(&self.conn, &[0xB0 | ch, 0x01, modulation]);
+        let pb = (((pitch_bend as i32 + 2400) * 16383) / 4800).clamp(0, 16383) as u16;
+        Self::send_raw(&self.conn, &[0xE0 | ch, (pb & 0x7F) as u8, ((pb >> 7) & 0x7F) as u8]);
+
+        let str_limit = (tr.string_count as usize).min(frets.len()).min(8);
+        let mut notes: Vec<u8> = Vec::new();
+        for s in 0..str_limit {
+            let Some(fret) = frets[s] else { continue };
+            let base = if song.version_number >= 0x6b {
+                OPEN_STRING_TO_MIDI_NOTE[s]
+            } else {
+                OPEN_STRING_TO_MIDI_NOTE_LE6A.get(s).copied().unwrap_or(0)
+            };
+            let midi_note = (base
+                + (tr.tuning[s] as i16)
+                + (tr.transpose_half_steps as i16)
+                + (fret as i16))
+                .clamp(0, 127) as u8;
+            notes.push(midi_note);
+        }
+
+        if notes.is_empty() {
+            return;
+        }
+
+        let vel = vel_base.max(1);
+        let tracked: Vec<(usize, u8, u8)> = notes.iter().map(|&n| (track_idx, ch, n)).collect();
+        if let Ok(mut prev) = self.preview_notes.lock() {
+            *prev = tracked;
+        }
+
+        let gen = self.preview_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let conn_clone = Arc::clone(&self.conn);
+        let gen_clone = Arc::clone(&self.preview_gen);
+        let dur_ms = u64::from(opts.preview_note_duration_ms.clamp(900, 5000));
+        thread::spawn(move || {
+            for (i, &note) in notes.iter().enumerate() {
+                if gen_clone.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                Self::send_raw(&conn_clone, &[0x90 | ch, note, vel]);
+                if i + 1 < notes.len() {
+                    thread::sleep(Duration::from_millis(24));
+                }
+            }
+            thread::sleep(Duration::from_millis(dur_ms));
+            if gen_clone.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            for &note in &notes {
+                Self::send_raw(&conn_clone, &[0x80 | ch, note, 0]);
+            }
+        });
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.play_thread.take() {

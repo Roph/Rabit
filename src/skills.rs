@@ -7,8 +7,8 @@ use crate::midi2tab::{
     configure_auto_freeform_for_pitches, remap_pitch_columns_to_track, MAX_RABIT_TRACKS,
 };
 use crate::model::{
-    InstrumentKind, Song, Track, TrackSpace, MUTED_STRING, OPEN_STRING_TO_MIDI_NOTE,
-    STOPPED_STRING,
+    track_fx, InstrumentKind, Song, Track, TrackEffectChange, TrackSpace, MUTED_STRING,
+    OPEN_STRING_TO_MIDI_NOTE, STOPPED_STRING,
 };
 use crate::theme::AppOptions;
 
@@ -211,6 +211,16 @@ pub enum SkillStep {
         #[serde(default = "default_true_val")]
         allow_overflow: ParamVal,
     },
+    RemapTrackFx {
+        from: ParamVal,
+        to: ParamVal,
+        #[serde(default = "default_true_val")]
+        remove_source: ParamVal,
+        #[serde(default = "default_false_val")]
+        move_initial: ParamVal,
+        #[serde(default = "default_true_val")]
+        reset_source_initial: ParamVal,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +265,8 @@ pub struct SkillReport {
     pub notes_added: usize,
     pub notes_oob: usize,
     pub fx_stripped: usize,
+    pub fx_remapped: usize,
+    pub initials_remapped: usize,
     pub summary_lines: Vec<String>,
 }
 
@@ -283,6 +295,15 @@ impl SkillReport {
         }
         if self.fx_stripped > 0 {
             lines.push(format!("{} articulation(s)/marker(s) cleaned.", self.fx_stripped));
+        }
+        if self.fx_remapped > 0 {
+            lines.push(format!("{} track effect event(s) remapped.", self.fx_remapped));
+        }
+        if self.initials_remapped > 0 {
+            lines.push(format!(
+                "{} initial track property/properties updated.",
+                self.initials_remapped
+            ));
         }
         if self.notes_dropped > 0 {
             lines.push(format!(
@@ -1090,19 +1111,153 @@ pub fn run_skill_on_song(
                     allow_overflow = resolve_bool(aov, args);
                     needs_remap = true;
                 }
+                SkillStep::RemapTrackFx {
+                    from,
+                    to,
+                    remove_source,
+                    move_initial,
+                    reset_source_initial,
+                } => {
+                    let from_key = resolve_string(from, args);
+                    let to_key = resolve_string(to, args);
+                    let from_id = parse_track_fx_id(&from_key)?;
+                    let to_id = parse_track_fx_id(&to_key)?;
+                    let rm_src = resolve_bool(remove_source, args);
+                    let do_init = resolve_bool(move_initial, args);
+                    let reset_init = resolve_bool(reset_source_initial, args);
+
+                    if from_id != to_id {
+                        let mut moved: Vec<(usize, u8)> = Vec::new();
+                        match from_id {
+                            track_fx::EXT_CC7 => {
+                                let keys: Vec<usize> =
+                                    dst_tr.ext_cc7.range(r0..=r1).map(|(&k, _)| k).collect();
+                                for sp in keys {
+                                    if let Some(&v) = dst_tr.ext_cc7.get(&sp) {
+                                        moved.push((sp, v.min(127)));
+                                    }
+                                    if rm_src {
+                                        dst_tr.ext_cc7.remove(&sp);
+                                    }
+                                }
+                            }
+                            track_fx::EXT_CC11 => {
+                                let keys: Vec<usize> =
+                                    dst_tr.ext_cc11.range(r0..=r1).map(|(&k, _)| k).collect();
+                                for sp in keys {
+                                    if let Some(&v) = dst_tr.ext_cc11.get(&sp) {
+                                        moved.push((sp, v.min(127)));
+                                    }
+                                    if rm_src {
+                                        dst_tr.ext_cc11.remove(&sp);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut empty_keys: Vec<usize> = Vec::new();
+                                for (&sp, list) in dst_tr.track_effects.range_mut(r0..=r1) {
+                                    for e in list.iter() {
+                                        if e.id == from_id {
+                                            moved.push((sp, (e.value & 0x7F) as u8));
+                                        }
+                                    }
+                                    if rm_src {
+                                        list.retain(|e| e.id != from_id);
+                                        if list.is_empty() {
+                                            empty_keys.push(sp);
+                                        }
+                                    }
+                                }
+                                for sp in empty_keys {
+                                    dst_tr.track_effects.remove(&sp);
+                                }
+                            }
+                        }
+
+                        for &(sp, val) in &moved {
+                            match to_id {
+                                track_fx::EXT_CC7 => {
+                                    dst_tr.ext_cc7.insert(sp, val);
+                                }
+                                track_fx::EXT_CC11 => {
+                                    dst_tr.ext_cc11.insert(sp, val);
+                                }
+                                _ => {
+                                    let entry = dst_tr.track_effects.entry(sp).or_default();
+                                    if let Some(existing) =
+                                        entry.iter_mut().find(|e| e.id == to_id)
+                                    {
+                                        existing.value = u16::from(val);
+                                    } else {
+                                        entry.push(TrackEffectChange {
+                                            id: to_id,
+                                            value: u16::from(val),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        report.fx_remapped += moved.len();
+
+                        if do_init {
+                            let non_default_init: Option<u8> = match from_id {
+                                track_fx::REVERB if dst_tr.reverb != 0 => Some(dst_tr.reverb),
+                                track_fx::CHORUS if dst_tr.chorus != 0 => Some(dst_tr.chorus),
+                                track_fx::MODULATION if dst_tr.modulation != 0 => {
+                                    Some(dst_tr.modulation)
+                                }
+                                track_fx::PAN if dst_tr.pan != 64 => Some(dst_tr.pan),
+                                track_fx::VOLUME if dst_tr.volume != 96 => Some(dst_tr.volume),
+                                track_fx::EXT_CC7 => dst_tr.initial_cc7,
+                                track_fx::EXT_CC11 => dst_tr.initial_cc11,
+                                _ => None,
+                            };
+                            if let Some(init_val) = non_default_init {
+                                let clamped = init_val.min(127);
+                                match to_id {
+                                    track_fx::REVERB => dst_tr.reverb = clamped,
+                                    track_fx::CHORUS => dst_tr.chorus = clamped,
+                                    track_fx::MODULATION => dst_tr.modulation = clamped,
+                                    track_fx::PAN => dst_tr.pan = clamped,
+                                    track_fx::VOLUME => dst_tr.volume = clamped,
+                                    track_fx::EXT_CC7 => dst_tr.initial_cc7 = Some(clamped),
+                                    track_fx::EXT_CC11 => dst_tr.initial_cc11 = Some(clamped),
+                                    _ => {}
+                                }
+                                if reset_init {
+                                    match from_id {
+                                        track_fx::REVERB => dst_tr.reverb = 0,
+                                        track_fx::CHORUS => dst_tr.chorus = 0,
+                                        track_fx::MODULATION => dst_tr.modulation = 0,
+                                        track_fx::PAN => dst_tr.pan = 64,
+                                        track_fx::VOLUME => dst_tr.volume = 96,
+                                        track_fx::EXT_CC7 => dst_tr.initial_cc7 = None,
+                                        track_fx::EXT_CC11 => dst_tr.initial_cc11 = None,
+                                        _ => {}
+                                    }
+                                }
+                                report.initials_remapped += 1;
+                            }
+                        }
+                    }
+                }
             }
         }
 
         let dst_str_count = (dst_tr.string_count as usize).clamp(1, 8);
-        let mut out_spaces_slice: Vec<TrackSpace> = (r0..=r1)
-            .map(|sp_idx| {
-                let mut sp = TrackSpace::default();
-                sp.top_text = src_tr.spaces[sp_idx].top_text;
-                sp.bottom_text = src_tr.spaces[sp_idx].bottom_text;
-                sp.atr = src_tr.spaces[sp_idx].atr;
-                sp
-            })
-            .collect();
+        let mut out_spaces_slice: Vec<TrackSpace> = if needs_remap {
+            (r0..=r1)
+                .map(|sp_idx| {
+                    let mut sp = TrackSpace::default();
+                    sp.top_text = src_tr.spaces[sp_idx].top_text;
+                    sp.bottom_text = src_tr.spaces[sp_idx].bottom_text;
+                    sp.atr = src_tr.spaces[sp_idx].atr;
+                    sp
+                })
+                .collect()
+        } else {
+            (r0..=r1).map(|sp_idx| src_tr.spaces[sp_idx].clone()).collect()
+        };
 
         if needs_remap {
             let (mapped_notes, mapped_effs, dropped, oob) =
@@ -1122,6 +1277,13 @@ pub fn run_skill_on_song(
                         sp.effects[free] = eff;
                     }
                 }
+            }
+        } else {
+            for sp in &out_spaces_slice {
+                report.notes_out += sp.notes[..dst_str_count]
+                    .iter()
+                    .filter(|&&n| n >= 0x80)
+                    .count();
             }
         }
 
@@ -1180,6 +1342,19 @@ pub fn run_skill_on_song(
         Ok((None, report))
     } else {
         Ok((Some(working), report))
+    }
+}
+
+fn parse_track_fx_id(name: &str) -> Result<u16, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "reverb" | "cc91" => Ok(track_fx::REVERB),
+        "chorus" | "cc93" => Ok(track_fx::CHORUS),
+        "modulation" | "mod" | "cc1" => Ok(track_fx::MODULATION),
+        "pan" | "cc10" => Ok(track_fx::PAN),
+        "volume" | "velocity" => Ok(track_fx::VOLUME),
+        "ext_cc7" | "cc7" | "track_volume" => Ok(track_fx::EXT_CC7),
+        "ext_cc11" | "cc11" | "expression" => Ok(track_fx::EXT_CC11),
+        other => Err(format!("Unknown track effect '{other}'.")),
     }
 }
 
@@ -1572,6 +1747,72 @@ pub fn builtin_skills() -> Vec<SkillSpec> {
                 from_note: Some(ParamVal::Str("$from_note".into())),
                 to_note: Some(ParamVal::Str("$to_note".into())),
                 drop_unmapped: ParamVal::Bool(false),
+            }],
+        },
+        SkillSpec {
+            version: SKILL_SCHEMA_VERSION,
+            id: "remap_track_fx".into(),
+            name: "Remap Track Effect".into(),
+            category: "Cleanup".into(),
+            description: "Converts track-level effect changes (and optionally initial track properties) from one effect to another, e.g. Reverb (CC91) to Extended Track Volume (CC7).".into(),
+            default_scope: SkillScope::Song,
+            skip_drums: false,
+            output_mode: SkillOutputMode::InPlace,
+            params: vec![
+                SkillParamDef {
+                    key: "from".into(),
+                    label: "Source effect".into(),
+                    kind: SkillParamKind::Choice {
+                        options: vec![
+                            "reverb".into(),
+                            "chorus".into(),
+                            "modulation".into(),
+                            "pan".into(),
+                            "volume".into(),
+                            "ext_cc7".into(),
+                            "ext_cc11".into(),
+                        ],
+                        default: "reverb".into(),
+                    },
+                },
+                SkillParamDef {
+                    key: "to".into(),
+                    label: "Target effect".into(),
+                    kind: SkillParamKind::Choice {
+                        options: vec![
+                            "ext_cc7".into(),
+                            "ext_cc11".into(),
+                            "volume".into(),
+                            "pan".into(),
+                            "reverb".into(),
+                            "chorus".into(),
+                            "modulation".into(),
+                        ],
+                        default: "ext_cc7".into(),
+                    },
+                },
+                SkillParamDef {
+                    key: "remove_source".into(),
+                    label: "Remove source events".into(),
+                    kind: SkillParamKind::Bool { default: true },
+                },
+                SkillParamDef {
+                    key: "move_initial".into(),
+                    label: "Convert initial track property (non-default only)".into(),
+                    kind: SkillParamKind::Bool { default: true },
+                },
+                SkillParamDef {
+                    key: "reset_source_initial".into(),
+                    label: "Reset source initial property to default".into(),
+                    kind: SkillParamKind::Bool { default: true },
+                },
+            ],
+            steps: vec![SkillStep::RemapTrackFx {
+                from: ParamVal::Str("$from".into()),
+                to: ParamVal::Str("$to".into()),
+                remove_source: ParamVal::Str("$remove_source".into()),
+                move_initial: ParamVal::Str("$move_initial".into()),
+                reset_source_initial: ParamVal::Str("$reset_source_initial".into()),
             }],
         },
     ]

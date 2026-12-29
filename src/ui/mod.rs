@@ -2331,13 +2331,32 @@ impl RabitApp {
             });
             ui.separator();
             if ui.button("Insert Chord / Scale Helper...").clicked() {
-                let start_vs = self.current_editor().cursor.visual_string.max(0) as usize;
+                let ed = self.current_editor();
+                let initial_root_pc = ed
+                    .current_track()
+                    .filter(|t| !t.is_drum)
+                    .and_then(|t| {
+                        let ls = EditorState::visual_to_logical(t, ed.cursor.visual_string);
+                        let nv = t.spaces.get(ed.cursor.space_idx)?.notes[ls];
+                        if nv >= 0x80 && nv < 0xfe {
+                            let fret = (nv - 0x80) as i16;
+                            let midi = t.open_string_midi(ls) + fret;
+                            Some(midi.rem_euclid(12) as u8)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
                 self.dialog = ActiveDialog::ChordScaleHelper {
                     tab: HelperTab::Chord,
                     root_fret: 0,
+                    chord_root_pc: initial_root_pc,
                     chord_idx: 0,
+                    chord_inversion: 0,
+                    chord_voicing_idx: 0,
+                    chord_insert_mode: 0,
+                    chord_arp_spacing: 2,
                     scale_idx: 2,
-                    start_visual_str: start_vs,
                     step_spaces: 2,
                 };
                 ui.close_menu();
