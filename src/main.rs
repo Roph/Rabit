@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod editor;
+mod gp_import;
 mod ipc;
 mod midi;
 mod midi2tab;

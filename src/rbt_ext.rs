@@ -36,7 +36,6 @@ pub struct IntegrityInfo {
 pub struct ExtractedExtData {
     pub user_comment: String,
     pub has_block: bool,
-    pub integrity_status: IntegrityStatus,
     pub stored_integrity: Option<IntegrityInfo>,
     pub warnings: Vec<String>,
     pub schema_version: u64,
@@ -51,7 +50,6 @@ impl Default for ExtractedExtData {
         Self {
             user_comment: String::new(),
             has_block: false,
-            integrity_status: IntegrityStatus::None,
             stored_integrity: None,
             warnings: Vec::new(),
             schema_version: SCHEMA_VERSION,

@@ -2,9 +2,9 @@
   <img src="https://raw.githubusercontent.com/Roph/Rabit/refs/heads/main/assets/logo.png" width="280px" alt="Rabit Logo" />
 </p>
 
-# Rabit v1.2.12 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
+# Rabit v1.3.0 - [Download latest](https://github.com/Roph/Rabit/releases/latest)
 
-**Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the features I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), intelligent MIDI import, and a tabbed UI.
+**Rabit** is a modern guitar tab editor/player, inspired by and with full [TabIt](https://www.tabit.net/) compatibility. It adds the things I always wanted from TabIt like automatic slide/fade effect creation (SuperTabit), MIDI import, and a tabbed UI. It also includes countless other QoL features to make your song writing/editing much easier.
 
 <p align="center"><img width="1634" height="1032" alt="image" src="https://github.com/user-attachments/assets/7c5d32fa-605a-45f0-b45b-4163a689e083" />
 </p>
@@ -44,6 +44,7 @@
 - **Tabbed UI** - Open many songs at once, inspect another tab while a different one plays, cross-song copy paste etc.
 - **Extra info, but less info, or more info?** - Tracks receive sticky headers that scroll with you; no more scrolling back to the beginning or checking properties to remember what's what. Tracks can also be individually soloed or muted. Hide the top/bottom text lines to save space, or collapse tracks entirely to fit more useful tracks on screen. With Rabit's extended features, tracks can have their own titles and colour hints, and these can even be updated mid-song. Zoom is also supported, as is customisable horizontal padding. 
 - **Direct rSynth Audio & MIDI Playback** - Standard MIDI output a la TabIt, but if you also use [my free rSynth synthesizer](https://github.com/Roph/rSynth), the two apps can connect to each other directly and negate the need for installing a virtual MIDI device when you want fancier samples.
+- **MusicXML Export** - Collaborating with someone who wants sheet music instead of tablature? You can export their part in standard notation directly from Rabit.
 
 ## More Screenshots
 <p align="center">
@@ -89,6 +90,12 @@ SuperTabit, built in and enhanced.
 *On Windows, you will receive a Windows Smartscreen warning - just choose "Run Anyway" - this happens because Rabit is new, unsigned and unknown - just like an indie band. It does not connect to the internet, and only writes to its own config and files you tell it to save.*
 
 ---
+
+## Other TabIt-supporting Apps
+- [TabKit](https://tabkitmusic.com/) - A browser based editor fully supporting TabIt files.
+- [Measures](https://playmeasures.com/) - More a full DAW, with native TabIt support.
+- [Downstroke](https://github.com/heyitsbarish/Downstroke) - A mac-specific focused fork of Rabit
+
 
 ## Build & Run on Windows
 

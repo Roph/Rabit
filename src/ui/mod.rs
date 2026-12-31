@@ -4,6 +4,7 @@ pub mod skill_builder;
 pub mod widgets;
 
 use crate::editor::{EditorState, FadeShape, MidiExistingPlacement, PastePrep, PlayWhileEditingMode};
+use crate::gp_import::{import_guitarpro_file, is_supported_gp_extension, SUPPORTED_GP_EXTENSIONS};
 use crate::ipc::{bring_app_to_foreground, IpcCommand, IpcPrimaryHandle};
 use crate::midi::{MidiEngine, PlaybackShared, RSYNTH_PIPE_PORT_NAME};
 use crate::midi2tab::{
@@ -137,7 +138,7 @@ impl RabitApp {
         apply_theme_to_egui(&cc.egui_ctx, &options.active_colors());
 
         let mut midi = MidiEngine::new();
-        let _ = midi.open_port(&options.preferred_midi_port);
+        let _ = midi.open_port(MidiEngine::resolve_effective_port(&options));
 
         let logo_tex = load_logo_texture(&cc.egui_ctx);
         let ipc_rx = ipc_handle.as_mut().map(|h| {
@@ -437,15 +438,15 @@ impl RabitApp {
         }
     }
 
-    fn classify_dropped_file(path: &Path) -> Option<bool> {
-        // Returns Some(false) for .tbt, Some(true) for .mid/.midi, None for unsupported
+    fn classify_dropped_file(path: &Path) -> Option<&'static str> {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())?;
         match ext.as_str() {
-            "tbt" => Some(false),
-            "mid" | "midi" => Some(true),
+            "tbt" => Some("tbt"),
+            "mid" | "midi" => Some("midi"),
+            other if is_supported_gp_extension(other) => Some("gp"),
             _ => None,
         }
     }
@@ -459,6 +460,7 @@ impl RabitApp {
 
         let mut tbt_paths = Vec::new();
         let mut midi_paths = Vec::new();
+        let mut gp_paths = Vec::new();
         let mut unsupported_count = 0usize;
 
         for file in dropped {
@@ -467,19 +469,33 @@ impl RabitApp {
                 continue;
             };
             match Self::classify_dropped_file(&path) {
-                Some(false) => tbt_paths.push(path),
-                Some(true) => midi_paths.push(path),
-                None => unsupported_count += 1,
+                Some("tbt") => tbt_paths.push(path),
+                Some("midi") => midi_paths.push(path),
+                Some("gp") => gp_paths.push(path),
+                _ => unsupported_count += 1,
             }
         }
 
-        let had_supported = !tbt_paths.is_empty() || !midi_paths.is_empty();
+        let had_supported =
+            !tbt_paths.is_empty() || !midi_paths.is_empty() || !gp_paths.is_empty();
         for path in tbt_paths {
             self.open_path(path);
         }
+        if !gp_paths.is_empty() && !self.options.seen_gp_import_notice {
+            self.dialog = ActiveDialog::GpImportNotice {
+                pending_path: gp_paths.into_iter().next(),
+            };
+        } else {
+            for path in gp_paths {
+                self.import_guitarpro_from_path(path);
+            }
+        }
 
         if let Some(midi_path) = midi_paths.first().cloned() {
-            if !matches!(self.dialog, ActiveDialog::Error(_)) {
+            if !matches!(
+                self.dialog,
+                ActiveDialog::Error(_) | ActiveDialog::GpImportNotice { .. }
+            ) {
                 let file_name = midi_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -497,7 +513,8 @@ impl RabitApp {
             }
         } else if !had_supported && unsupported_count > 0 {
             self.current_editor_mut().status_notice = Some(
-                "Unsupported file type. Drop a .tbt, .mid, or .midi file.".to_string(),
+                "Unsupported file type. Drop a .tbt, .mid, .midi, or Guitar Pro (.gp3–.gp) file."
+                    .to_string(),
             );
         }
     }
@@ -510,15 +527,17 @@ impl RabitApp {
 
         let mut has_tbt = false;
         let mut has_midi = false;
+        let mut has_gp = false;
         let mut has_unknown = false;
         let mut has_unsupported = false;
 
         for file in &hovered {
             match file.path.as_deref() {
                 Some(path) => match Self::classify_dropped_file(path) {
-                    Some(false) => has_tbt = true,
-                    Some(true) => has_midi = true,
-                    None => has_unsupported = true,
+                    Some("tbt") => has_tbt = true,
+                    Some("midi") => has_midi = true,
+                    Some("gp") => has_gp = true,
+                    _ => has_unsupported = true,
                 },
                 None => has_unknown = true,
             }
@@ -532,11 +551,12 @@ impl RabitApp {
         let muted_fg = ThemeColors::contrast_fg_muted(colors.chrome_surface);
         let warn_c = Color32::from_rgb(245, 158, 11);
 
-        let (glyph, title, subtitle, tint) = if has_tbt && has_midi {
+        let kind_count = usize::from(has_tbt) + usize::from(has_midi) + usize::from(has_gp);
+        let (glyph, title, subtitle, tint) = if kind_count > 1 {
             (
                 icon::FOLDER_OPEN,
                 "Drop files to open or import",
-                ".tbt opens directly; .mid/.midi prompts where to import",
+                ".tbt opens directly; Guitar Pro & MIDI import into Rabit",
                 accent_c,
             )
         } else if has_tbt {
@@ -544,6 +564,13 @@ impl RabitApp {
                 icon::FOLDER_OPEN,
                 "Drop .tbt file to open",
                 "Opens in a new tab or switches if already open",
+                accent_c,
+            )
+        } else if has_gp {
+            (
+                icon::MUSIC_NOTES,
+                "Drop Guitar Pro file to import",
+                "Imports .gp3/.gp4/.gp5/.gpx/.gp into a new song tab",
                 accent_c,
             )
         } else if has_midi {
@@ -557,14 +584,14 @@ impl RabitApp {
             (
                 icon::FOLDER_OPEN,
                 "Drop file to open or import",
-                "Supports .tbt, .mid, and .midi files",
+                "Supports .tbt, .mid, .midi, and Guitar Pro (.gp3–.gp) files",
                 accent_c,
             )
         } else if has_unsupported {
             (
                 icon::WARNING,
                 "Unsupported file type",
-                "Drop a .tbt, .mid, or .midi file",
+                "Drop a .tbt, .mid, .midi, or Guitar Pro (.gp3–.gp) file",
                 warn_c,
             )
         } else {
@@ -669,6 +696,55 @@ impl RabitApp {
                         out_of_bounds_count: out.out_of_bounds_count,
                         discarded_count: out.discarded_count,
                         details: out.details,
+                    };
+                }
+            }
+            Err(e) => {
+                self.dialog = ActiveDialog::Error(e);
+            }
+        }
+    }
+
+    fn import_guitarpro_dialog(&mut self) {
+        if !self.options.seen_gp_import_notice {
+            self.dialog = ActiveDialog::GpImportNotice { pending_path: None };
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Guitar Pro Files", SUPPORTED_GP_EXTENSIONS)
+            .pick_file()
+        else {
+            return;
+        };
+        self.import_guitarpro_from_path(path);
+    }
+
+    fn import_guitarpro_from_path(&mut self, path: PathBuf) {
+        if !self.options.seen_gp_import_notice {
+            self.dialog = ActiveDialog::GpImportNotice {
+                pending_path: Some(path),
+            };
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "imported.gp".to_string());
+        let title_stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Imported Guitar Pro".to_string());
+
+        match import_guitarpro_file(&path) {
+            Ok(out) => {
+                let notice = format!("Imported {}: {file_name}", out.format_label);
+                self.open_loaded_song(out.song, None, Some(title_stem), notice);
+                if !out.warnings.is_empty() {
+                    self.dialog = ActiveDialog::ConversionWarning {
+                        title: format!("{} Import Notice", out.format_label),
+                        out_of_bounds_count: 0,
+                        discarded_count: 0,
+                        details: out.warnings,
                     };
                 }
             }
@@ -1361,7 +1437,9 @@ impl RabitApp {
                 self.playback_mode_all = None;
                 self.playback_start_pos = None;
                 self.was_playing = false;
-                if self.options.preferred_midi_port == RSYNTH_PIPE_PORT_NAME {
+                if self.options.preferred_midi_port == RSYNTH_PIPE_PORT_NAME
+                    && !self.options.always_use_rsynth
+                {
                     self.dialog = ActiveDialog::RsynthNotDetected {
                         current_track_only,
                         start_plain,
@@ -2035,6 +2113,14 @@ impl RabitApp {
                     ui.close_menu();
                 }
             });
+            if ui
+                .button("Import Guitar Pro (.gp3–.gp)...")
+                .on_hover_text("Experimental import for .gp3, .gp4, .gp5, .gpx, and .gp files")
+                .clicked()
+            {
+                self.import_guitarpro_dialog();
+                ui.close_menu();
+            }
             if ui.button(format!("Save .tbt ({mod_key}+S)")).clicked() {
                 self.save_tbt(false);
                 ui.close_menu();
@@ -4350,6 +4436,15 @@ impl eframe::App for RabitApp {
                     self.import_midi_as_new_song_from_path(path);
                 } else {
                     self.import_midi_to_current_song_from_path(path);
+                }
+            }
+            DialogAction::ContinueGpImport { pending_path } => {
+                self.options.seen_gp_import_notice = true;
+                self.options.save();
+                if let Some(path) = pending_path {
+                    self.import_guitarpro_from_path(path);
+                } else {
+                    self.import_guitarpro_dialog();
                 }
             }
         }

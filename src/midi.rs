@@ -76,7 +76,6 @@ pub fn probe_rsynth_pipe() -> bool {
 
 #[derive(Clone, Debug)]
 pub struct MidiPortInfo {
-    pub index: usize,
     pub name: String,
 }
 
@@ -195,7 +194,6 @@ impl MidiEngine {
         let mut list = Vec::new();
         if probe_rsynth_pipe() {
             list.push(MidiPortInfo {
-                index: 0,
                 name: RSYNTH_PIPE_PORT_NAME.to_string(),
             });
         }
@@ -206,16 +204,23 @@ impl MidiEngine {
                     if is_rsynth_virtual_midi_port(&name) {
                         continue;
                     }
-                    let index = list.len();
-                    list.push(MidiPortInfo { index, name });
+                    list.push(MidiPortInfo { name });
                 }
             }
         }
         list
     }
 
-    pub fn connected_port_name(&self) -> &str {
-        &self.selected_port_name
+    pub fn resolve_effective_port(opts: &AppOptions) -> &str {
+        if opts.always_use_rsynth {
+            if probe_rsynth_pipe() {
+                return RSYNTH_PIPE_PORT_NAME;
+            }
+            if opts.preferred_midi_port == RSYNTH_PIPE_PORT_NAME {
+                return "";
+            }
+        }
+        &opts.preferred_midi_port
     }
 
     pub fn is_connected(&self) -> bool {
@@ -366,6 +371,7 @@ impl MidiEngine {
     pub fn ensure_connected(&mut self, preferred_name: &str) -> bool {
         if self.is_connected()
             && (preferred_name.is_empty() || self.selected_port_name == preferred_name)
+            && !(self.selected_port_name == RSYNTH_PIPE_PORT_NAME && !probe_rsynth_pipe())
         {
             return true;
         }
@@ -424,7 +430,7 @@ impl MidiEngine {
         if matches!(mode, PlayWhileEditingMode::Off) || self.is_playing() {
             return;
         }
-        if !self.ensure_connected(&opts.preferred_midi_port) {
+        if !self.ensure_connected(Self::resolve_effective_port(opts)) {
             return;
         }
 
@@ -591,7 +597,7 @@ impl MidiEngine {
         if self.is_playing() {
             return;
         }
-        if !self.ensure_connected(&opts.preferred_midi_port) {
+        if !self.ensure_connected(Self::resolve_effective_port(opts)) {
             return;
         }
 
@@ -741,7 +747,7 @@ impl MidiEngine {
         opts: &AppOptions,
     ) -> Result<(), String> {
         self.stop();
-        self.open_port(&opts.preferred_midi_port).map(|_| ())?;
+        self.open_port(Self::resolve_effective_port(opts)).map(|_| ())?;
         self.update_metronome(opts);
 
         let song_clone = song.clone();

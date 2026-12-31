@@ -6,7 +6,7 @@ use crate::midi2tab::{
 };
 use crate::model::{
     track_fx, AtrRatio, BarLine, InstrumentKind, Song, Track, TrackEffectChange, TrackSpace,
-    CHORD_TEMPLATES, MUTED_STRING, SCALE_TEMPLATES,
+    MUTED_STRING, SCALE_TEMPLATES,
 };
 use midly::Smf;
 use std::collections::BTreeMap;
@@ -78,7 +78,6 @@ pub struct PasteResultSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MidiImportDest {
-    Nothing,
     ExistingTrack(usize),
     NewTrack(usize),
 }
@@ -189,16 +188,8 @@ impl EditorState {
         ((count - 1) - clamped) as usize
     }
 
-    pub fn logical_to_visual(tr: &Track, logical_string: usize) -> isize {
-        (tr.string_count as isize - 1) - (logical_string as isize)
-    }
-
     pub fn current_track(&self) -> Option<&Track> {
         self.song.tracks.get(self.cursor.track_idx)
-    }
-
-    pub fn current_track_mut(&mut self) -> Option<&mut Track> {
-        self.song.tracks.get_mut(self.cursor.track_idx)
     }
 
     pub fn push_undo(&mut self) {
@@ -1656,49 +1647,6 @@ impl EditorState {
         (start, end.max(start + 1))
     }
 
-    pub fn insert_chord(&mut self, root_fret: u8, template_idx: usize, start_visual_str: usize) -> bool {
-        let Some(tpl) = CHORD_TEMPLATES.get(template_idx) else { return false };
-        let Some(tr) = self.song.tracks.get(self.cursor.track_idx) else { return false };
-        if tr.is_drum {
-            self.status_notice = Some("Chord helper is not applicable to drum tracks.".to_string());
-            return false;
-        }
-        let str_count = tr.string_count as usize;
-        if start_visual_str >= str_count {
-            return false;
-        }
-        let root_logical = Self::visual_to_logical(tr, start_visual_str as isize);
-        let root_midi = tr.open_string_midi(root_logical) + root_fret as i16;
-        let max_fret = tr.highest_note as i16;
-
-        // Place chord tones upward visually (from start_visual_str toward string 0 = higher pitch strings)
-        self.push_undo();
-        let sp = self.cursor.space_idx;
-        let mut placed = 0usize;
-        for (idx, &interval) in tpl.intervals.iter().enumerate() {
-            let target_v = start_visual_str as isize - idx as isize;
-            if target_v < 0 {
-                break;
-            }
-            let target_l = Self::visual_to_logical(&self.song.tracks[self.cursor.track_idx], target_v);
-            let desired_midi = root_midi + interval;
-            let open_midi = self.song.tracks[self.cursor.track_idx].open_string_midi(target_l);
-            let mut fret = desired_midi - open_midi;
-            while fret < 0 {
-                fret += 12;
-            }
-            while fret > max_fret && fret >= 12 {
-                fret -= 12;
-            }
-            if fret >= 0 && fret <= max_fret {
-                self.song.tracks[self.cursor.track_idx].spaces[sp].notes[target_l] = 0x80 + fret as u8;
-                placed += 1;
-            }
-        }
-        self.status_notice = Some(format!("Inserted {} chord ({placed} notes).", tpl.name));
-        placed > 0
-    }
-
     /// Inserts an explicit chord voicing (indexed by logical string: 0 = lowest string).
     /// `insert_mode`: `0` = simultaneous chord, `1` = arpeggio low-to-high, `2` = arpeggio high-to-low.
     pub fn insert_chord_voicing(
@@ -2149,10 +2097,7 @@ impl EditorState {
         placement: MidiExistingPlacement,
         settings: &MidiImportSettings,
     ) -> Result<MidiImportSummary, String> {
-        let active: Vec<&MidiImportMapping> = mappings
-            .iter()
-            .filter(|m| !matches!(m.dest, MidiImportDest::Nothing))
-            .collect();
+        let active: Vec<&MidiImportMapping> = mappings.iter().collect();
         if active.is_empty() {
             return Err("No MIDI tracks are mapped to a destination track.".to_string());
         }
@@ -2236,7 +2181,6 @@ impl EditorState {
             };
 
             match m.dest {
-                MidiImportDest::Nothing => {}
                 MidiImportDest::ExistingTrack(ti) => {
                     if ti >= self.song.tracks.len() {
                         continue;

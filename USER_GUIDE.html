@@ -486,7 +486,7 @@
 <body>
 
 <div class="mobile-bar">
-  <strong>Rabit v1.2.12 User Guide</strong>
+  <strong>Rabit v1.3.0 User Guide</strong>
   <button class="theme-btn" type="button" id="menuToggle">Sections</button>
 </div>
 
@@ -497,7 +497,7 @@
         <div class="brand-badge">R</div>
         <div>
           <h1>Rabit User Guide</h1>
-          <small>v1.2.12 &middot; Tablature &amp; MIDI</small>
+          <small>v1.3.0 &middot; Tablature &amp; MIDI</small>
         </div>
       </div>
       <button class="theme-btn" type="button" id="themeToggle" title="Toggle Light/Dark Mode">Theme</button>
@@ -920,6 +920,7 @@
         Rabit outputs through standard Windows MIDI ports (<code>midir</code>) and automatically probes for <strong>rSynth (Direct Link)</strong> over the named pipe <code>\\.\pipe\rsynth-midi</code>.
         When <strong>rSynth (Direct Link)</strong> is selected in <strong>Options &rarr; Playback</strong>, Rabit streams low-overhead binary MIDI packets directly into rSynth without requiring virtual loopback drivers like loopMIDI.
         If rSynth is not running when playback starts, Rabit displays a prompt offering to switch back to your default Windows MIDI device and start playback immediately.
+        When rSynth is detected and selected as your MIDI output, an <strong>Always use rSynth when available</strong> checkbox appears—enabling it lets Rabit automatically connect to rSynth whenever it is running and fall back to your default system MIDI device when it is not.
         For pipe protocol implementation details, see <code>RSYNTH_DIRECT_LINK.md</code>.
       </p>
     </section>
@@ -935,7 +936,7 @@
         <tbody>
           <tr>
             <td><strong>General</strong></td>
-            <td>Quick <strong>Help</strong> button (opens the in-app Keyboard Shortcuts &amp; Effects Guide, or press <kbd>Ctrl</kbd>+<kbd>,</kbd> anytime to open Options), scrolling rules (bar-at-a-time vs smooth, vertical vs horizontal mouse wheel with <kbd>Shift</kbd>+Wheel always scrolling vertically), <strong>Display Toolbar as</strong> (<em>Modern Rabit</em> by default, or <em>Original TabIt</em> with optional <em>With icon labels</em>), fret transparency, tuning gutter visibility, playback cursor &amp; note highlight toggles, and <code>.tbt</code> debug dumping.</td>
+            <td>Quick <strong>Help</strong> button (opens the in-app Keyboard Shortcuts &amp; Effects Guide, or press <kbd>Ctrl</kbd>+<kbd>,</kbd> anytime to open Options), scrolling rules (bar-at-a-time vs smooth, vertical vs horizontal mouse wheel with <kbd>Shift</kbd>+Wheel always scrolling vertically), <strong>Display Toolbar as</strong> (<em>Modern Rabit</em> by default, or <em>Original TabIt</em> with optional <em>With icon labels</em>), fret transparency, tuning gutter visibility, and playback cursor &amp; note highlight toggles.</td>
           </tr>
           <tr>
             <td><strong>Colors &amp; Themes</strong></td>
@@ -943,7 +944,7 @@
           </tr>
           <tr>
             <td><strong>Playback</strong></td>
-            <td>MIDI output port selection with live rSynth connection probing, <em>Connect / Test</em> &amp; <em>Refresh Devices</em>, <em>Enable bank selection</em>, and full Metronome configuration.</td>
+            <td>MIDI output port selection with live rSynth connection probing (plus an <em>Always use rSynth when available</em> auto-fallback toggle shown when rSynth is detected and selected), <em>Connect / Test</em> &amp; <em>Refresh Devices</em>, <em>Enable bank selection</em>, and full Metronome configuration.</td>
           </tr>
           <tr>
             <td><strong>MIDI Import</strong></td>
@@ -967,9 +968,10 @@
 
       <h3>Importing &amp; Exporting Files</h3>
       <ul>
-        <li><strong>Drag &amp; Drop:</strong> Drop a <code>.tbt</code> file onto the Rabit window to open it directly (or switch to it if already open). Drop a <code>.mid</code> / <code>.midi</code> file to choose between importing it as a <strong>New Song</strong> or into the <strong>Current Song</strong> (opening the track mapper window).</li>
+        <li><strong>Drag &amp; Drop:</strong> Drop a <code>.tbt</code> file onto the Rabit window to open it directly (or switch to it if already open). Drop a <code>.gp3</code> / <code>.gp4</code> / <code>.gp5</code> / <code>.gpx</code> / <code>.gp</code> file to import it into a new tab (experimental). Drop a <code>.mid</code> / <code>.midi</code> file to choose between importing it as a <strong>New Song</strong> or into the <strong>Current Song</strong> (opening the track mapper window).</li>
         <li><strong>Import MIDI... &rarr; As a new song...:</strong> Converts a Standard MIDI (<code>.mid</code> / <code>.midi</code>) file directly into a new blank song using your <strong>Options &rarr; MIDI Import</strong> preferences (including 7-string drum tracks for percussion, Free-Form 7-string tuning for wide-range/non-guitar tracks, non-ringing detection, and automatic Alternate-Time Region detection such as triplets <code>3:2</code>, dotted tuplets, and 32nd-note subdivisions <code>2:1</code>), chronological tempo/time-signature bar lines, and optional conversion notices if fret limits or polyphony required adjustment.</li>
         <li><strong>Import MIDI... &rarr; To current song...:</strong> Opens a dual-pane track mapper listing each active MIDI track (including split channels for Type 0 files). Map each checked stream to <code>(Nothing)</code>, a compatible existing track (either replacing from the start or inserting at the current cursor), or <strong>New Track...</strong> (opening Track Properties to pick instrument, tuning, and playback settings within Rabit's 16-track limit). Drum tracks can only map to Drum tracks, and each existing track can hold at most one MIDI stream at a time. Toggle <strong>FX</strong> per track to import MIDI tempo, instrument, controller, and pitch-bend changes.</li>
+        <li><strong>Import Guitar Pro (<code>.gp3</code>–<code>.gp</code>, Experimental):</strong> Opens Guitar Pro files directly into a new tab via <strong>File &rarr; Import Guitar Pro (.gp3–.gp)...</strong> or drag &amp; drop, preserving per-track timing and ATR subdivisions, stop markers and tied sustain across bars, pitch bends, tremolo bar bends, and vibrato modulation. Note that this importer is <strong>experimental</strong>: percussion/drum tracks from newer Guitar Pro formats (GP6–8 <code>.gpx</code>/<code>.gp</code>) are not yet supported (GP3–5 drums import properly), and certain markings such as alternate endings or some articulations may not transfer. If you also have the song as a MIDI (<code>.mid</code>) file, try importing the MIDI version instead.</li>
         <li><strong>Export... &rarr; Standard MIDI (<code>.mid</code>):</strong> Export all tracks or just the current track (defaulting to the song's filename), with editable metadata track names, checkboxes for muted string events, Bank Select (CC0), and <strong>Include repeats</strong>.</li>
         <li><strong>Export... &rarr; MusicXML (<code>.musicxml</code>):</strong> Pick exactly which tracks to export using the checkboxes (with a header select-all toggle), and choose each track's format (<strong>TAB</strong>, <strong>Standard Notation</strong>, or <strong>Percussion</strong>), auto-suggested from its initial instrument. For Standard Notation, choose a <strong>Clef</strong> (<strong>Auto</strong>, <strong>Treble</strong>, <strong>Treble 8vb</strong>, <strong>Treble 8va</strong>, <strong>Alto</strong>, <strong>Tenor</strong>, <strong>Bass</strong>, <strong>Bass 8vb</strong>) based on average note pitch and an optional <strong>Oct</strong> shift (<code>-2</code> to <code>+2</code>, default <code>0</code>).</li>
         <li><strong>Export... &rarr; ASCII Text (<code>.txt</code>):</strong> Live-preview ASCII tablature with configurable line width (<code>40</code>–<code>140</code>), bar-line wrapping, one-click clipboard copy, and <code>.txt</code> file saving.</li>

@@ -129,6 +129,9 @@ pub enum DialogAction {
         path: PathBuf,
         as_new_song: bool,
     },
+    ContinueGpImport {
+        pending_path: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +465,9 @@ pub enum ActiveDialog {
     ConfirmDroppedMidi {
         path: PathBuf,
         file_name: String,
+    },
+    GpImportNotice {
+        pending_path: Option<PathBuf>,
     },
 }
 
@@ -2438,16 +2444,6 @@ pub fn render_active_dialog(
                                                     true,
                                                     "Modern Rabit",
                                                 );
-
-                                                modern_section_header(
-                                                    ui, &palette, "Diagnostics", None, true,
-                                                );
-                                                modern_checkbox(
-                                                    ui,
-                                                    &palette,
-                                                    &mut draft.debug,
-                                                    "Debug mode: dump .tbt binary diagnostics to debug/ on Open & Save",
-                                                );
                                             }
                                             OptionsTab::Colors => {
                                                 ui.horizontal(|ui| {
@@ -2871,6 +2867,22 @@ pub fn render_active_dialog(
                                                         );
                                                     }
                                                 });
+                                                let rsynth_detected = direct_link_live
+                                                    || ports
+                                                        .iter()
+                                                        .any(|p| p.name == RSYNTH_PIPE_PORT_NAME);
+                                                if (rsynth_detected
+                                                    && draft.preferred_midi_port
+                                                        == RSYNTH_PIPE_PORT_NAME)
+                                                    || draft.always_use_rsynth
+                                                {
+                                                    modern_checkbox(
+                                                        ui,
+                                                        &palette,
+                                                        &mut draft.always_use_rsynth,
+                                                        "Always use rSynth when available",
+                                                    );
+                                                }
                                                 modern_checkbox(
                                                     ui,
                                                     &palette,
@@ -2885,9 +2897,11 @@ pub fn render_active_dialog(
                                                     )
                                                     .clicked()
                                                     {
-                                                        match midi
-                                                            .open_port(&draft.preferred_midi_port)
-                                                        {
+                                                        match midi.open_port(
+                                                            MidiEngine::resolve_effective_port(
+                                                                &draft,
+                                                            ),
+                                                        ) {
                                                             Ok(name) => {
                                                                 editor.status_notice = Some(
                                                                     format!("Connected MIDI: {name}"),
@@ -2920,10 +2934,17 @@ pub fn render_active_dialog(
                                                     && draft.preferred_midi_port
                                                         == RSYNTH_PIPE_PORT_NAME
                                                 {
-                                                    ui.colored_label(
-                                                        egui::Color32::from_rgb(245, 158, 11),
-                                                        "rSynth (Direct Link) selected — launch rSynth to connect.",
-                                                    );
+                                                    if draft.always_use_rsynth {
+                                                        ui.colored_label(
+                                                            palette.text_muted,
+                                                            "rSynth not currently detected — will auto-fallback to default MIDI output.",
+                                                        );
+                                                    } else {
+                                                        ui.colored_label(
+                                                            egui::Color32::from_rgb(245, 158, 11),
+                                                            "rSynth (Direct Link) selected — launch rSynth to connect.",
+                                                        );
+                                                    }
                                                 }
 
                                                 modern_section_header(
@@ -8359,6 +8380,76 @@ pub fn render_active_dialog(
                 close = true;
             }
         }
+        ActiveDialog::GpImportNotice { pending_path } => {
+            let mut continue_clicked = false;
+            let mut cancel_clicked = false;
+            let win_closed = modern_window(
+                ctx,
+                &palette,
+                egui::Id::new("rabit_gp_import_notice_win"),
+                "Experimental Guitar Pro Import",
+                460.0,
+                |ui, win_w| {
+                    modern_body(ui, 14, 12, |ui| {
+                        ui.set_width(win_w - 28.0);
+                        ui.horizontal_top(|ui| {
+                            ui.label(
+                                egui::RichText::new(icon::WARNING)
+                                    .size(22.0)
+                                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        "Guitar Pro (.gp3–.gp) import is experimental.",
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Percussion/drum tracks from newer Guitar Pro versions (GP6–8 .gpx/.gp) are not yet supported, and some markings such as alternate endings or certain articulations may not transfer.",
+                                        )
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "If you also have this song as a MIDI (.mid) file, you may want to try importing the MIDI instead.",
+                                        )
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                            });
+                        });
+                    });
+                    modern_footer(ui, &palette, win_w, |ui| {
+                        if modern_primary_button(ui, &palette, "Continue").clicked() {
+                            continue_clicked = true;
+                        }
+                        if modern_secondary_button(ui, &palette, "Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                },
+            );
+            if continue_clicked {
+                dialog_action = DialogAction::ContinueGpImport {
+                    pending_path: pending_path.clone(),
+                };
+                close = true;
+            } else if cancel_clicked || win_closed {
+                close = true;
+            }
+        }
     }
 
     if let Some(err) = next_error {
@@ -9208,12 +9299,13 @@ fn commit_options_draft(
         draft.midi_import_user_tuning_mode != MidiImportUserTuningMode::Off;
 
     draft.recent_files = options.recent_files.clone();
-    let port_changed = options.preferred_midi_port != draft.preferred_midi_port;
+    let port_changed = options.preferred_midi_port != draft.preferred_midi_port
+        || options.always_use_rsynth != draft.always_use_rsynth;
     *options = draft.clone();
     options.save();
     apply_theme_to_egui(ctx, &options.active_colors());
     if port_changed || !midi.is_connected() {
-        let _ = midi.open_port(&options.preferred_midi_port);
+        let _ = midi.open_port(MidiEngine::resolve_effective_port(options));
     }
     midi.update_metronome(options);
 }

@@ -1518,12 +1518,14 @@ pub fn render_tab_canvas(
             if sec_x < clip.left() + gutter_w - 4.0 || sec_x > clip.right() + 4.0 {
                 continue;
             }
-            let sec_col = sec
+            let sec_rgb = sec
                 .color
                 .as_deref()
                 .and_then(parse_hex_rgb)
-                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                .unwrap_or(accent_color);
+                .unwrap_or(colors.accent);
+            let sec_col = Color32::from_rgb(sec_rgb[0], sec_rgb[1], sec_rgb[2]);
+            let (flag_fill, label_fg, _) =
+                ThemeColors::track_effect_box_colors(sec_rgb, colors.chrome_surface);
             let at_bar = editor.song.bar_lines.contains_key(&sec.space);
             let label_x = if at_bar {
                 sec_x + 22.0 * zoom
@@ -1533,17 +1535,13 @@ pub fn render_tab_canvas(
             let sec_galley = painter.layout_no_wrap(
                 sec.name.clone(),
                 FontId::proportional((small_font * 0.92).max(8.5)),
-                sec_col,
+                label_fg,
             );
             let flag_rect = Rect::from_min_max(
                 Pos2::new(label_x - 3.0, ruler_rect.top() + 2.0),
                 Pos2::new(label_x + sec_galley.size().x + 3.0, ruler_rect.top() + ruler_h * 0.62),
             );
-            painter.rect_filled(
-                flag_rect,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(sec_col.r(), sec_col.g(), sec_col.b(), 34),
-            );
+            painter.rect_filled(flag_rect, CornerRadius::same(2), flag_fill);
             painter.line_segment(
                 [
                     Pos2::new(flag_rect.left(), flag_rect.top()),
@@ -1561,7 +1559,7 @@ pub fn render_tab_canvas(
             painter.galley(
                 Pos2::new(label_x, flag_rect.center().y - sec_galley.size().y * 0.5),
                 sec_galley,
-                sec_col,
+                label_fg,
             );
         }
 

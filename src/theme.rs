@@ -333,6 +333,10 @@ pub struct AppOptions {
 
     #[serde(default)]
     pub seen_extended_format_notice: bool,
+    #[serde(default)]
+    pub seen_gp_import_notice: bool,
+    #[serde(default)]
+    pub always_use_rsynth: bool,
 
     /// Loaded dynamically from `%APPDATA%\rabit\themes\*.json` (never serialized into options.json)
     #[serde(skip)]
@@ -522,6 +526,8 @@ impl Default for AppOptions {
             midi_import_infer_strums: true,
             midi_import_infer_guitar_articulations: true,
             seen_extended_format_notice: false,
+            seen_gp_import_notice: false,
+            always_use_rsynth: false,
             themes: builtin_themes(),
             user_tunings: Vec::new(),
         }
